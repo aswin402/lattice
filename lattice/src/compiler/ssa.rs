@@ -1,3 +1,4 @@
+use crate::compiler::tms::{classify_span_relation, LineSpan, RelationKind};
 use crate::types::{ArtifactHash, NodeId, ResourceKey, SsaVersion, ToolEffect};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,6 +57,9 @@ pub struct ResourceState {
 pub struct SsaStepReport {
     /// Nodes strictly superseded by newer writes/reads or resolved test passes (R_kill targets).
     pub killed_nodes: Vec<(NodeId, ResourceKey, SsaVersion)>,
+    /// Prior live snapshot nodes on the same resource whose `LineSpan` is disjoint from this
+    /// partial-file read (`RelationKind::Extends` — preserved alive, NOT killed!).
+    pub extended_nodes: Vec<NodeId>,
     /// Data-dependence producer nodes feeding this node (for PDG construction).
     pub data_producers: Vec<NodeId>,
     /// Page-fault classifications detected on this turn's reads.
@@ -73,6 +77,8 @@ pub struct SsaTracker {
     resources: BTreeMap<ResourceKey, ResourceState>,
     /// All active (non-killed) snapshot nodes currently holding a version of each resource.
     live_snapshots: HashMap<ResourceKey, Vec<(NodeId, SsaVersion, ArtifactHash)>>,
+    /// Optional line-range intervals attached to partial-file Read snapshots (`Extends` vs `Updates`).
+    snapshot_spans: HashMap<NodeId, LineSpan>,
     /// Maps `(ResourceKey, ArtifactHash)` -> last node that read it (even if stubbed),
     /// enabling exact SSA Page-Fault Discrimination.
     historical_reads: HashMap<(ResourceKey, ArtifactHash), (NodeId, SsaVersion)>,
@@ -177,15 +183,45 @@ impl SsaTracker {
         effects: &[ToolEffect],
         stubbed_nodes: &HashSet<NodeId>,
     ) -> SsaStepReport {
+        self.apply_effects_with_spans(node_id, effects, stubbed_nodes, None)
+    }
+
+    /// Interval-aware SSA Reaching Definitions: when `read_span` is `Some(LineSpan)`,
+    /// disjoint prior slice snapshots on the same file are classified via `classify_span_relation`
+    /// as `RelationKind::Extends` (kept live instead of killed!), while overlapping or whole-file
+    /// reads/writes remain `RelationKind::Updates` (`R_kill`).
+    pub fn apply_effects_with_spans(
+        &mut self,
+        node_id: NodeId,
+        effects: &[ToolEffect],
+        stubbed_nodes: &HashSet<NodeId>,
+        read_span: Option<&LineSpan>,
+    ) -> SsaStepReport {
         let mut report = SsaStepReport::default();
 
         for effect in effects {
             match effect {
                 ToolEffect::Read { key, content_hash } => {
                     let prev = self.resources.get(key).cloned();
+                    // Check whether all active snapshots on `key` are strictly disjoint `LineSpan`s (`Extends`).
+                    let all_prior_disjoint_extends = read_span.is_some()
+                        && self.live_snapshots.get(key).is_some_and(|snaps| {
+                            !snaps.is_empty()
+                                && snaps.iter().all(|(old_id, _, _)| {
+                                    classify_span_relation(
+                                        self.snapshot_spans.get(old_id),
+                                        read_span,
+                                    ) == RelationKind::Extends
+                                })
+                        });
                     let (ver, is_external_change) = match prev {
                         Some(ref st) if st.content_hash == *content_hash => {
                             // Unchanged version! Record data dependency on writer/reader.
+                            report.data_producers.push(st.writer_or_reader_node);
+                            (st.version, false)
+                        }
+                        Some(ref st) if all_prior_disjoint_extends => {
+                            // Disjoint partial-file slice read (`Extends`): keep same SSA version!
                             report.data_producers.push(st.writer_or_reader_node);
                             (st.version, false)
                         }
@@ -219,10 +255,21 @@ impl SsaTracker {
                         }
                     }
 
-                    // Fresh Read kills older snapshots of the same exact resource key (duplicate read dedup).
+                    // Fresh Read kills overlapping/whole-file older snapshots (`Updates`), while
+                    // preserving strictly disjoint `LineSpan` slices (`Extends`) live!
                     if let Some(snaps) = self.live_snapshots.get_mut(key) {
-                        for (old_id, _old_ver, _old_hash) in snaps.drain(..) {
-                            if old_id != node_id && self.killed_set.insert(old_id) {
+                        let existing = std::mem::take(snaps);
+                        for (old_id, old_ver, old_hash) in existing {
+                            if old_id == node_id {
+                                continue;
+                            }
+                            let rel =
+                                classify_span_relation(self.snapshot_spans.get(&old_id), read_span);
+                            if rel == RelationKind::Extends {
+                                snaps.push((old_id, old_ver, old_hash));
+                                report.extended_nodes.push(old_id);
+                            } else if self.killed_set.insert(old_id) {
+                                self.snapshot_spans.remove(&old_id);
                                 report.killed_nodes.push((old_id, key.clone(), ver));
                             }
                         }
@@ -231,6 +278,9 @@ impl SsaTracker {
                         .entry(key.clone())
                         .or_default()
                         .push((node_id, ver, content_hash.clone()));
+                    if let Some(sp) = read_span {
+                        self.snapshot_spans.insert(node_id, sp.clone());
+                    }
 
                     let modified_before = prev.as_ref().is_some_and(|p| p.modified_in_session);
                     let last_write = prev.as_ref().and_then(|p| p.last_write_node);
@@ -272,6 +322,7 @@ impl SsaTracker {
                         if let Some(snaps) = self.live_snapshots.get_mut(&ak) {
                             for (old_id, _, _) in snaps.drain(..) {
                                 if old_id != node_id && self.killed_set.insert(old_id) {
+                                    self.snapshot_spans.remove(&old_id);
                                     report.killed_nodes.push((old_id, key.clone(), next_ver));
                                 }
                             }

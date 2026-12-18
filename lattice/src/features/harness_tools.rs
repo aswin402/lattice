@@ -160,4 +160,6 @@ pub struct ContextStateSnapshot {
     pub static_profile_entries: usize,
     pub active_decisions: usize,
     pub erasure_receipts: usize,
+    #[serde(default)]
+    pub temporal_conflicts: usize,
 }

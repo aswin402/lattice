@@ -32,7 +32,7 @@ pub struct DecisionRecord {
 }
 
 /// First-class decision & zero-LLM precedent ledger.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DecisionLedger {
     decisions: BTreeMap<String, DecisionRecord>,
     next_seq: u64,

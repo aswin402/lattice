@@ -1,6 +1,6 @@
 use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
 use crate::compiler::{
-    find_sese_fold_candidates, BitemporalIndex, PageFaultKind, PdgEdgeKind,
+    find_sese_fold_candidates, BitemporalIndex, LineSpan, PageFaultKind, PdgEdgeKind,
     ProgramDependenceGraph, RelationKind, SsaTracker, TruthMaintenanceGraph, ValidityPolicy,
 };
 use crate::control::{OnlineController, TurnTelemetry};
@@ -9,7 +9,7 @@ use crate::features::{
     ContextStateSnapshot, ContractLattice, DecisionLedger, DualTimescaleProfile, ErasureReceipt,
     HarnessToolCall, HarnessToolOutput, MaterializedPrompt, PrefixCacheAligner,
     PrefixStabilityMonitor, ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter,
-    ToolTelemetryMatrix, TrustLattice, TrustTier, TtsrEngine,
+    ToolTelemetryMatrix, TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
 };
 use crate::graph::{
     build_contextualized_ast_header, build_repo_map, detect_leiden_communities,
@@ -28,7 +28,21 @@ use crate::types::{
     ToolSpan, TurnEvent,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Crash-safe JSON persistence envelope for `v0.0.4+` epistemic state (`epistemic_state.json`).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct EpistemicStateDisk {
+    tms: TruthMaintenanceGraph,
+    bitemporal: BitemporalIndex,
+    trust: TrustLatticeSnapshot,
+    profile: DualTimescaleProfile,
+    decisions: DecisionLedger,
+    erasure_seq: u64,
+    erasure_receipts: Vec<ErasureReceipt>,
+}
 
 /// Result returned by `LatticeEngine::compress_payload` for direct MCP/Proxy live-zone crushing.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -70,6 +84,7 @@ pub struct LatticeEngine {
     next_region_id: u64,
 
     // Layer 0: Immutable Storage & Ingress
+    state_dir: Option<PathBuf>,
     merkle: MerkleStore,
     ledger: DagLedger,
     fts: FtsIndex,
@@ -136,10 +151,20 @@ impl LatticeEngine {
         let merkle = MerkleStore::in_memory();
         let ledger = DagLedger::in_memory();
         let fts = FtsIndex::in_memory()?;
-        Self::build_with_stores(system_prompt.into(), model, ablation, merkle, ledger, fts)
+        Self::build_with_stores(
+            system_prompt.into(),
+            model,
+            ablation,
+            None,
+            merkle,
+            ledger,
+            fts,
+        )
     }
 
-    /// Creates a disk-backed crash-safe LATTICE engine (atomic Merkle store + JSONL WAL + SQLite FTS5).
+    /// Creates a disk-backed crash-safe LATTICE engine (atomic Merkle store, JSONL WAL, SQLite FTS5,
+    /// and atomic `epistemic_state.json` persisting DRed TMS, BitemporalIndex, TrustLattice,
+    /// DualTimescaleProfile, DecisionLedger, and ErasureReceipts across restarts).
     pub fn open_persistent(
         state_dir: impl AsRef<Path>,
         system_prompt: impl Into<String>,
@@ -147,16 +172,26 @@ impl LatticeEngine {
         ablation: AblationConfig,
     ) -> Result<Self> {
         let dir = state_dir.as_ref();
+        fs::create_dir_all(dir)?;
         let merkle = MerkleStore::open_disk(dir.join("merkle"))?;
         let ledger = DagLedger::open_jsonl(dir.join("trajectory.jsonl"))?;
         let fts = FtsIndex::open_disk(dir.join("index.db"))?;
-        Self::build_with_stores(system_prompt.into(), model, ablation, merkle, ledger, fts)
+        Self::build_with_stores(
+            system_prompt.into(),
+            model,
+            ablation,
+            Some(dir.to_path_buf()),
+            merkle,
+            ledger,
+            fts,
+        )
     }
 
     fn build_with_stores(
         system_prompt: String,
         model: ModelSpec,
         ablation: AblationConfig,
+        state_dir: Option<PathBuf>,
         mut merkle: MerkleStore,
         mut ledger: DagLedger,
         fts: FtsIndex,
@@ -204,27 +239,49 @@ impl LatticeEngine {
             fts.index_node(sys_id, 0, "system", Some(&sys_hash), "", &sys_clean)?;
         }
 
+        // Fail-open load of persisted epistemic state (`epistemic_state.json`) when disk-backed.
+        let mut persisted_epistemic = state_dir
+            .as_ref()
+            .and_then(|d| {
+                let p = d.join("epistemic_state.json");
+                if p.exists() {
+                    fs::read_to_string(p)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<EpistemicStateDisk>(&raw).ok())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        persisted_epistemic.bitemporal.rebuild_indices();
+        let restored_trust = TrustLattice::from_snapshot(persisted_epistemic.trust);
+
         Ok(Self {
             model,
             ablation,
-            turn_counter: 0,
+            turn_counter: if state_dir.is_some() {
+                ledger.len().saturating_sub(1) as u64
+            } else {
+                0
+            },
             user_turn_epoch: 0,
             next_region_id: 1,
+            state_dir,
             merkle,
             ledger,
             fts,
             ingress,
             ssa: SsaTracker::new(),
             pdg,
-            tms: TruthMaintenanceGraph::new(),
-            bitemporal: BitemporalIndex::new(),
+            tms: persisted_epistemic.tms,
+            bitemporal: persisted_epistemic.bitemporal,
             killed_registry: BTreeMap::new(),
             invariants: InvariantGuard::new(),
             contract_lattice: ContractLattice::new(),
-            trust: TrustLattice::new(),
-            decisions: DecisionLedger::new(),
-            erasure_seq: 0,
-            erasure_receipts: Vec::new(),
+            trust: restored_trust,
+            decisions: persisted_epistemic.decisions,
+            erasure_seq: persisted_epistemic.erasure_seq,
+            erasure_receipts: persisted_epistemic.erasure_receipts,
             symbol_extractor: UniversalSymbolExtractor,
             context_graph,
             tool_router,
@@ -247,12 +304,43 @@ impl LatticeEngine {
             controller: OnlineController::new(eff, usable),
             prefix_monitor: PrefixStabilityMonitor::default(),
             prefix_aligner,
-            profile: DualTimescaleProfile::new(),
+            profile: persisted_epistemic.profile,
             tool_telemetry: ToolTelemetryMatrix::new(),
             subagents: SubagentCoordinator::new(2, global_tools),
             latest_user_query_terms: HashSet::new(),
             last_turn_swept: false,
         })
+    }
+
+    /// Atomically persists DRed TMS, BitemporalIndex, TrustLattice, DualTimescaleProfile,
+    /// DecisionLedger, and ErasureReceipts to `<state_dir>/epistemic_state.json` when disk-backed.
+    pub fn persist_epistemic_state(&self) -> Result<()> {
+        let Some(dir) = &self.state_dir else {
+            return Ok(());
+        };
+        let envelope = EpistemicStateDisk {
+            tms: self.tms.clone(),
+            bitemporal: self.bitemporal.clone(),
+            trust: self.trust.export_snapshot(),
+            profile: self.profile.clone(),
+            decisions: self.decisions.clone(),
+            erasure_seq: self.erasure_seq,
+            erasure_receipts: self.erasure_receipts.clone(),
+        };
+        let encoded = serde_json::to_string(&envelope)?;
+        let final_path = dir.join("epistemic_state.json");
+        let tmp_path = dir.join("epistemic_state.json.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
     }
 
     pub fn model(&self) -> &ModelSpec {
@@ -716,9 +804,30 @@ impl LatticeEngine {
                     .map(|n| n.id)
                     .collect();
 
-                // Layer 1a: Run O(1) SSA Reaching Definitions & Exact Page-Fault Discrimination.
+                // Extract optional partial-file `LineSpan` (`start_line..=end_line`) for interval-aware
+                // SSA `Extends` (disjoint slices kept live) vs `Updates` (overlapping/whole-file `R_kill`).
+                let read_span = args_json
+                    .get("start_line")
+                    .and_then(serde_json::Value::as_u64)
+                    .zip(args_json.get("end_line").and_then(serde_json::Value::as_u64))
+                    .filter(|(s, e)| *s >= 1 && *s <= *e)
+                    .map(|(s, e)| LineSpan {
+                        start_line: s as usize,
+                        end_line: e as usize,
+                    });
+
+                // Layer 1a: Run O(1) Interval-Aware SSA Reaching Definitions & Exact Page-Fault Discrimination.
                 let prev_lessons_len = self.ssa.resolved_lessons().len();
-                let ssa_rep = self.ssa.apply_effects(node_id, &effects, &stubbed_set);
+                let ssa_rep = self.ssa.apply_effects_with_spans(
+                    node_id,
+                    &effects,
+                    &stubbed_set,
+                    if self.ablation.enable_dred_tms {
+                        read_span.as_ref()
+                    } else {
+                        None
+                    },
+                );
                 if self.ablation.enable_ssa_kill {
                     ssa_kills = ssa_rep.killed_nodes.len();
                     for (kid, rk, ver) in ssa_rep.killed_nodes {
@@ -738,11 +847,15 @@ impl LatticeEngine {
                     .get("ttl_turns")
                     .and_then(serde_json::Value::as_u64)
                     .map(|dt| turn_idx.saturating_add(dt));
-                let is_extends_slice = args_json.get("extends_interval").is_some()
-                    || (args_json.get("start_line").is_some() && args_json.get("end_line").is_some());
+                let is_extends_slice = !ssa_rep.extended_nodes.is_empty()
+                    || args_json.get("extends_interval").is_some();
                 if self.ablation.enable_dred_tms {
                     self.tms.register_base_fact(node_id);
-                    if is_extends_slice {
+                    for ext_id in &ssa_rep.extended_nodes {
+                        self.tms
+                            .record_relation(node_id, *ext_id, RelationKind::Extends);
+                    }
+                    if is_extends_slice && ssa_rep.extended_nodes.is_empty() {
                         if let Some(prev_id) = ssa_rep.data_producers.first().copied() {
                             self.tms.record_relation(node_id, prev_id, RelationKind::Extends);
                         }
@@ -1439,6 +1552,20 @@ impl LatticeEngine {
                     }
                 }
             }
+            // Layer 3d Distance Intelligence: reinforce only high-confidence 2-hop multiplicative
+            // Dijkstra paths (`prod w_i >= 0.62`) without inflating generic 1-hop chronological noise!
+            let path_conf = self
+                .context_graph
+                .multiplicative_path_confidence(&frontier_ids, 0.85, 2);
+            for (nid, conf) in path_conf {
+                if active_set.contains(&nid) && !frontier_set.contains(&nid) && conf >= 0.62 {
+                    let boost = 0.50 * conf;
+                    let entry = ppr_scores.entry(nid).or_insert(0.0);
+                    if boost > *entry {
+                        *entry = boost;
+                    }
+                }
+            }
         }
         let refresh_graph_struct = phase_shift
             || self.cached_communities.is_empty()
@@ -1662,6 +1789,9 @@ impl LatticeEngine {
 
         self.last_signal_ranks = opt.per_node_signal_ranks.clone();
         self.last_optimization = Some(opt);
+        if self.state_dir.is_some() {
+            let _ = self.persist_epistemic_state();
+        }
 
         Ok(TurnStepOutcome {
             node_id: new_node,
@@ -2013,6 +2143,9 @@ impl LatticeEngine {
                         premises,
                         ValidityPolicy::Dependencies,
                     );
+                }
+                if self.state_dir.is_some() {
+                    let _ = self.persist_epistemic_state();
                 }
                 Ok(HarnessToolOutput::DecisionRecorded(rec))
             }
@@ -2394,6 +2527,9 @@ impl LatticeEngine {
         );
         self.erasure_receipts.push(receipt.clone());
         self.last_turn_swept = true;
+        // Rewrite JSONL WAL + epistemic snapshot atomically so erased data never resurrects on restart!
+        self.ledger.rewrite_wal_atomic()?;
+        self.persist_epistemic_state()?;
         Ok(receipt)
     }
 
@@ -2403,6 +2539,11 @@ impl LatticeEngine {
 
     pub fn bytes_per_token(&self) -> f64 {
         self.ingress.bytes_per_token()
+    }
+
+    /// Losslessly archives a raw payload into `MerkleStore` (used by `LatticeProxy` quarantine forensics).
+    pub fn archive_raw_payload(&mut self, raw: &str) -> Result<ArtifactHash> {
+        self.merkle.put(raw)
     }
 
     /// Direct live-zone compression entrypoint used by `lattice mcp` and `lattice proxy`.
@@ -2553,6 +2694,7 @@ impl LatticeEngine {
             static_profile_entries: self.profile.static_entry_count(),
             active_decisions: self.decisions.active_decisions().len(),
             erasure_receipts: self.erasure_receipts.len(),
+            temporal_conflicts: self.bitemporal.total_temporal_conflicts(),
         }
     }
 }

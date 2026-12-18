@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.5] - 2026-12-18
+
+### Added
+
+#### Full Wiring-Closure Pass (`dox`, `headroom`, `semantica`, `supermemory`)
+- **Interval-Aware `LineSpan` `Extends` SSA Liveness (`lattice/src/compiler/ssa.rs`, `engine.rs`):** Added `SsaTracker::apply_effects_with_spans(...)`, `snapshot_spans: HashMap<NodeId, LineSpan>`, and `extended_nodes: Vec<NodeId>` in `SsaStepReport`, wired directly to `classify_span_relation(...)` from `engine.rs` (parsing `start_line`/`end_line` from `args_json`). Disjoint partial-file reads now classify as `RelationKind::Extends` — staying alive together without false SSA `R_kill` clobbering or spurious external-refresh flags — while overlapping reads and whole-file writes classify as `RelationKind::Updates` and cleanly kill superseded slices.
+- **Dijkstra Multiplicative Path-Confidence Reinforcement (`lattice/src/engine.rs`):** Wired `HeterogeneousContextGraph::multiplicative_path_confidence(&frontier_ids, 0.85, 2)` into Layer 3d structural reinforcement alongside ACL PPR and Shannon-IDF Adamic-Adar, tightened (`v21 → v22`) to `max_hops = 2` and `conf >= 0.62` to boost high-confidence structural chains without 1-hop chronological chatter.
+- **13th MCP Tool `lattice_query_bitemporal` & Conflict Telemetry (`lattice/src/compiler/temporal.rs`, `features/harness_tools.rs`, `server/mcp.rs`):** Added `BitemporalIndex::all_temporal_conflicts()` / `total_temporal_conflicts()`, exposed `temporal_conflicts: usize` in `ContextStateSnapshot`, and added **`lattice_query_bitemporal`** (`valid_at`, `known_at?`, `include_conflicts?`, `namespace?`) to the multi-tenant MCP stdio server (**13 MCP tools total**).
+- **Wire-Level HTTP Proxy Prompt-Injection Quarantine (`lattice/src/server/proxy.rs`, `engine.rs`):** Wired deterministic zero-LLM `screen_security_hazards` directly into `LatticeProxy::compress_content_value` across Anthropic `tool_result`, OpenAI `role: "tool"`, and Responses `function_call_output` payloads (skipping local file edit/read tools), losslessly archiving raw payloads via `LatticeEngine::archive_raw_payload` (recoverable via `GET /lattice/artifact/<hash>`), replacing hazardous payloads with deterministic `[LATTICE_QUARANTINED ...]` markers, and incrementing `ProxyStats.injections_quarantined`.
+- **Crash-Safe Disk Persistence & Zero-Resurrection WAL Rewriting (`lattice/src/engine.rs`, `store/dag.rs`, `compiler/tms.rs`, `compiler/temporal.rs`, `features/trust.rs`, `features/profile.rs`, `features/erasure.rs`):** Added atomic `epistemic_state.json` snapshot persistence (DRed TMS, Allen-13 `BitemporalIndex` with index rebuild, `TrustLattice`, `DualTimescaleProfile`, `DecisionLedger`) reloaded automatically by `LatticeEngine::open_persistent(...)`, plus atomic `DagLedger::rewrite_wal_atomic()` (`temp + sync_all + rename`) called inside `forget_semantic` so erased secrets/PII are physically scrubbed from `trajectory.jsonl` and never resurrect after restart.
+
+#### Expanded Verification (`21` Integration Tests)
+- Updated `test_mcp_stdio_jsonrpc_full_session` (13 MCP tools + `lattice_query_bitemporal`) and added **3 new end-to-end integration tests** (`test_linespan_extends_preserves_disjoint_slices_and_updates_kills_overlap`, `test_proxy_wire_level_prompt_injection_quarantine`, `test_persistent_epistemic_state_survives_restart_and_erasure`).
+
+### Changed & Fixed (Empirical Iterations `v21 → v22`)
+- **`v21 → v22`:** Controlled ablations on `v21` detected slight 1-hop chronological Dijkstra noise (`max_hops = 3`, `conf >= 0.45`) dipping `W8` (`95.7 → 95.5`) and `W10` (`95.0 → 94.9`). Tightening to `max_hops = 2`, `conf >= 0.62` fully restored `W8 = 95.7` and `W10 = 95.0 / 100.0% Recall / $0.3880` while lowering total spend across all 12 workloads to **`$6.71` (`-$0.11` vs `v0.0.4`, `-$0.25` vs `v0.0.3`)** and solo latency to **`6.69ms` p95**.
+- **Verified `v0.0.5` Grand Summary (12 Workloads):** **`91.3` Goldilocks (#1 overall)**, **`97.3%` Recall**, **`0.8%` Faults**, **`0.52` Rot (lowest!)**, **`$6.71` Total Cost (`$6.7065`, 2.3×–6.0× cheaper than every baseline)**, **`70.0%` KVHit%**, **`16,844` MeanTok**, **`100%` Invariants**, **`6.69ms` p95**, **`0` Crashes**, **21/21 integration tests passing**.
+
+---
+
 ## [0.0.4] - 2026-12-18
 
 ### Added

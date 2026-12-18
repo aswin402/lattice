@@ -118,6 +118,29 @@ impl DagLedger {
         Ok(id)
     }
 
+    /// Atomically rewrites the JSONL WAL from current in-memory nodes (called after
+    /// `ErasureCoordinator::forget_semantic` so scrubbed secrets/PII never resurrect from disk).
+    pub fn rewrite_wal_atomic(&self) -> Result<()> {
+        let Some(path) = &self.wal_path else {
+            return Ok(());
+        };
+        let tmp_path = path.with_extension("jsonl.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            for node in self.nodes.values() {
+                let encoded = serde_json::to_string(node)?;
+                writeln!(file, "{encoded}")?;
+            }
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
     pub fn get(&self, id: NodeId) -> Option<&DagNode> {
         self.nodes.get(&id)
     }

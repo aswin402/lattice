@@ -38,7 +38,7 @@ pub struct ProfileSnapshot {
 }
 
 /// Layer 6e Dual-Timescale Profile Compiler.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DualTimescaleProfile {
     /// Currently frozen canonical static entries (mutated ONLY on initial seed or LazySweep flush).
     frozen_static: BTreeMap<String, StaticProfileEntry>,

@@ -13,7 +13,7 @@ Invoke any tool via `LatticeEngine::execute_tool(call)`:
 | `FetchArtifact { hash, start_line?, end_line? }` | $O(1)$ | Lossless recovery (`R_unfold`) or surgical line-range read of any offloaded/spilled/folded payload from the SHA-256 Merkle store |
 | `SearchSession { query, limit }` | $< 1\text{ ms}$ | Zero-embedding SQLite FTS5 BM25 search across the full immutable session trajectory (including stubbed history) |
 | `DiscoverTools { query, category?, limit, auto_activate }` | $< 1\text{ ms}$ | Zero-baseline progressive discovery of MCP tools, `SKILL.md` skills, or workflows via BM25; injects activated schemas at the tail without mutating Zone 0 |
-| `InspectContextState` | $O(1)$ | Returns live `ContextStateSnapshot` ($\lambda_t$, $B_t^*$, ARC $p_t$, Denning $\Delta^*$, EXP3 $\mathbf{w}_t$, sweeps, folds, SSA kills/faults, KV hit ratio) |
+| `InspectContextState` | $O(1)$ | Returns live `ContextStateSnapshot` ($\lambda_t$, $B_t^*$, ARC $p_t$, Denning $\Delta^*$, EXP3 $\mathbf{w}_t$, sweeps, folds, SSA kills/faults, `temporal_conflicts`, KV hit ratio) |
 | `PinInvariant { node_id }` / `UnpinInvariant` | $O(1)$ | Explicit user/agent pinning into non-evictable logical floor $S_{\text{pin}}$ |
 | `BranchContext { branch_name, from_node? }` | $O(1)$ | Git-like non-destructive DAG branching (atomic `ToolSpan` anchor guarantees zero Pi `#2796` crashes) |
 | `SwitchBranch { branch_name }` | $O(1)$ | Switch active trajectory branch cleanly |
@@ -78,13 +78,14 @@ Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit + simulated/wi
 
 ---
 
-## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.4`)
+## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.5`)
 
-- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with optional per-call multi-tenant `namespace` isolation, exposing **12 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, `lattice_inspect_state`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_forget_semantic`, and `lattice_inspect_profile`.
+- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with optional per-call multi-tenant `namespace` isolation and crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), exposing **13 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, `lattice_inspect_state`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_query_bitemporal`, `lattice_forget_semantic`, and `lattice_inspect_profile`.
 - **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses` with:
   - Multi-tenant namespace isolation via `/ns/<namespace>/...` path prefix (stripped before forwarding upstream) or `x-lattice-namespace` header
+  - Wire-level zero-LLM indirect prompt-injection quarantine (`screen_security_hazards`) across Anthropic `tool_result`, OpenAI `role: "tool"`, and Responses `function_call_output` payloads (`injections_quarantined` in `ProxyStats`), archiving raw payloads losslessly in `MerkleStore` for `GET /lattice/artifact/<hash>` forensics
   - SHA-256 request idempotency deduplication via `x-idempotency-key` (`idempotent_replays` in `ProxyStats`) preventing duplicate archiving/billing on client retries
-  - Atomic cryptographic erasure via `POST /lattice/forget` (or `/ns/<ns>/lattice/forget`) scrubbing engine layers PLUS proxy `frozen_transform_cache` and `idempotency_cache`, returning JSON `ErasureReceipt`
+  - Atomic cryptographic erasure via `POST /lattice/forget` (or `/ns/<ns>/lattice/forget`) scrubbing engine layers, disk `trajectory.jsonl` WAL + `epistemic_state.json`, AND proxy `frozen_transform_cache` and `idempotency_cache`, returning JSON `ErasureReceipt`
   - Zone-0 volatile token hoisting (`PrefixCacheAligner`)
   - Memoized `sha256(raw) -> crushed_text` live-zone compression guaranteeing 100% Byte-Faithful Frozen Prefixes across repeated turns
   - Lossless Merkle archival (`GET /lattice/artifact/<hash>`)

@@ -369,4 +369,59 @@ impl TrustLattice {
             claimants.retain(|(cid, _)| *cid != id);
         }
     }
+
+    /// Exports a JSON-safe lossless snapshot for crash-safe disk persistence.
+    pub fn export_snapshot(&self) -> TrustLatticeSnapshot {
+        TrustLatticeSnapshot {
+            records: self.records.values().cloned().collect(),
+            corroborations: self
+                .corroboration_index
+                .iter()
+                .map(|((rk, ah), srcs)| (rk.clone(), ah.clone(), srcs.clone()))
+                .collect(),
+            resource_claimants: self
+                .resource_claimants
+                .iter()
+                .map(|(rk, list)| (rk.clone(), list.clone()))
+                .collect(),
+            min_assembly_tier: self.min_assembly_tier,
+            total_quarantined: self.total_quarantined,
+            total_conflicts_resolved: self.total_conflicts_resolved,
+        }
+    }
+
+    /// Restores a `TrustLattice` losslessly from a persisted `TrustLatticeSnapshot`.
+    pub fn from_snapshot(snap: TrustLatticeSnapshot) -> Self {
+        let mut records = BTreeMap::new();
+        for r in snap.records {
+            records.insert(r.node_id, r);
+        }
+        let mut corroboration_index = BTreeMap::new();
+        for (rk, ah, srcs) in snap.corroborations {
+            corroboration_index.insert((rk, ah), srcs);
+        }
+        let mut resource_claimants = BTreeMap::new();
+        for (rk, list) in snap.resource_claimants {
+            resource_claimants.insert(rk, list);
+        }
+        Self {
+            records,
+            corroboration_index,
+            resource_claimants,
+            min_assembly_tier: snap.min_assembly_tier,
+            total_quarantined: snap.total_quarantined,
+            total_conflicts_resolved: snap.total_conflicts_resolved,
+        }
+    }
+}
+
+/// JSON-serializable persistence snapshot of `TrustLattice`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustLatticeSnapshot {
+    pub records: Vec<TrustRecord>,
+    pub corroborations: Vec<(ResourceKey, ArtifactHash, BTreeSet<String>)>,
+    pub resource_claimants: Vec<(ResourceKey, Vec<(NodeId, ArtifactHash)>)>,
+    pub min_assembly_tier: TrustTier,
+    pub total_quarantined: u64,
+    pub total_conflicts_resolved: u64,
 }

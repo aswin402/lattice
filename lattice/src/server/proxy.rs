@@ -68,6 +68,8 @@ pub struct ProxyStats {
     pub namespaces_active: usize,
     #[serde(default)]
     pub idempotent_replays: u64,
+    #[serde(default)]
+    pub injections_quarantined: u64,
 }
 
 struct NamespaceBucket {
@@ -636,6 +638,7 @@ fn intercept_llm_payload(
     st.stats.tokens_in_raw += delta.tokens_in_raw;
     st.stats.tokens_out_compressed += delta.tokens_out_compressed;
     st.stats.tokens_saved += delta.tokens_saved;
+    st.stats.injections_quarantined += delta.injections_quarantined;
     st.stats.namespaces_active = st.namespaces_active();
 
     let encoded = serde_json::to_vec(&json_val).ok()?;
@@ -703,6 +706,33 @@ fn compress_content_value(
 ) {
     match content {
         Value::String(text) => {
+            // Wire-level zero-LLM prompt-injection quarantine on incoming tool outputs (`tool_result` /
+            // `role: "tool"` / `function_call_output`) BEFORE any LLM sees untrusted instructions!
+            if always_try && !is_trusted_local_workspace_tool(tool_name) {
+                let screening = crate::features::screen_security_hazards(text);
+                if screening.is_prompt_injection {
+                    let orig_toks = estimate_tokens_fast(text, bucket.engine.bytes_per_token());
+                    let hash = bucket
+                        .engine
+                        .archive_raw_payload(text)
+                        .unwrap_or_else(|_| MerkleStore::hash_bytes(text.as_bytes()));
+                    let replacement = format!(
+                        "[LATTICE_QUARANTINED ref={} tool={} signals={}] External payload blocked by zero-LLM prompt-injection guard. Forensics: GET /lattice/artifact/{}",
+                        hash,
+                        tool_name,
+                        screening.matched_signals.join(","),
+                        hash.0
+                    );
+                    let out_toks =
+                        estimate_tokens_fast(&replacement, bucket.engine.bytes_per_token());
+                    delta.tokens_in_raw += orig_toks as u64;
+                    delta.tokens_out_compressed += out_toks as u64;
+                    delta.tokens_saved += orig_toks.saturating_sub(out_toks) as u64;
+                    delta.injections_quarantined += 1;
+                    *text = replacement;
+                    return;
+                }
+            }
             if text.len() < 384 || (!always_try && text.len() < 1024) {
                 let toks = estimate_tokens_fast(text, bucket.engine.bytes_per_token());
                 delta.tokens_in_raw += toks as u64;
@@ -789,6 +819,13 @@ fn memoized_crush_text(
         }
         Err(_) => None,
     }
+}
+
+fn is_trusted_local_workspace_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "read_file" | "edit_file" | "write_file" | "git_diff" | "run_tests"
+    )
 }
 
 fn find_header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

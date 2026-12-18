@@ -21,6 +21,6 @@ pub use telemetry::{ToolProfileStats, ToolTelemetryMatrix};
 pub use tools_router::{DisclosureLevel, ToolSkillRouter};
 pub use trust::{
     is_external_untrusted_tool, screen_security_hazards, ConflictResolution,
-    SecurityScreeningReport, TrustLattice, TrustRecord, TrustTier,
+    SecurityScreeningReport, TrustLattice, TrustLatticeSnapshot, TrustRecord, TrustTier,
 };
 pub use ttsr::{StreamRuleSpec, TtsrEngine, TtsrInterrupt};

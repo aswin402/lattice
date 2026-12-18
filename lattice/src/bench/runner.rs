@@ -221,7 +221,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 12-workload x 11-strategy benchmark arena (LATTICE v0.0.4 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
+/// Runs the complete 12-workload x 11-strategy benchmark arena (LATTICE v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -245,7 +245,7 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
             wl,
         )?);
         all_results.push(run_lattice_on_workload(
-            "LATTICE(v0.0.4)",
+            "LATTICE(v0.0.5)",
             AblationConfig::default(),
             wl,
         )?);
@@ -257,7 +257,7 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.4", AblationConfig::default()),
+        ("LATTICE:v0.0.5", AblationConfig::default()),
         ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),

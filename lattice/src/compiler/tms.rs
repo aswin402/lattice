@@ -83,7 +83,7 @@ pub fn classify_span_relation(
 }
 
 /// Layer 1d SCC-Safe DRed Justification-Based Truth Maintenance Engine.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TruthMaintenanceGraph {
     /// Monotonic state revision incremented on every base retraction or registration.
     revision: u64,

@@ -129,15 +129,29 @@ pub struct BitemporalRecord {
 }
 
 /// Layer 1e Bitemporal Index tracking orthogonal `(valid_at, known_at)` state across the trajectory.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct BitemporalIndex {
     records: BTreeMap<NodeId, BitemporalRecord>,
+    #[serde(skip)]
     by_resource: BTreeMap<ResourceKey, Vec<NodeId>>,
 }
 
 impl BitemporalIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rebuilds secondary `by_resource` index after deserialization from disk.
+    pub fn rebuild_indices(&mut self) {
+        self.by_resource.clear();
+        for (&nid, rec) in &self.records {
+            if let Some(rk) = &rec.resource {
+                let list = self.by_resource.entry(rk.clone()).or_default();
+                if !list.contains(&nid) {
+                    list.push(nid);
+                }
+            }
+        }
     }
 
     pub fn record_node(
@@ -222,6 +236,25 @@ impl BitemporalIndex {
             }
         }
         conflicts
+    }
+
+    /// Detects pairwise overlapping temporal records across ALL tracked resources using Allen's algebra.
+    pub fn all_temporal_conflicts(&self) -> Vec<(ResourceKey, NodeId, NodeId, AllenRelation)> {
+        let mut all = Vec::new();
+        for rk in self.by_resource.keys() {
+            for (a, b, rel) in self.detect_temporal_conflicts(rk) {
+                all.push((rk.clone(), a, b, rel));
+            }
+        }
+        all
+    }
+
+    /// Returns total count of active/historical Allen-overlapping temporal intervals across all resources.
+    pub fn total_temporal_conflicts(&self) -> usize {
+        self.by_resource
+            .keys()
+            .map(|rk| self.detect_temporal_conflicts(rk).len())
+            .sum()
     }
 
     pub fn get(&self, node_id: NodeId) -> Option<&BitemporalRecord> {

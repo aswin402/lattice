@@ -598,6 +598,54 @@ impl McpServer {
                 }
             }
 
+            "lattice_query_bitemporal" => {
+                let valid_at = args
+                    .get("valid_at")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing required integer parameter 'valid_at'".to_string())?;
+                let known_at = args
+                    .get("known_at")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(valid_at);
+                let include_conflicts = args
+                    .get("include_conflicts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                let out = engine
+                    .execute_tool(HarnessToolCall::QueryBitemporal { valid_at, known_at })
+                    .map_err(|e| format!("query_bitemporal failed: {e}"))?;
+
+                match out {
+                    HarnessToolOutput::BitemporalSlice(nodes) => {
+                        let conflicts: Vec<Value> = if include_conflicts {
+                            engine
+                                .bitemporal()
+                                .all_temporal_conflicts()
+                                .into_iter()
+                                .map(|(rk, a, b, rel)| {
+                                    json!({
+                                        "resource": rk.to_string(),
+                                        "node_a": a.0,
+                                        "node_b": b.0,
+                                        "allen_relation": format!("{rel:?}")
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(json!({
+                            "valid_at": valid_at,
+                            "known_at": known_at,
+                            "node_ids": nodes.into_iter().map(|n| n.0).collect::<Vec<_>>(),
+                            "temporal_conflicts": conflicts
+                        }))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
             other => Err(format!("unknown LATTICE MCP tool: '{other}'")),
         }
     }
@@ -754,6 +802,20 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
                 }
+            }
+        }),
+        json!({
+            "name": "lattice_query_bitemporal",
+            "description": "Executes a bitemporal as_of(valid_at, known_at) slice query over LATTICE's Allen-13 BitemporalIndex and optionally reports overlapping temporal interval conflicts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "valid_at": { "type": "integer", "minimum": 0, "description": "World-time turn index to query validity at" },
+                    "known_at": { "type": "integer", "minimum": 0, "description": "Knowledge-time turn index (defaults to valid_at)" },
+                    "include_conflicts": { "type": "boolean", "default": true, "description": "Include Allen-13 overlapping temporal conflicts" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["valid_at"]
             }
         }),
     ]

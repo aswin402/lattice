@@ -412,16 +412,32 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
             .iter()
             .map(|i| (i.content_hash.clone(), i.tokens))
             .collect();
-        let mut shared_toks = 0usize;
+        let mut raw_shared_toks = 0usize;
         if model.pricing.supports_prefix_cache {
             for (a, b) in prev_wire_hashes.iter().zip(curr_hashes.iter()) {
                 if a.0 == b.0 {
-                    shared_toks += b.1;
+                    raw_shared_toks += b.1;
                 } else {
                     break;
                 }
             }
         }
+        // Symmetric physical KV-cache block flooring & min-prefix floor (matches real OpenAI/DeepSeek/LMCache physics).
+        let shared_toks = if model.pricing.supports_prefix_cache {
+            let c = model.pricing.cache_block_tokens.max(1);
+            let aligned = if c > 1 {
+                (raw_shared_toks / c) * c
+            } else {
+                raw_shared_toks
+            };
+            if aligned >= model.pricing.min_cache_prefix_tokens {
+                aligned
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let uncached_toks = active_tokens.saturating_sub(shared_toks);
         let mut turn_cost = if model.pricing.supports_prefix_cache {
             (shared_toks as f64) * model.pricing.c_cache()

@@ -40,7 +40,7 @@ fmt:
 fmt-check:
     forge fmt --manifest-path {{manifest}} -- --check
 
-# Run full 12-workload x 11-strategy benchmark arena (LATTICE v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
+# Run full 14-workload x 12-strategy benchmark arena (LATTICE v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
 bench *args: (release args)
     ./{{bin_rel}} bench
 
@@ -48,7 +48,7 @@ bench *args: (release args)
 bench-json *args: (release args)
     ./{{bin_rel}} bench --json
 
-# Run 22-variant controlled scientific ablation study across all mathematical layers
+# Run 28-variant controlled scientific ablation study across all mathematical layers
 ablate *args: (release args)
     ./{{bin_rel}} ablate
 

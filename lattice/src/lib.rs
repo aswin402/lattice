@@ -27,11 +27,14 @@ pub use compiler::{
 pub use engine::{CompressedPayloadReport, LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
+    compute_rolling_chunk_chain, diff_rolling_chunk_chains, hmac_sha256_hex, ChunkChainReport,
     ConflictResolution, ContextStateSnapshot, ContractLattice, DecisionLedger, DecisionRecord,
     DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
     PrefixCacheAligner, ProfileSnapshot, ScopedContract, SubagentAccessMode, SubagentBrief,
-    SubagentHandoff, ToolTelemetryMatrix, TrustLattice, TrustTier,
+    SubagentHandoff, ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
 };
+pub use graph::{ClosedBlockWardTree, TreeRetrievalReport};
+pub use invariants::PinLease;
 pub use server::{LatticeProxy, McpServer, ProxyConfig, ProxyStats};
 pub use transform::ContentKind;
 pub use types::{

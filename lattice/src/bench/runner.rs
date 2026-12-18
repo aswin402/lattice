@@ -221,7 +221,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 12-workload x 11-strategy benchmark arena (LATTICE v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
+/// Runs the complete 14-workload x 12-strategy benchmark arena (LATTICE v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -246,6 +246,11 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
         )?);
         all_results.push(run_lattice_on_workload(
             "LATTICE(v0.0.5)",
+            AblationConfig::v0_0_5_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.6)",
             AblationConfig::default(),
             wl,
         )?);
@@ -253,11 +258,12 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     Ok(all_results)
 }
 
-/// Runs controlled scientific ablations removing each mathematical layer one at a time (22 variants).
+/// Runs controlled scientific ablations removing each mathematical layer one at a time (28 variants).
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.5", AblationConfig::default()),
+        ("LATTICE:v0.0.6", AblationConfig::default()),
+        ("LATTICE:v0.0.5", AblationConfig::v0_0_5_reference()),
         ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
@@ -265,6 +271,41 @@ pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
             "LATTICE:RandSki",
             AblationConfig {
                 randomized_ski_rental: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-ChunkAlign",
+            AblationConfig {
+                enable_chunk_alignment: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-WardTree",
+            AblationConfig {
+                enable_ward_tree: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-UcbSpread",
+            AblationConfig {
+                enable_ucb_spread: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-EntropyBeam",
+            AblationConfig {
+                enable_entropy_beam: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-FoldVariance",
+            AblationConfig {
+                enable_fold_variance: false,
                 ..Default::default()
             },
         ),

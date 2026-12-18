@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 12-workload x 11-strategy benchmark arena (LATTICE v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
+    /// Run full 14-workload x 12-strategy benchmark arena (LATTICE v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -62,6 +62,15 @@ enum Command {
         /// Optional persistent state directory for lossless Merkle recovery across restarts
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Inject proxy-derived HMAC-SHA256 `cache_salt` and `kv_transfer_params` for vLLM/LMCache/SGLang upstreams (CVE-2025-46570)
+        #[arg(long, default_value_t = false)]
+        inject_cache_salt: bool,
+        /// Optional operator secret used to compute per-tenant HMAC-SHA256 `cache_salt`
+        #[arg(long)]
+        cache_salt_secret: Option<String>,
+        /// Optional `lmcache.v1.api_server` HTTP base URL for fail-open `/evict` broadcasts on `/lattice/forget`
+        #[arg(long)]
+        lmcache_controller: Option<String>,
     },
     /// Evaluate LATTICE against a recorded OpenAI/Anthropic/SWE-bench JSONL conversation trace (or built-in sample)
     Eval {
@@ -124,12 +133,18 @@ fn main() -> Result<()> {
             listen,
             upstream,
             state_dir,
+            inject_cache_salt,
+            cache_salt_secret,
+            lmcache_controller,
         } => {
             let proxy = LatticeProxy::bind(ProxyConfig {
                 listen_addr: listen,
                 upstream_base_url: upstream.clone(),
                 state_dir,
                 model: ModelSpec::anthropic_200k(),
+                inject_cache_salt,
+                cache_salt_secret,
+                lmcache_controller_url: lmcache_controller,
             })?;
             eprintln!(
                 "LATTICE proxy v{} listening on http://{} -> {}",

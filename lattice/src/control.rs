@@ -55,6 +55,9 @@ pub struct OnlineController {
     total_cache_read_tokens: u64,
     /// Historical telemetry log.
     history: Vec<TurnTelemetry>,
+    /// v0.0.6 (LSA UCB spread sketch): online-calibrated spread multiplier z_t for anisotropic
+    /// bucket scoring `c_b · q + z_t * ||S_b^T q||_2` (zero hardcoded z!).
+    ucb_spread_z: f64,
 }
 
 impl OnlineController {
@@ -71,6 +74,31 @@ impl OnlineController {
             total_prompt_tokens_sent: 0,
             total_cache_read_tokens: 0,
             history: Vec::new(),
+            ucb_spread_z: 1.0,
+        }
+    }
+
+    pub fn ucb_spread_z(&self) -> f64 {
+        self.ucb_spread_z
+    }
+
+    /// Online closed-loop calibration of the Ward Context Tree UCB spread multiplier `z_t`:
+    /// expands `z_t` immediately whenever a verified SSA page fault or cold `FetchArtifact` hits
+    /// a node pruned by hierarchical beam descent, and decays gently on rot loops.
+    pub fn update_ucb_spread_z(
+        &mut self,
+        pruned_bucket_faults: usize,
+        rot_loop_detected: bool,
+        enable_online_control: bool,
+    ) {
+        if !enable_online_control {
+            return;
+        }
+        if pruned_bucket_faults > 0 {
+            let boost = (0.28 * pruned_bucket_faults as f64).clamp(0.0, 0.80).exp();
+            self.ucb_spread_z = (self.ucb_spread_z * boost).clamp(0.25, 3.5);
+        } else if rot_loop_detected {
+            self.ucb_spread_z = (self.ucb_spread_z * 0.90).clamp(0.25, 3.5);
         }
     }
 

@@ -4,7 +4,7 @@ pub mod ssa;
 pub mod temporal;
 pub mod tms;
 
-pub use dominators::{find_sese_fold_candidates, SeseFoldCandidate};
+pub use dominators::{extract_causal_micro_pools, find_sese_fold_candidates, SeseFoldCandidate};
 pub use pdg::{PdgEdgeKind, ProgramDependenceGraph};
 pub use ssa::{
     PageFaultKind, PhiMerge, ResolvedLesson, ResourceState, SsaStepReport, SsaTracker,

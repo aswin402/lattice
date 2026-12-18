@@ -139,6 +139,15 @@ impl CorpusBm25 {
         self.doc_len.len()
     }
 
+    pub fn term_df(&self, term: &str) -> usize {
+        self.df.get(term).copied().unwrap_or(0)
+    }
+
+    /// Ambient sparse vocabulary dimensionality `D` (number of distinct indexed terms).
+    pub fn vocab_size(&self) -> usize {
+        self.df.len()
+    }
+
     pub fn avgdl(&self) -> f64 {
         let n = self.num_docs();
         if n == 0 {
@@ -375,6 +384,18 @@ impl CorpusBm25 {
         query_text: &str,
         exclude_ids: &HashSet<NodeId>,
     ) -> HashMap<NodeId, f64> {
+        self.normalized_scores_hybrid_for_subset(query_text, exclude_ids, None)
+    }
+
+    /// Subset-scoped hybrid BM25 + Char-3gram Morphology + Online Corpus PPMI scoring.
+    /// When `allowed_ids` is `Some(subset)` (e.g. from Layer 3e Closed-Block Ward Context Tree),
+    /// skips scoring pruned historical nodes for sublinear CPU latency on ultra-long trajectories!
+    pub fn normalized_scores_hybrid_for_subset(
+        &self,
+        query_text: &str,
+        exclude_ids: &HashSet<NodeId>,
+        allowed_ids: Option<&HashSet<NodeId>>,
+    ) -> HashMap<NodeId, f64> {
         let q_terms = tokenize_identifiers(query_text);
         if q_terms.is_empty() {
             return HashMap::new();
@@ -382,7 +403,16 @@ impl CorpusBm25 {
         let morph_expanded = self.expand_query_morphology(&q_terms, 6);
         let ppmi_expanded = self.expand_query_ppmi(&q_terms, 6);
 
-        let mut exact_map: HashMap<NodeId, f64> = HashMap::with_capacity(self.doc_tf.len());
+        let target_ids: Vec<NodeId> = match allowed_ids {
+            Some(subset) => subset
+                .iter()
+                .copied()
+                .filter(|id| self.doc_tf.contains_key(id))
+                .collect(),
+            None => self.doc_tf.keys().copied().collect(),
+        };
+
+        let mut exact_map: HashMap<NodeId, f64> = HashMap::with_capacity(target_ids.len());
         let mut morph_map: HashMap<NodeId, f64> = HashMap::new();
         let mut ppmi_map: HashMap<NodeId, f64> = HashMap::new();
 
@@ -390,7 +420,7 @@ impl CorpusBm25 {
         let mut max_morph = 0.0_f64;
         let mut max_ppmi = 0.0_f64;
 
-        for &id in self.doc_tf.keys() {
+        for &id in &target_ids {
             let se = self.score_doc(id, &q_terms);
             if se > 0.0 {
                 if !exclude_ids.contains(&id) {
@@ -428,8 +458,8 @@ impl CorpusBm25 {
             max_ppmi = ppmi_map.values().copied().fold(0.0_f64, f64::max);
         }
 
-        let mut combined: HashMap<NodeId, f64> = HashMap::with_capacity(self.doc_tf.len());
-        for &id in self.doc_tf.keys() {
+        let mut combined: HashMap<NodeId, f64> = HashMap::with_capacity(target_ids.len());
+        for id in target_ids {
             let e_norm = if max_exact > 0.0 {
                 (exact_map.get(&id).copied().unwrap_or(0.0) / max_exact).clamp(0.0, 1.0)
             } else {
@@ -490,15 +520,44 @@ impl CorpusBm25 {
     }
 
     /// Returns top-k lexical neighbors for `target` (used for sparse non-code graph edges).
+    /// Uses inverted posting lists (`term_docs`) instead of O(|V|) full-corpus scanning so
+    /// ultra-long trajectories stay sublinear!
     pub fn top_k_neighbors(&self, target: NodeId, k: usize) -> Vec<(NodeId, f64)> {
         if k == 0 {
             return Vec::new();
         }
-        let mut scored: Vec<(NodeId, f64)> = self
-            .doc_tf
-            .keys()
-            .filter(|&&id| id != target)
-            .filter_map(|&id| {
+        let Some(tfa) = self.doc_tf.get(&target) else {
+            return Vec::new();
+        };
+        if tfa.is_empty() {
+            return Vec::new();
+        }
+        // Gather candidate documents sharing at least one non-ubiquitous term with `target`.
+        let n_docs = self.doc_len.len().max(1);
+        let max_df = ((n_docs * 2) / 3).max(8);
+        let mut cand_counts: HashMap<NodeId, usize> = HashMap::new();
+        for term in tfa.keys() {
+            if let Some(postings) = self.term_docs.get(term) {
+                if postings.len() > max_df && n_docs > 24 {
+                    continue;
+                }
+                for &doc_id in postings {
+                    if doc_id != target {
+                        *cand_counts.entry(doc_id).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut cands: Vec<(usize, NodeId)> = cand_counts
+            .into_iter()
+            .map(|(id, c)| (c, id))
+            .collect();
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        cands.truncate(64);
+
+        let mut scored: Vec<(NodeId, f64)> = cands
+            .into_iter()
+            .filter_map(|(_, id)| {
                 let sim = self.lexical_overlap(target, id);
                 if sim > 0.05 {
                     Some((id, sim))

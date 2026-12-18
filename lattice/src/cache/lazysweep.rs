@@ -12,6 +12,8 @@ pub struct SweepDecision {
     pub accumulated_rent: f64,
     pub buy_price: f64,
     pub dead_tokens_reclaimable: usize,
+    /// Backward intra-chunk KV bleed tokens (`T_prefix(i*) mod cache_block_tokens`) incurred at `cut_index`.
+    pub chunk_bleed_tokens: usize,
     pub reason: SweepReason,
 }
 
@@ -19,6 +21,7 @@ pub struct SweepDecision {
 pub enum SweepReason {
     RentAppendOnly,
     LazySweepBreakEven,
+    CacheBlendBreakEven,
     HardUsableCeiling,
     PortalZeroBuyVisibility,
     UncachedEagerSweep,
@@ -81,6 +84,7 @@ impl LazySweepScheduler {
 
     /// Evaluates per-turn dead-token rent, computes the O(t) optimal prefix-preserving cut frontier i*,
     /// and decides whether to Rent (keep prefix immutable for ~100% KV-cache hit) or Buy (execute sweep).
+    /// Backward-compatible wrapper calling `evaluate_unified` with chunk alignment enabled and no blend flags.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &mut self,
@@ -94,21 +98,65 @@ impl LazySweepScheduler {
         rot_rent_delta: f64,
         enable_lazysweep: bool,
     ) -> SweepDecision {
+        self.evaluate_unified(
+            ordered_nodes,
+            marked_dead,
+            killed_set,
+            pricing,
+            current_tokens,
+            effective_window,
+            usable_window,
+            rot_rent_delta,
+            enable_lazysweep,
+            true,
+            None,
+        )
+    }
+
+    /// Unified 4-Regime Ski-Rental Evaluator (Uncached, Strict Prefix, LMCache CacheBlend r in (0,1), PORTAL r=0)
+    /// incorporating exact physical chunk-boundary backward bleed (`T_prefix(i) mod cache_block_tokens`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_unified(
+        &mut self,
+        ordered_nodes: &[&DagNode],
+        marked_dead: &HashSet<NodeId>,
+        killed_set: &HashSet<NodeId>,
+        pricing: &ProviderPricing,
+        current_tokens: usize,
+        effective_window: usize,
+        usable_window: usize,
+        rot_rent_delta: f64,
+        enable_lazysweep: bool,
+        enable_chunk_alignment: bool,
+        blendable_per_pos: Option<&[bool]>,
+    ) -> SweepDecision {
         self.turns_since_sweep += 1;
 
-        // Calculate total currently reclaimable dead tokens AND provably-stale SSA-killed tokens.
-        let mut reclaimable_per_pos: Vec<usize> = Vec::with_capacity(ordered_nodes.len());
-        let mut live_per_pos: Vec<usize> = Vec::with_capacity(ordered_nodes.len());
+        // Calculate total currently reclaimable dead tokens, kept live tokens, and stale SSA-killed tokens.
+        let n = ordered_nodes.len();
+        let mut reclaimable_per_pos: Vec<usize> = Vec::with_capacity(n);
+        let mut live_per_pos: Vec<usize> = Vec::with_capacity(n);
+        let mut blended_live_per_pos: Vec<usize> = Vec::with_capacity(n);
+        let mut unblended_live_per_pos: Vec<usize> = Vec::with_capacity(n);
         let mut total_reclaimable = 0usize;
         let mut stale_killed_tokens = 0usize;
 
-        for node in ordered_nodes {
+        for (idx, node) in ordered_nodes.iter().enumerate() {
             let tok = node.active_token_count();
+            let is_blendable = pricing.supports_cache_blend
+                && enable_chunk_alignment
+                && blendable_per_pos
+                    .and_then(|flags| flags.get(idx).copied())
+                    .unwrap_or(false);
             if marked_dead.contains(&node.id) && node.is_full_tool_span() {
                 // Reclaimable savings = current full tokens minus compact stub (~48 tokens).
                 let savings = tok.saturating_sub(48);
+                let stub_toks = 48.min(tok);
                 reclaimable_per_pos.push(savings);
-                live_per_pos.push(48.min(tok));
+                live_per_pos.push(stub_toks);
+                // Newly emitted stub text must always be prefilled (never cached in prior chunks).
+                blended_live_per_pos.push(0);
+                unblended_live_per_pos.push(stub_toks);
                 total_reclaimable += savings;
                 if killed_set.contains(&node.id) {
                     stale_killed_tokens += savings;
@@ -116,6 +164,13 @@ impl LazySweepScheduler {
             } else {
                 reclaimable_per_pos.push(0);
                 live_per_pos.push(tok);
+                if is_blendable {
+                    blended_live_per_pos.push(tok);
+                    unblended_live_per_pos.push(0);
+                } else {
+                    blended_live_per_pos.push(0);
+                    unblended_live_per_pos.push(tok);
+                }
             }
         }
 
@@ -126,6 +181,7 @@ impl LazySweepScheduler {
                 accumulated_rent: self.accumulated_rent,
                 buy_price: 0.0,
                 dead_tokens_reclaimable: 0,
+                chunk_bleed_tokens: 0,
                 reason: SweepReason::RentAppendOnly,
             };
         }
@@ -142,6 +198,7 @@ impl LazySweepScheduler {
                 accumulated_rent: 0.0,
                 buy_price: 0.0,
                 dead_tokens_reclaimable: total_reclaimable,
+                chunk_bleed_tokens: 0,
                 reason: SweepReason::HardUsableCeiling,
             };
         }
@@ -156,6 +213,7 @@ impl LazySweepScheduler {
                 accumulated_rent: 0.0,
                 buy_price: 0.0,
                 dead_tokens_reclaimable: total_reclaimable,
+                chunk_bleed_tokens: 0,
                 reason: SweepReason::PortalZeroBuyVisibility,
             };
         }
@@ -171,6 +229,7 @@ impl LazySweepScheduler {
                 accumulated_rent: 0.0,
                 buy_price: 0.0,
                 dead_tokens_reclaimable: total_reclaimable,
+                chunk_bleed_tokens: 0,
                 reason: SweepReason::UncachedEagerSweep,
             };
         }
@@ -183,16 +242,12 @@ impl LazySweepScheduler {
                 accumulated_rent: 0.0,
                 buy_price: 0.0,
                 dead_tokens_reclaimable: total_reclaimable,
+                chunk_bleed_tokens: 0,
                 reason: SweepReason::AblationImmediateSweep,
             };
         }
 
-        // Case 4: Prefix-cached API -> Compute exact per-turn rent r_t and O(t) optimal cut frontier i*.
-        // Combines:
-        // 1. Exact Ski-Rental cash rent on dead cached tokens (`c_cache * total_reclaimable`)
-        // 2. Super-L_eff convex attention-dilution rent (`rot_rent_delta`)
-        // 3. Semantic SSA Context-Clash rent on provably superseded snapshots (`stale_killed_tokens`)
-        //    so contradictory older versions of edited files cannot linger indefinitely!
+        // Case 4: Prefix-cached / CacheBlend API -> Exact per-turn rent r_t and O(t) optimal cut frontier i*.
         let c_cache = pricing.c_cache();
         let excess_rot = if current_tokens > effective_window {
             rot_rent_delta.max(0.0)
@@ -203,8 +258,6 @@ impl LazySweepScheduler {
             (stale_killed_tokens as f64 / current_tokens.max(1) as f64).clamp(0.0, 1.0);
         let u_eff = (current_tokens as f64 / effective_window.max(2048) as f64).clamp(0.0, 4.0);
         let rot_economic_weight = pricing.c_prefill() * (effective_window.max(2048) as f64) * 0.24;
-        // Smooth utilization-scaled SSA Context-Clash rent (zero hardcoded cutoff!):
-        // vanishes on compact prompts (u_eff << 1) so KV hit stays ~90%, engages smoothly as L -> L_eff.
         let clash_rent = pricing.c_prefill()
             * (stale_killed_tokens as f64)
             * stale_clash_ratio
@@ -213,23 +266,46 @@ impl LazySweepScheduler {
         let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot + clash_rent;
         self.accumulated_rent += r_t;
 
-        // O(t) prefix/suffix sum scan to find optimal cut frontier i* minimizing:
-        //   buy_cost(i) + H_hat * c_cache * residual_dead(0..i)
-        let n = ordered_nodes.len();
+        // O(t) prefix/suffix sum scan including exact physical chunk-boundary backward bleed:
+        //   P_buy(i) = (c_write - c_cache) * (r * suffix_blended_live(i) + suffix_unblended_live(i) + (T_prefix(i) mod C))
         let mut prefix_dead = vec![0usize; n + 1];
+        let mut prefix_live = vec![0usize; n + 1];
         for i in 0..n {
             prefix_dead[i + 1] = prefix_dead[i] + reclaimable_per_pos[i];
+            prefix_live[i + 1] = prefix_live[i] + live_per_pos[i];
         }
-        let mut suffix_live = vec![0usize; n + 1];
+        let mut suffix_blended = vec![0usize; n + 1];
+        let mut suffix_unblended = vec![0usize; n + 1];
         for i in (0..n).rev() {
-            suffix_live[i] = suffix_live[i + 1] + live_per_pos[i];
+            suffix_blended[i] = suffix_blended[i + 1] + blended_live_per_pos[i];
+            suffix_unblended[i] = suffix_unblended[i + 1] + unblended_live_per_pos[i];
         }
+
+        let chunk_granularity = if enable_chunk_alignment {
+            pricing.cache_block_tokens.max(1)
+        } else {
+            1
+        };
+        let blend_r = if pricing.supports_cache_blend && enable_chunk_alignment {
+            pricing.blend_recompute_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
         // Horizon estimate H_hat derived from break-even ratio (write - cache) / cache (no magic constant!).
         let h_hat = (write_minus_cache / c_cache.max(1e-12)).clamp(2.0, 32.0);
         let mut best_cut = first_reclaimable_index(&reclaimable_per_pos);
         let mut best_obj = f64::INFINITY;
-        let mut best_buy = write_minus_cache * (suffix_live[best_cut] as f64);
+        let init_bleed = if chunk_granularity > 1 {
+            prefix_live[best_cut.min(n)] % chunk_granularity
+        } else {
+            0
+        };
+        let mut best_bleed = init_bleed;
+        let mut best_buy = write_minus_cache
+            * (blend_r * (suffix_blended[best_cut.min(n)] as f64)
+                + (suffix_unblended[best_cut.min(n)] as f64)
+                + (init_bleed as f64));
 
         for i in 0..n {
             // Only consider cut positions that actually reclaim dead tokens in [i..n).
@@ -241,29 +317,60 @@ impl LazySweepScheduler {
             if i == 0 && matches!(ordered_nodes[0].kind, crate::types::NodeKind::System(_)) {
                 continue;
             }
-            let buy_i = write_minus_cache * (suffix_live[i] as f64);
-            let residual_rent_i = h_hat * c_cache * (prefix_dead[i] as f64);
+            // Backward intra-chunk bleed: mutating at T_prefix(i) invalidates the unaligned leading
+            // slice of chunk floor(T_prefix(i) / C) containing T_prefix(i).
+            let bleed_i = if chunk_granularity > 1 {
+                prefix_live[i] % chunk_granularity
+            } else {
+                0
+            };
+            let effective_recompute_toks = blend_r * (suffix_blended[i] as f64)
+                + (suffix_unblended[i] as f64)
+                + (bleed_i as f64);
+            let buy_i = write_minus_cache * effective_recompute_toks;
+            // Exact post-sweep residual rent: cache rent on unswept prefix_dead[i], PLUS residual
+            // attention-rot rent ONLY if cutting at `i` still leaves post_sweep_tokens > effective_window!
+            let post_sweep_toks = current_tokens.saturating_sub(reclaimed_from_i);
+            let residual_rot_frac = if current_tokens > effective_window && post_sweep_toks > effective_window {
+                ((post_sweep_toks - effective_window) as f64
+                    / (current_tokens - effective_window).max(1) as f64)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let residual_turn_rent = c_cache * (prefix_dead[i] as f64)
+                + rot_economic_weight * excess_rot * residual_rot_frac;
+            let residual_rent_i = h_hat * residual_turn_rent;
             let obj = buy_i + residual_rent_i;
             if obj < best_obj {
                 best_obj = obj;
                 best_cut = i;
                 best_buy = buy_i;
+                best_bleed = bleed_i;
             }
         }
 
         let effective_threshold = best_buy * self.rand_threshold_factor;
         let reclaimed_at_best = total_reclaimable.saturating_sub(prefix_dead[best_cut]);
+        let reclaimed_frac = (reclaimed_at_best as f64) / (total_reclaimable.max(1) as f64);
+        let attributed_rent = self.accumulated_rent * reclaimed_frac;
 
-        if self.accumulated_rent >= effective_threshold && reclaimed_at_best > 0 {
-            let acc = self.accumulated_rent;
+        if attributed_rent >= effective_threshold && reclaimed_at_best > 0 {
+            let unswept_rent = self.accumulated_rent * (1.0 - reclaimed_frac).clamp(0.0, 1.0);
             self.on_sweep_committed();
+            self.accumulated_rent = unswept_rent;
             SweepDecision {
                 should_sweep: true,
                 cut_index: best_cut,
-                accumulated_rent: acc,
+                accumulated_rent: attributed_rent,
                 buy_price: best_buy,
                 dead_tokens_reclaimable: reclaimed_at_best,
-                reason: SweepReason::LazySweepBreakEven,
+                chunk_bleed_tokens: best_bleed,
+                reason: if pricing.supports_cache_blend && enable_chunk_alignment {
+                    SweepReason::CacheBlendBreakEven
+                } else {
+                    SweepReason::LazySweepBreakEven
+                },
             }
         } else {
             SweepDecision {
@@ -272,6 +379,7 @@ impl LazySweepScheduler {
                 accumulated_rent: self.accumulated_rent,
                 buy_price: best_buy,
                 dead_tokens_reclaimable: reclaimed_at_best,
+                chunk_bleed_tokens: best_bleed,
                 reason: SweepReason::RentAppendOnly,
             }
         }

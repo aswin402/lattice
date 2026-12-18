@@ -138,6 +138,60 @@ pub fn solve_goldilocks_context(
     enable_zstd_info: bool,
     enable_submodular: bool,
 ) -> OptimizationResult {
+    solve_goldilocks_context_with_tree(
+        ordered_nodes,
+        pinned_set,
+        killed_set,
+        None,
+        frontier_texts,
+        ppr_scores,
+        bm25_scores,
+        bm25_index,
+        cache_scores,
+        frequent_anchors,
+        pdg_distances,
+        articulation_nodes,
+        communities,
+        standalone_c_cache,
+        session_median_density,
+        weights,
+        lambda_t,
+        effective_window,
+        usable_window,
+        soft_envelope,
+        enable_zstd_info,
+        enable_submodular,
+    )
+}
+
+/// Layer 5b + 3e: Endogenous Goldilocks Submodular Optimizer with optional O(log |V|) Closed-Block
+/// Ward Context Tree prefiltering (`tree_pruned_nodes` skips expensive zstd/CELF scoring for
+/// non-pinned, non-anchor closed historical nodes excluded by UCB+Entropy beam descent).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context_with_tree(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    tree_pruned_nodes: Option<&HashSet<NodeId>>,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
     let mut selected_live: HashSet<NodeId> = pinned_set.clone();
     let mut marked_dead: HashSet<NodeId> = killed_set
         .iter()
@@ -208,6 +262,22 @@ pub fn solve_goldilocks_context(
         ) {
             selected_live.insert(node.id);
             continue;
+        }
+        // Layer 3e Sublinear Tree Prefilter: skip expensive zstd NCD + CELF scoring for closed-block
+        // nodes pruned by hierarchical UCB+Entropy beam descent (unless protected as an anchor,
+        // user-requested resource, or strong direct lexical match!).
+        if let Some(pruned) = tree_pruned_nodes {
+            if pruned.contains(&node.id)
+                && !frequent_anchors.contains(&node.id)
+                && !articulation_nodes.contains(&node.id)
+                && !node
+                    .referenced_resources
+                    .iter()
+                    .any(|r| requested_target_resources.contains(&r.to_string()))
+            {
+                marked_dead.insert(node.id);
+                continue;
+            }
         }
 
         let text = node.searchable_text();

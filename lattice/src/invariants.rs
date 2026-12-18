@@ -1,7 +1,7 @@
 use crate::compiler::{ResolvedLesson, SsaTracker};
 use crate::types::{DagNode, NodeId, NodeKind, SsaVersion};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Structured record of a grounded environment/tool failure preserved in the Failed-Attempts Ledger.
 /// Separates verified negative evidence (retained) from unverified agent hypotheses (evictable).
@@ -117,12 +117,20 @@ impl TailArtifactManifest {
     }
 }
 
+/// Turn-bounded, saturating-refcount pin lease (inspired by LMCache `TTLLock`).
+/// Structurally immune to negative refcounts (LMCache #2954) and permanently leaked manual pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinLease {
+    pub ref_count: u32,
+    pub expires_at_turn: Option<u64>,
+}
+
 /// Layer 2: Formal Logic Invariant Guard.
 /// Computes the non-evictable logical floor S_pin(t) via first-order predicates over execution state
 /// rather than brittle "keep last K turns" rules.
 #[derive(Debug, Default)]
 pub struct InvariantGuard {
-    manual_pins: HashSet<NodeId>,
+    manual_pins: HashMap<NodeId, PinLease>,
     loaded_rules: BTreeSet<String>,
     in_flight_tools: HashSet<NodeId>,
 }
@@ -133,11 +141,52 @@ impl InvariantGuard {
     }
 
     pub fn pin(&mut self, id: NodeId) {
-        self.manual_pins.insert(id);
+        let entry = self.manual_pins.entry(id).or_insert(PinLease {
+            ref_count: 0,
+            expires_at_turn: None,
+        });
+        entry.ref_count = entry.ref_count.saturating_add(1);
+        entry.expires_at_turn = None;
     }
 
+    /// Pins `id` with a turn-bounded `TTLLock`-style lease (`expires_at_turn` exclusive).
+    pub fn pin_with_lease(&mut self, id: NodeId, expires_at_turn: u64) {
+        let entry = self.manual_pins.entry(id).or_insert(PinLease {
+            ref_count: 0,
+            expires_at_turn: Some(expires_at_turn),
+        });
+        entry.ref_count = entry.ref_count.saturating_add(1);
+        entry.expires_at_turn = entry
+            .expires_at_turn
+            .map(|existing| existing.max(expires_at_turn));
+    }
+
+    /// Checked saturating unpin — repeated unpins can NEVER underflow ref_count below 0.
     pub fn unpin(&mut self, id: NodeId) {
-        self.manual_pins.remove(&id);
+        if let Some(lease) = self.manual_pins.get_mut(&id) {
+            lease.ref_count = lease.ref_count.saturating_sub(1);
+            if lease.ref_count == 0 {
+                self.manual_pins.remove(&id);
+            }
+        }
+    }
+
+    /// Reclaims all expired turn-bounded pin leases at `current_turn`.
+    pub fn expire_leases(&mut self, current_turn: u64) -> usize {
+        let before = self.manual_pins.len();
+        self.manual_pins.retain(|_, lease| match lease.expires_at_turn {
+            Some(exp) => current_turn < exp,
+            None => true,
+        });
+        before.saturating_sub(self.manual_pins.len())
+    }
+
+    pub fn active_pin_leases(&self) -> usize {
+        self.manual_pins.len()
+    }
+
+    pub fn pin_lease(&self, id: NodeId) -> Option<PinLease> {
+        self.manual_pins.get(&id).copied()
     }
 
     pub fn mark_rule_loaded(&mut self, rule_id: impl Into<String>) {
@@ -189,7 +238,7 @@ impl InvariantGuard {
             );
             let is_unresolved_err = unresolved.contains(&node.id);
             let is_in_flight = self.in_flight_tools.contains(&node.id);
-            let is_manual = self.manual_pins.contains(&node.id) || node.pinned_override;
+            let is_manual = self.manual_pins.contains_key(&node.id) || node.pinned_override;
             let is_latest_user = latest_user_id == Some(node.id);
             let is_latest_node = latest_node_id == Some(node.id);
 

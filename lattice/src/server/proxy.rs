@@ -15,8 +15,11 @@
 
 use crate::engine::LatticeEngine;
 use crate::error::{LatticeError, Result};
+use crate::features::prefix_aligner::{
+    compute_rolling_chunk_chain, diff_rolling_chunk_chains, hmac_sha256_hex,
+};
 use crate::store::MerkleStore;
-use crate::types::{AblationConfig, ApiUsageReport, ArtifactHash, ModelSpec};
+use crate::types::{AblationConfig, ApiUsageReport, ArtifactHash, ModelSpec, ProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +38,16 @@ pub struct ProxyConfig {
     pub upstream_base_url: String,
     pub state_dir: Option<PathBuf>,
     pub model: ModelSpec,
+    /// v0.0.6 (CVE-2025-46570): inject proxy-computed HMAC-SHA256 `cache_salt` and
+    /// `kv_transfer_params` (`lmcache.skip_save` / `lmcache.tag.*`) for vLLM/LMCache/SGLang upstreams.
+    /// Automatically active when `model.provider` is `LmCachePrefix` or `LmCacheBlend`.
+    pub inject_cache_salt: bool,
+    /// Operator secret used to derive per-tenant HMAC-SHA256 `cache_salt`.
+    /// When `None`, a process-local high-entropy key is derived deterministically at proxy startup.
+    pub cache_salt_secret: Option<String>,
+    /// Optional `lmcache.v1.api_server` HTTP base URL (e.g. `http://127.0.0.1:9000`) for advisory
+    /// fail-open `POST /evict` broadcasts on `POST /lattice/forget` (10th erasure layer).
+    pub lmcache_controller_url: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -44,6 +57,9 @@ impl Default for ProxyConfig {
             upstream_base_url: "https://api.anthropic.com".to_string(),
             state_dir: None,
             model: ModelSpec::anthropic_200k(),
+            inject_cache_salt: false,
+            cache_salt_secret: None,
+            lmcache_controller_url: None,
         }
     }
 }
@@ -70,6 +86,16 @@ pub struct ProxyStats {
     pub idempotent_replays: u64,
     #[serde(default)]
     pub injections_quarantined: u64,
+    #[serde(default)]
+    pub cache_salts_injected: u64,
+    #[serde(default)]
+    pub skip_save_guards: u64,
+    #[serde(default)]
+    pub proxy_chunk_bleed_tokens: u64,
+    #[serde(default)]
+    pub proxy_chunk_hit_ratio_est: f64,
+    #[serde(default)]
+    pub lmcache_evictions_sent: u64,
 }
 
 struct NamespaceBucket {
@@ -80,6 +106,9 @@ struct NamespaceBucket {
     /// SHA-256 request idempotency cache (`idem:<key>:<body_hash> -> transformed_body`) preventing
     /// duplicate billing & duplicate archiving on client retries.
     idempotency_cache: HashMap<String, Vec<u8>>,
+    /// Prior turn's canonical message hashes + LMCache rolling chained chunk hashes.
+    last_msg_hashes: Vec<(String, usize)>,
+    last_chunk_chain: Vec<String>,
 }
 
 struct ProxyState {
@@ -87,6 +116,9 @@ struct ProxyState {
     namespaces: BTreeMap<String, NamespaceBucket>,
     state_dir: Option<PathBuf>,
     model: ModelSpec,
+    inject_cache_salt: bool,
+    cache_salt_secret: Vec<u8>,
+    lmcache_controller_url: Option<String>,
     stats: ProxyStats,
 }
 
@@ -115,6 +147,8 @@ impl ProxyState {
                     engine,
                     frozen_transform_cache: HashMap::new(),
                     idempotency_cache: HashMap::new(),
+                    last_msg_hashes: Vec::new(),
+                    last_chunk_chain: Vec::new(),
                 },
             );
         }
@@ -167,15 +201,42 @@ impl LatticeProxy {
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
+        let inject_cache_salt = config.inject_cache_salt
+            || matches!(
+                config.model.provider,
+                ProviderKind::LmCachePrefix | ProviderKind::LmCacheBlend
+            );
+        let cache_salt_secret = match &config.cache_salt_secret {
+            Some(s) if !s.is_empty() => s.as_bytes().to_vec(),
+            _ => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let seed = format!(
+                    "lattice-proxy-ephemeral:{}:{}:{}",
+                    std::process::id(),
+                    local_addr,
+                    nanos
+                );
+                MerkleStore::hash_bytes(seed.as_bytes()).0.into_bytes()
+            }
+        };
+
         let state = Arc::new(Mutex::new(ProxyState {
             default_bucket: NamespaceBucket {
                 engine,
                 frozen_transform_cache: HashMap::new(),
                 idempotency_cache: HashMap::new(),
+                last_msg_hashes: Vec::new(),
+                last_chunk_chain: Vec::new(),
             },
             namespaces: BTreeMap::new(),
             state_dir: config.state_dir.clone(),
             model: config.model.clone(),
+            inject_cache_salt,
+            cache_salt_secret,
+            lmcache_controller_url: config.lmcache_controller_url.clone(),
             stats: ProxyStats {
                 calibrated_bytes_per_token: bpt,
                 namespaces_active: 1,
@@ -358,30 +419,62 @@ fn handle_connection(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let result = state.lock().ok().and_then(|mut st| {
-            let bucket = st.bucket_mut(&namespace).ok()?;
-            let receipt = bucket.engine.forget_semantic(&query, &reason, dry_run).ok()?;
-            if !dry_run {
-                // Also scrub erased hashes AND matching raw/crushed payloads from the proxy's
-                // frozen transform cache & idempotency cache so zero residue can ever replay!
-                let q_lower = query.to_ascii_lowercase();
-                let erased_hash_set: std::collections::HashSet<&str> = receipt
-                    .erased_artifacts
-                    .iter()
-                    .map(|h| h.0.as_str())
-                    .collect();
-                bucket.frozen_transform_cache.retain(|raw_h, (crushed, _, _)| {
-                    !erased_hash_set.contains(raw_h.as_str())
-                        && !crushed.to_ascii_lowercase().contains(&q_lower)
+        let (result, controller_evict) = match state.lock() {
+            Ok(mut st) => {
+                let ctrl_url = st.lmcache_controller_url.clone();
+                let salt_for_ns = hmac_sha256_hex(
+                    &st.cache_salt_secret,
+                    format!("{namespace}|{}", st.model.model_id).as_bytes(),
+                );
+                let receipt_opt = st.bucket_mut(&namespace).ok().and_then(|bucket| {
+                    let receipt = bucket.engine.forget_semantic(&query, &reason, dry_run).ok()?;
+                    if !dry_run {
+                        // Also scrub erased hashes AND matching raw/crushed payloads from the proxy's
+                        // frozen transform cache, idempotency cache & chunk chain so zero residue replays!
+                        let q_lower = query.to_ascii_lowercase();
+                        let erased_hash_set: std::collections::HashSet<&str> = receipt
+                            .erased_artifacts
+                            .iter()
+                            .map(|h| h.0.as_str())
+                            .collect();
+                        bucket.frozen_transform_cache.retain(|raw_h, (crushed, _, _)| {
+                            !erased_hash_set.contains(raw_h.as_str())
+                                && !crushed.to_ascii_lowercase().contains(&q_lower)
+                        });
+                        bucket.idempotency_cache.retain(|_, cached_bytes| {
+                            !String::from_utf8_lossy(cached_bytes)
+                                .to_ascii_lowercase()
+                                .contains(&q_lower)
+                        });
+                        bucket.last_chunk_chain.clear();
+                        bucket.last_msg_hashes.clear();
+                    }
+                    Some(receipt)
                 });
-                bucket.idempotency_cache.retain(|_, cached_bytes| {
-                    !String::from_utf8_lossy(cached_bytes)
-                        .to_ascii_lowercase()
-                        .contains(&q_lower)
-                });
+                let evict_job = if !dry_run {
+                    match (&ctrl_url, &receipt_opt) {
+                        (Some(url), Some(r)) => Some((
+                            url.clone(),
+                            salt_for_ns,
+                            r.erased_artifacts.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (receipt_opt, evict_job)
             }
-            Some(receipt)
-        });
+            Err(_) => (None, None),
+        };
+        // 10th erasure layer: fail-open advisory POST /evict to external lmcache.v1.api_server!
+        if let Some((ctrl_url, salt_for_ns, erased_hashes)) = controller_evict {
+            if post_lmcache_controller_evict(&ctrl_url, &namespace, &salt_for_ns, &erased_hashes) {
+                if let Ok(mut st) = state.lock() {
+                    st.stats.lmcache_evictions_sent += 1;
+                }
+            }
+        }
         return match result {
             Some(receipt) => {
                 let body = serde_json::to_string_pretty(&receipt)?;
@@ -401,11 +494,19 @@ fn handle_connection(
             || effective_path.starts_with("/v1/chat/completions")
             || effective_path.starts_with("/v1/responses"));
 
+    let is_ephemeral = find_header_ci(&req.headers, "x-lattice-ephemeral")
+        .map(|v| {
+            let l = v.trim().to_ascii_lowercase();
+            l == "1" || l == "true" || l == "yes"
+        })
+        .unwrap_or(false);
+
     let outbound_body = if is_llm_endpoint {
         match intercept_llm_payload(
             &effective_path,
             &namespace,
             idempotency_key.as_deref(),
+            is_ephemeral,
             &req.body,
             &state,
         ) {
@@ -476,6 +577,7 @@ fn intercept_llm_payload(
     path: &str,
     namespace: &str,
     idempotency_key: Option<&str>,
+    is_ephemeral: bool,
     raw_body: &[u8],
     state: &Arc<Mutex<ProxyState>>,
 ) -> Option<Vec<u8>> {
@@ -508,6 +610,21 @@ fn intercept_llm_payload(
     let mut hoisted_notes: Vec<String> = Vec::new();
     let mut delta = ProxyStats::default();
 
+    let inject_salt = st.inject_cache_salt;
+    let salt_secret = st.cache_salt_secret.clone();
+    let default_model_id = st.model.model_id.clone();
+    let chunk_block_tokens = st.model.pricing.cache_block_tokens.max(1);
+    let min_prefix_tokens = st.model.pricing.min_cache_prefix_tokens;
+
+    let model_id = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_model_id)
+        .to_string();
+    let derived_salt = hmac_sha256_hex(&salt_secret, format!("{namespace}|{model_id}").as_bytes());
+    let mut zone0_hash_short = String::from("000000000000");
+
     {
         let bucket = st.bucket_mut(namespace).ok()?;
 
@@ -516,6 +633,9 @@ fn intercept_llm_payload(
         if path.starts_with("/v1/messages") {
             if let Some(sys_val) = obj.get_mut("system") {
                 stabilize_anthropic_system(sys_val, bucket, &mut delta, &mut hoisted_notes);
+                zone0_hash_short = MerkleStore::hash_bytes(sys_val.to_string().as_bytes())
+                    .short()
+                    .to_string();
             }
         } else if path.starts_with("/v1/responses") {
             if let Some(instr) = obj
@@ -524,6 +644,9 @@ fn intercept_llm_payload(
                 .map(ToString::to_string)
             {
                 let stab = bucket.engine.prefix_aligner_mut().stabilize_zone0(&instr, true);
+                zone0_hash_short = MerkleStore::hash_bytes(stab.stabilized_text.as_bytes())
+                    .short()
+                    .to_string();
                 if stab.volatile_count > 0 {
                     delta.volatile_zone0_hoists += stab.volatile_count as u64;
                     obj.insert("instructions".to_string(), Value::String(stab.stabilized_text));
@@ -541,6 +664,9 @@ fn intercept_llm_payload(
                     {
                         let stab =
                             bucket.engine.prefix_aligner_mut().stabilize_zone0(&sys_str, true);
+                        zone0_hash_short = MerkleStore::hash_bytes(stab.stabilized_text.as_bytes())
+                            .short()
+                            .to_string();
                         if stab.volatile_count > 0 {
                             delta.volatile_zone0_hoists += stab.volatile_count as u64;
                             if let Some(mobj) = first.as_object_mut() {
@@ -630,6 +756,74 @@ fn intercept_llm_payload(
                 }
             }
         }
+
+        // 3. Wire-Level Rolling Chunk-Chain Diagnostics (LMCache chunk_size visibility).
+        let msg_hashes = extract_wire_message_hashes(obj);
+        let total_wire_toks: usize = msg_hashes.iter().map(|(_, t)| *t).sum();
+        let curr_chain = compute_rolling_chunk_chain(
+            &msg_hashes,
+            if chunk_block_tokens > 1 {
+                chunk_block_tokens
+            } else {
+                256
+            },
+            &derived_salt,
+        );
+        if !bucket.last_msg_hashes.is_empty() && total_wire_toks > 0 {
+            let mut raw_shared = 0usize;
+            for (a, b) in bucket.last_msg_hashes.iter().zip(msg_hashes.iter()) {
+                if a.0 == b.0 {
+                    raw_shared += b.1;
+                } else {
+                    break;
+                }
+            }
+            let report = diff_rolling_chunk_chains(
+                &bucket.last_chunk_chain,
+                &curr_chain,
+                raw_shared,
+                if chunk_block_tokens > 1 {
+                    chunk_block_tokens
+                } else {
+                    256
+                },
+                min_prefix_tokens,
+            );
+            delta.proxy_chunk_bleed_tokens += report.chunk_boundary_bleed_tokens as u64;
+            delta.proxy_chunk_hit_ratio_est =
+                (report.effective_hit_tokens as f64 / total_wire_toks as f64).clamp(0.0, 1.0);
+        }
+        bucket.last_msg_hashes = msg_hashes;
+        bucket.last_chunk_chain = curr_chain;
+
+        // 4. CVE-2025-46570 Multi-Tenant `cache_salt` & LMCache `kv_transfer_params` Hygiene.
+        if inject_salt {
+            // Always overwrite/strip untrusted client-supplied `cache_salt`!
+            obj.insert("cache_salt".to_string(), Value::String(derived_salt.clone()));
+            delta.cache_salts_injected += 1;
+
+            let kv_params = obj
+                .entry("kv_transfer_params".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !kv_params.is_object() {
+                *kv_params = Value::Object(serde_json::Map::new());
+            }
+            if let Some(kv_map) = kv_params.as_object_mut() {
+                kv_map.insert(
+                    "lmcache.tag.lattice_ns".to_string(),
+                    Value::String(namespace.to_string()),
+                );
+                kv_map.insert(
+                    "lmcache.tag.zone0_hash".to_string(),
+                    Value::String(zone0_hash_short),
+                );
+                // Prevent poisoned/quarantined or one-shot ephemeral requests from polluting L1/L2 KV!
+                if delta.injections_quarantined > 0 || is_ephemeral {
+                    kv_map.insert("lmcache.skip_save".to_string(), Value::Bool(true));
+                    delta.skip_save_guards += 1;
+                }
+            }
+        }
     }
 
     st.stats.blocks_crushed += delta.blocks_crushed;
@@ -639,6 +833,12 @@ fn intercept_llm_payload(
     st.stats.tokens_out_compressed += delta.tokens_out_compressed;
     st.stats.tokens_saved += delta.tokens_saved;
     st.stats.injections_quarantined += delta.injections_quarantined;
+    st.stats.cache_salts_injected += delta.cache_salts_injected;
+    st.stats.skip_save_guards += delta.skip_save_guards;
+    st.stats.proxy_chunk_bleed_tokens += delta.proxy_chunk_bleed_tokens;
+    if delta.proxy_chunk_hit_ratio_est > 0.0 || st.stats.requests_intercepted > 1 {
+        st.stats.proxy_chunk_hit_ratio_est = delta.proxy_chunk_hit_ratio_est;
+    }
     st.stats.namespaces_active = st.namespaces_active();
 
     let encoded = serde_json::to_vec(&json_val).ok()?;
@@ -949,6 +1149,79 @@ pub fn extract_api_usage(resp_json: &Value) -> Option<ApiUsageReport> {
 
 fn estimate_tokens_fast(text: &str, bpt: f64) -> usize {
     ((text.len() as f64) / bpt.max(1.0)).ceil() as usize
+}
+
+/// Extracts canonical `(sha256_hex, immutable_chunk_units)` tuples across system + message entries
+/// for wire-level LMCache rolling chunk-chain telemetry (immune to client `bytes_per_token` EMA drift).
+fn extract_wire_message_hashes(obj: &serde_json::Map<String, Value>) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    if let Some(sys) = obj.get("system") {
+        let s = sys.to_string();
+        out.push((MerkleStore::hash_bytes(s.as_bytes()).0, (s.len() / 4).max(1)));
+    }
+    if let Some(instr) = obj.get("instructions") {
+        let s = instr.to_string();
+        out.push((MerkleStore::hash_bytes(s.as_bytes()).0, (s.len() / 4).max(1)));
+    }
+    if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            let s = m.to_string();
+            out.push((MerkleStore::hash_bytes(s.as_bytes()).0, (s.len() / 4).max(1)));
+        }
+    } else if let Some(inputs) = obj.get("input").and_then(Value::as_array) {
+        for item in inputs {
+            let s = item.to_string();
+            out.push((MerkleStore::hash_bytes(s.as_bytes()).0, (s.len() / 4).max(1)));
+        }
+    }
+    out
+}
+
+/// Fail-open advisory `POST /evict` broadcast to an operator's `lmcache.v1.api_server`
+/// triggered atomically when `POST /lattice/forget` scrubs secrets/PII (10th erasure layer).
+fn post_lmcache_controller_evict(
+    controller_url: &str,
+    namespace: &str,
+    cache_salt: &str,
+    erased_artifacts: &[String],
+) -> bool {
+    let trimmed = controller_url.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let (host_port, base_prefix) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let connect_addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let Ok(mut stream) = TcpStream::connect(&connect_addr) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let payload = json!({
+        "instance_id": "lattice-proxy",
+        "namespace": namespace,
+        "cache_salt": cache_salt,
+        "erased_artifacts": erased_artifacts,
+        "reason": "lattice_forget_semantic"
+    })
+    .to_string();
+    let req = format!(
+        "POST {base_prefix}/evict HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let _ = stream.read(&mut buf);
+    true
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {

@@ -164,8 +164,7 @@ impl RewriteEngine {
     }
 
     /// Applies deterministic lossless folding `R_fold` on a verified SESE or Leiden region.
-    /// Converts interior Full tool spans into compact `StubStatus::Folded` markers AND attaches a
-    /// canonical `FoldNode` summary metadata record without ever violating DAG lineage or S_pin.
+    /// Backward-compatible wrapper calling `apply_region_fold_with_stats` with zero dispersion metadata.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_region_fold(
         ledger: &mut DagLedger,
@@ -176,6 +175,35 @@ impl RewriteEngine {
         resolved_targets: Vec<String>,
         live_state_delta: BTreeMap<String, SsaVersion>,
         pinned_set: &HashSet<NodeId>,
+    ) -> Result<Option<(FoldNode, usize)>> {
+        Self::apply_region_fold_with_stats(
+            ledger,
+            merkle,
+            ingress,
+            region_id,
+            member_ids,
+            resolved_targets,
+            live_state_delta,
+            pinned_set,
+            0.0,
+            Vec::new(),
+        )
+    }
+
+    /// Full v0.0.6 deterministic lossless folding `R_fold` attaching N-LSA within-fold dispersion
+    /// `sigma^2(C)` and sparse centroid signature for query-conditioned expansion error `R_unfold`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_region_fold_with_stats(
+        ledger: &mut DagLedger,
+        merkle: &MerkleStore,
+        ingress: &IngressGate,
+        region_id: u64,
+        member_ids: &[NodeId],
+        resolved_targets: Vec<String>,
+        live_state_delta: BTreeMap<String, SsaVersion>,
+        pinned_set: &HashSet<NodeId>,
+        intra_dispersion: f64,
+        centroid_terms: Vec<(String, f64)>,
     ) -> Result<Option<(FoldNode, usize)>> {
         if member_ids.len() < 3 {
             return Ok(None);
@@ -192,6 +220,7 @@ impl RewriteEngine {
 
         let mut merkle_refs: Vec<ArtifactHash> = Vec::new();
         let mut tokens_reclaimed = 0usize;
+        let mut original_tokens = 0usize;
         let mut folded_count = 0usize;
 
         for &id in &sorted {
@@ -248,6 +277,7 @@ impl RewriteEngine {
                         node.token_count = ts.total_tokens();
                         node.marked_dead = true;
                         node.stability_zone = StabilityZone::Zone1Stable;
+                        original_tokens += old_tokens;
                         tokens_reclaimed += old_tokens.saturating_sub(new_tokens);
                         folded_count += 1;
                     }
@@ -278,6 +308,9 @@ impl RewriteEngine {
             resolved_targets,
             summary_line,
             token_count: 0,
+            intra_dispersion: intra_dispersion.clamp(0.0, 2.0),
+            centroid_terms,
+            original_tokens,
         };
         fold_node.token_count = ingress.estimate_tokens(&fold_node.render_text());
         Ok(Some((fold_node, tokens_reclaimed)))

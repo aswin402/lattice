@@ -162,4 +162,18 @@ pub struct ContextStateSnapshot {
     pub erasure_receipts: usize,
     #[serde(default)]
     pub temporal_conflicts: usize,
+    #[serde(default)]
+    pub chunk_boundary_bleed_tokens: u64,
+    #[serde(default)]
+    pub ward_tree_closed_blocks: usize,
+    #[serde(default)]
+    pub ward_tree_buckets_scored: usize,
+    #[serde(default)]
+    pub ward_tree_beam_width: usize,
+    #[serde(default)]
+    pub ucb_spread_z: f64,
+    #[serde(default)]
+    pub fold_variance_unfolds: u64,
+    #[serde(default)]
+    pub active_pin_leases: usize,
 }

@@ -10,11 +10,17 @@ pub mod tools_router;
 pub mod trust;
 pub mod ttsr;
 
-pub use adapters::{MaterializedPrompt, PrefixStabilityMonitor, ProtocolAdapter, RenderedMessage};
+pub use adapters::{
+    MaterializedPrompt, PrefixStabilityMonitor, ProtocolAdapter, RenderedMessage,
+    LMCACHE_BLEND_SEPARATOR,
+};
 pub use contracts::{ContractLattice, DirtyContractState, ScopedContract};
 pub use erasure::{DecisionLedger, DecisionRecord, ErasureReceipt};
 pub use harness_tools::{ContextStateSnapshot, HarnessToolCall, HarnessToolOutput};
-pub use prefix_aligner::{PrefixCacheAligner, StabilizedPrefix};
+pub use prefix_aligner::{
+    compute_rolling_chunk_chain, diff_rolling_chunk_chains, hmac_sha256_hex, ChunkChainReport,
+    PrefixCacheAligner, StabilizedPrefix,
+};
 pub use profile::{DualTimescaleProfile, ProfileSnapshot, StaticProfileEntry};
 pub use subagents::{SubagentAccessMode, SubagentBrief, SubagentCoordinator, SubagentHandoff};
 pub use telemetry::{ToolProfileStats, ToolTelemetryMatrix};

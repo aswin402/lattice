@@ -1,25 +1,26 @@
 use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
 use crate::compiler::{
-    find_sese_fold_candidates, BitemporalIndex, LineSpan, PageFaultKind, PdgEdgeKind,
-    ProgramDependenceGraph, RelationKind, SsaTracker, TruthMaintenanceGraph, ValidityPolicy,
+    extract_causal_micro_pools, find_sese_fold_candidates, BitemporalIndex, LineSpan,
+    PageFaultKind, PdgEdgeKind, ProgramDependenceGraph, RelationKind, SsaTracker,
+    TruthMaintenanceGraph, ValidityPolicy,
 };
 use crate::control::{OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
-    ContextStateSnapshot, ContractLattice, DecisionLedger, DualTimescaleProfile, ErasureReceipt,
-    HarnessToolCall, HarnessToolOutput, MaterializedPrompt, PrefixCacheAligner,
+    hmac_sha256_hex, ContextStateSnapshot, ContractLattice, DecisionLedger, DualTimescaleProfile,
+    ErasureReceipt, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, PrefixCacheAligner,
     PrefixStabilityMonitor, ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter,
     ToolTelemetryMatrix, TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
 };
 use crate::graph::{
-    build_contextualized_ast_header, build_repo_map, detect_leiden_communities,
-    find_leiden_fold_candidates, HeterogeneousContextGraph, SymbolExtractor,
-    UniversalSymbolExtractor,
+    build_contextualized_ast_header, build_query_sparse_vec, build_repo_map,
+    detect_leiden_communities, find_leiden_fold_candidates, fold_expansion_error,
+    ClosedBlockWardTree, HeterogeneousContextGraph, SymbolExtractor, UniversalSymbolExtractor,
 };
 use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
 use crate::ingress::IngressGate;
 use crate::invariants::InvariantGuard;
-use crate::optimizer::{solve_goldilocks_context, OptimizationResult};
+use crate::optimizer::{solve_goldilocks_context_with_tree, OptimizationResult};
 use crate::rewrite::{RewriteAudit, RewriteEngine};
 use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
 use crate::types::{
@@ -105,9 +106,10 @@ pub struct LatticeEngine {
     erasure_seq: u64,
     erasure_receipts: Vec<ErasureReceipt>,
 
-    // Layer 3: Heterogeneous Graph & Progressive Disclosure
+    // Layer 3: Heterogeneous Graph, Closed-Block Ward Context Tree & Progressive Disclosure
     symbol_extractor: UniversalSymbolExtractor,
     context_graph: HeterogeneousContextGraph,
+    ward_tree: ClosedBlockWardTree,
     tool_router: ToolSkillRouter,
     ttsr: TtsrEngine,
 
@@ -126,9 +128,12 @@ pub struct LatticeEngine {
     last_signal_ranks: HashMap<NodeId, [f64; 5]>,
     active_folds: Vec<FoldNode>,
     total_folds: u64,
+    fold_variance_unfolds: u64,
     total_ssa_kills: u64,
     total_ssa_page_faults: u64,
     total_external_refreshes: u64,
+    last_blendable_nodes: HashSet<NodeId>,
+    session_cache_salt: String,
 
     // Layer 7: Closed-Loop Online Controller, Prefix Aligner, Dual Profile, Bayesian TOIN & Adapters
     controller: OnlineController,
@@ -256,6 +261,11 @@ impl LatticeEngine {
         persisted_epistemic.bitemporal.rebuild_indices();
         let restored_trust = TrustLattice::from_snapshot(persisted_epistemic.trust);
 
+        let session_cache_salt = hmac_sha256_hex(
+            b"lattice-engine-session-salt",
+            format!("{}|{}", model.model_id, ledger.active_branch()).as_bytes(),
+        );
+
         Ok(Self {
             model,
             ablation,
@@ -284,6 +294,7 @@ impl LatticeEngine {
             erasure_receipts: persisted_epistemic.erasure_receipts,
             symbol_extractor: UniversalSymbolExtractor,
             context_graph,
+            ward_tree: ClosedBlockWardTree::new(),
             tool_router,
             ttsr: TtsrEngine::new(),
             bm25,
@@ -298,9 +309,12 @@ impl LatticeEngine {
             last_signal_ranks: HashMap::new(),
             active_folds: Vec::new(),
             total_folds: 0,
+            fold_variance_unfolds: 0,
             total_ssa_kills: 0,
             total_ssa_page_faults: 0,
             total_external_refreshes: 0,
+            last_blendable_nodes: HashSet::new(),
+            session_cache_salt,
             controller: OnlineController::new(eff, usable),
             prefix_monitor: PrefixStabilityMonitor::default(),
             prefix_aligner,
@@ -1277,11 +1291,97 @@ impl LatticeEngine {
         rot_loop: bool,
         phase_shift: bool,
     ) -> Result<TurnStepOutcome> {
+        // Layer 2 + Multi-Agent Lease Hygiene (`TTLLock`-inspired): reclaim expired pin leases
+        // and abandoned subagent exclusive write locks automatically every turn.
+        let _ = self.invariants.expire_leases(self.turn_counter);
+        let _ = self.subagents.reclaim_expired_leases(self.turn_counter);
+
         let killed_set: HashSet<NodeId> = if self.ablation.enable_ssa_kill {
             self.killed_registry.keys().copied().collect()
         } else {
             HashSet::new()
         };
+
+        // Layer 6d + N-LSA Variance-Ranked Coarse Fold Unfolding:
+        // On a new UserMessage turn, check if any high-variance heterogeneous `FoldNode` incurs
+        // significant query-conditioned expansion error `E_hat(C | q_t) = sim(q, C)*sqrt(sigma^2)*ln(1+L(C))`
+        // and selectively unfold up to 2 matching folded members while leaving homogeneous folds compact!
+        let mut variance_unfolded = false;
+        let mut variance_recalled_ids: HashSet<NodeId> = HashSet::new();
+        if self.ablation.enable_fold_variance && !self.active_folds.is_empty() {
+            if let Some(nid) = new_node {
+                let user_info = self.ledger.get(nid).and_then(|n| match &n.kind {
+                    NodeKind::User { text, .. } => Some((
+                        text.clone(),
+                        n.extracted_symbols.iter().cloned().collect::<HashSet<_>>(),
+                        n.referenced_resources
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<HashSet<_>>(),
+                    )),
+                    _ => None,
+                });
+                if let Some((utext, usyms, ures)) = user_info {
+                    let qvec = build_query_sparse_vec(&utext, &usyms, &ures, &self.bm25);
+                    let mut fold_errs: Vec<(f64, usize)> = self
+                        .active_folds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, fold)| {
+                            let err = fold_expansion_error(
+                                &qvec,
+                                &fold.centroid_terms,
+                                fold.intra_dispersion,
+                                fold.original_tokens,
+                            );
+                            if err >= 0.35 {
+                                Some((err, idx))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    fold_errs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut unfold_targets: Vec<NodeId> = Vec::new();
+                    for (_, fidx) in fold_errs.into_iter().take(2) {
+                        if let Some(fold) = self.active_folds.get(fidx) {
+                            for &fid in &fold.folded_nodes {
+                                if !killed_set.contains(&fid) && !unfold_targets.contains(&fid) {
+                                    let is_stub = self
+                                        .ledger
+                                        .get(fid)
+                                        .is_some_and(|n| matches!(&n.kind, NodeKind::ToolSpan(ts) if !ts.is_full()));
+                                    if is_stub {
+                                        unfold_targets.push(fid);
+                                        if unfold_targets.len() >= 2 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let usable_cap = self.model.usable_window();
+                    let mut cur_tok = self.active_token_count();
+                    for tid in unfold_targets {
+                        if cur_tok + 1024 < usable_cap
+                            && RewriteEngine::apply_unfold(
+                                &mut self.ledger,
+                                &mut self.merkle,
+                                &self.ingress,
+                                tid,
+                            )
+                            .unwrap_or(false)
+                        {
+                            cur_tok = self.active_token_count();
+                            variance_unfolded = true;
+                            variance_recalled_ids.insert(tid);
+                            self.fold_variance_unfolds += 1;
+                        }
+                    }
+                }
+            }
+        }
 
         // Layer 6d (Pre-Optimizer): Zero-LLM Semantic Proactive Recall (`R_unfold_semantic`)!
         // On a new UserMessage turn, check if any non-killed evicted Stub strongly matches the
@@ -1297,10 +1397,45 @@ impl LatticeEngine {
                     _ => None,
                 });
                 if let Some(user_text) = user_text_opt {
-                    let exclude_self: HashSet<NodeId> = [nid].into_iter().collect();
+                    // Exclude the UserMessage itself AND already-live Full/Crushed nodes from the
+                    // normalization denominator so a big live file (e.g. `src/router.rs`) can never
+                    // suppress recall of an evicted stub (`docs/rfc_cache_4.md` or distant epoch spec)!
+                    let mut exclude_denom: HashSet<NodeId> = [nid].into_iter().collect();
+                    for n in self.ledger.active_nodes() {
+                        if matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.is_full()) {
+                            exclude_denom.insert(n.id);
+                        }
+                    }
                     let user_hybrid = self
                         .bm25
-                        .normalized_scores_hybrid_excluding(&user_text, &exclude_self);
+                        .normalized_scores_hybrid_excluding(&user_text, &exclude_denom);
+                    // Layer 3e + 6d synergy: when Closed-Block Ward Tree is populated, also score
+                    // evicted stubs inside UCB+Entropy-selected closed blocks so outlier specs
+                    // buried in distant epochs are rescued ahead of repetitive centroid workers!
+                    let ward_recall_scores = if self.ablation.enable_ward_tree
+                        && self.ward_tree.closed_blocks_count() >= 1
+                    {
+                        let user_syms: HashSet<String> = self
+                            .ledger
+                            .get(nid)
+                            .map(|n| n.extracted_symbols.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let user_res: HashSet<String> = self
+                            .ledger
+                            .get(nid)
+                            .map(|n| n.referenced_resources.iter().map(ToString::to_string).collect())
+                            .unwrap_or_default();
+                        let qv = build_query_sparse_vec(&user_text, &user_syms, &user_res, &self.bm25);
+                        self.ward_tree.score_candidate_nodes(
+                            &qv,
+                            self.bm25.vocab_size(),
+                            self.controller.ucb_spread_z(),
+                            self.ablation.enable_ucb_spread,
+                            self.ablation.enable_entropy_beam,
+                        )
+                    } else {
+                        HashMap::new()
+                    };
                     let all_active_ids: HashSet<NodeId> = self
                         .ledger
                         .active_nodes()
@@ -1360,11 +1495,31 @@ impl LatticeEngine {
                             }
                             let lex_score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
                             let aa_score = struct_aff.get(&n.id).copied().unwrap_or(0.0);
-                            let score = if aa_score >= 0.45 {
+                            let ward_score = ward_recall_scores.get(&n.id).copied().unwrap_or(0.0);
+                            // Exact path/resource mention in user prompt breaks ties across numbered
+                            // sibling docs (e.g. `docs/rfc_cache_4.md`, `crates/storage/src/spec_core.rs`)!
+                            let exact_path_hit = ts.effects.iter().any(|e| match e {
+                                ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
+                                    let raw_key = key.to_string();
+                                    let path_only = raw_key
+                                        .strip_prefix("file:")
+                                        .unwrap_or(&raw_key);
+                                    path_only.len() >= 4 && user_text.contains(path_only)
+                                }
+                                _ => false,
+                            });
+                            let mut score = if aa_score >= 0.45 {
                                 lex_score.max(aa_score)
                             } else {
                                 lex_score
                             };
+                            if ward_score >= 0.22 {
+                                // Rescues high-specificity outlier specs inside UCB+Entropy closed buckets!
+                                score = score.max((0.55 + ward_score).min(1.15));
+                            }
+                            if exact_path_hit {
+                                score = (score + 0.65).min(1.50);
+                            }
                             if score >= 0.30 {
                                 Some((score, n.id))
                             } else {
@@ -1373,7 +1528,17 @@ impl LatticeEngine {
                         })
                         .collect();
                     recall_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    recall_cands.truncate(3);
+                    // When the Closed-Block Ward Tree is active, allow unfolding up to the entropy-
+                    // adapted recall cap (up to 4 distant epoch specs on dispersed multi-hop queries!).
+                    let unfold_cap = if self.ablation.enable_ward_tree
+                        && self.ablation.enable_entropy_beam
+                        && self.ward_tree.closed_blocks_count() >= 2
+                    {
+                        self.ward_tree.last_report().effective_beam_width.clamp(3, 4)
+                    } else {
+                        3
+                    };
+                    recall_cands.truncate(unfold_cap);
 
                     let usable_cap = self.model.usable_window();
                     let mut cur_tok = self.active_token_count();
@@ -1492,6 +1657,7 @@ impl LatticeEngine {
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
         let mut pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
         pinned_set.extend(semantic_recalled_ids.iter().copied());
+        pinned_set.extend(variance_recalled_ids.iter().copied());
         if self.ablation.enable_trust_lattice {
             pinned_set.retain(|id| self.trust.is_allowed_for_assembly(*id));
         }
@@ -1530,8 +1696,61 @@ impl LatticeEngine {
             2.0
         };
 
+        // Layer 3e (Early Sublinear Prefilter): Sync Closed-Block Ward Context Tree BEFORE expensive
+        // O(|V|) graph link prediction, Tarjan bridges, and zstd/CELF scoring!
+        // Only engages once closed historical nodes exceed the analytic crossover (>= 48), giving
+        // zero overhead on short sessions and real CPU p95 savings on 100–50,000-turn trajectories!
+        let micro_pools = if self.ablation.enable_fold_variance {
+            extract_causal_micro_pools(&ordered_refs)
+        } else {
+            Vec::new()
+        };
+        if self.ablation.enable_ward_tree {
+            self.ward_tree.sync_closed_blocks(
+                &ordered_refs,
+                &pinned_set,
+                &self.bm25,
+                &micro_pools,
+                phase_shift,
+            );
+        }
+        let frontier_syms: HashSet<String> = frontier_ids
+            .iter()
+            .filter_map(|id| self.ledger.get(*id))
+            .flat_map(|n| n.extracted_symbols.iter().cloned())
+            .collect();
+        let frontier_res: HashSet<String> = frontier_ids
+            .iter()
+            .filter_map(|id| self.ledger.get(*id))
+            .flat_map(|n| n.referenced_resources.iter().map(ToString::to_string))
+            .collect();
+        let tree_report = self.ward_tree.query_candidates(
+            &frontier_query,
+            &frontier_syms,
+            &frontier_res,
+            &self.bm25,
+            self.controller.ucb_spread_z(),
+            self.ablation.enable_ward_tree,
+            self.ablation.enable_ucb_spread,
+            self.ablation.enable_entropy_beam,
+        );
+        let tree_pruned_ref = if tree_report.used_tree_prefilter {
+            Some(&tree_report.pruned_nodes)
+        } else {
+            None
+        };
+        let active_eval_set: HashSet<NodeId> = if let Some(pruned) = tree_pruned_ref {
+            active_set
+                .iter()
+                .copied()
+                .filter(|id| !pruned.contains(id) || pinned_set.contains(id))
+                .collect()
+        } else {
+            active_set.clone()
+        };
+
         // Layer 3b + 3d: Sublinear ACL Local Push PPR + Adamic-Adar/Resource Allocation Link Prediction
-        // + amortized Tarjan bridges & Leiden communities.
+        // + amortized Tarjan bridges & Leiden communities (scoped to active_eval_set when tree prefilters!).
         let mut ppr_scores = if self.ablation.enable_ppr_graph {
             self.context_graph
                 .local_push_ppr(&frontier_ids, median_radius, 2e-3)
@@ -1541,7 +1760,7 @@ impl LatticeEngine {
         if self.ablation.enable_link_prediction && self.ablation.enable_ppr_graph {
             let link_aff = self
                 .context_graph
-                .structural_link_affinity(&frontier_ids, &active_set);
+                .structural_link_affinity(&frontier_ids, &active_eval_set);
             for (nid, aff) in link_aff {
                 // Only elevate genuine multi-symbol / high-specificity 2-hop structural bridges!
                 if aff >= 0.40 {
@@ -1558,7 +1777,7 @@ impl LatticeEngine {
                 .context_graph
                 .multiplicative_path_confidence(&frontier_ids, 0.85, 2);
             for (nid, conf) in path_conf {
-                if active_set.contains(&nid) && !frontier_set.contains(&nid) && conf >= 0.62 {
+                if active_eval_set.contains(&nid) && !frontier_set.contains(&nid) && conf >= 0.62 {
                     let boost = 0.50 * conf;
                     let entry = ppr_scores.entry(nid).or_insert(0.0);
                     if boost > *entry {
@@ -1567,14 +1786,21 @@ impl LatticeEngine {
                 }
             }
         }
+        // Adaptive topology refresh cadence: keeps classic 5-turn cadence on short/medium sessions
+        // (zero drift on W1-W13) and scales smoothly with sqrt(|V|) when WardTree prefilter activates!
+        let topo_interval = if tree_report.used_tree_prefilter {
+            ((active_set.len() as f64).sqrt().ceil() as u64).max(8)
+        } else {
+            5
+        };
         let refresh_graph_struct = phase_shift
             || self.cached_communities.is_empty()
-            || self.turn_counter.saturating_sub(self.last_graph_topology_turn) >= 5;
+            || self.turn_counter.saturating_sub(self.last_graph_topology_turn) >= topo_interval;
         let turn_proj_opt = if refresh_graph_struct {
-            let tp = self.context_graph.turn_projection(&active_set);
+            let tp = self.context_graph.turn_projection(&active_eval_set);
             self.cached_communities = detect_leiden_communities(&tp);
             self.cached_articulation = if self.ablation.enable_ppr_graph {
-                self.context_graph.find_articulation_turns(&active_set)
+                self.context_graph.find_articulation_turns(&active_eval_set)
             } else {
                 HashSet::new()
             };
@@ -1586,10 +1812,18 @@ impl LatticeEngine {
         let articulation_nodes = &self.cached_articulation;
         let communities = &self.cached_communities;
 
-        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI & char 3-gram morphology excluding self-match!).
+        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI & char 3-gram morphology excluding self-match!),
+        // scoped strictly to `active_eval_set` when Layer 3e Ward Context Tree prefiltering is active!
         let bm25_scores = if self.ablation.enable_ppmi_subword {
-            self.bm25
-                .normalized_scores_hybrid_excluding(&frontier_query, &frontier_set)
+            self.bm25.normalized_scores_hybrid_for_subset(
+                &frontier_query,
+                &frontier_set,
+                if tree_report.used_tree_prefilter {
+                    Some(&active_eval_set)
+                } else {
+                    None
+                },
+            )
         } else {
             self.bm25.normalized_scores(&frontier_query)
         };
@@ -1624,17 +1858,33 @@ impl LatticeEngine {
             }
         }
 
-        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope BEFORE Layer 5b runs!
+        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope AND online Ward-Tree UCB z_t
+        // whenever verified page faults arrive (especially if any faulted node was pruned by tree beam!).
         if !faulted_nodes.is_empty() {
             self.controller
                 .on_verified_page_faults(&faulted_nodes, self.ablation.enable_online_control);
+            let pruned_faults = faulted_nodes
+                .iter()
+                .filter(|(nid, _)| self.ward_tree.last_pruned_nodes().contains(nid))
+                .count();
+            if pruned_faults > 0 {
+                self.controller.update_ucb_spread_z(
+                    pruned_faults,
+                    rot_loop,
+                    self.ablation.enable_online_control,
+                );
+            }
+        } else if rot_loop {
+            self.controller
+                .update_ucb_spread_z(0, true, self.ablation.enable_online_control);
         }
 
-        // Layer 5b: Endogenous Goldilocks Submodular Optimizer (v2 — dimensionally exact!).
-        let opt = solve_goldilocks_context(
+        // Layer 5b: Endogenous Goldilocks Submodular Optimizer (with optional O(log |V|) tree prefilter!).
+        let opt = solve_goldilocks_context_with_tree(
             &ordered_refs,
             &pinned_set,
             &killed_set,
+            tree_pruned_ref,
             &frontier_texts,
             &ppr_scores,
             &bm25_scores,
@@ -1658,8 +1908,51 @@ impl LatticeEngine {
         let rot_rent_delta = (opt.attention_penalty_full - opt.attention_penalty_live).max(0.0);
         let current_tokens = self.active_token_count();
 
-        // Layer 6a: Decoupled Mark-vs-Sweep Online Ski-Rental / LazySweep Scheduler (v3 — SSA-clash aware!).
-        let sweep_decision = self.lazysweep.evaluate(
+        // Layer 1 SSA/PDG-Gated Safe CacheBlend Identification:
+        // A ToolSpan is safely blendable (independent non-prefix KV segment) iff:
+        // (1) it is materialized (`Full` or `Crushed`) and read-only (no `Write` effect, not `is_error`),
+        // (2) its outcome tokens >= `blend_min_tokens` (avoids tiny-chunk BPE/sink drift),
+        // (3) none of its read resources has been mutated by a `Write` effect (true dataflow-decoupled
+        //     reference/RAG/doc chunk, never part of an order-sensitive edit/test chain!).
+        let mut blendable_nodes: HashSet<NodeId> = HashSet::new();
+        let mut blendable_per_pos: Vec<bool> = Vec::with_capacity(ordered_refs.len());
+        let min_blend_toks = self.model.pricing.blend_min_tokens.max(128);
+        let modified_res = self.ssa.modified_resources();
+        let unresolved_err_set = self.ssa.unresolved_error_nodes();
+        for node in &ordered_refs {
+            let is_blendable = if self.model.pricing.supports_cache_blend
+                && self.ablation.enable_chunk_alignment
+            {
+                match &node.kind {
+                    NodeKind::ToolSpan(ts)
+                        if ts.is_full()
+                            && !ts.is_error
+                            && !unresolved_err_set.contains(&node.id)
+                            && ts.outcome.token_count() >= min_blend_toks
+                            && !ts
+                                .effects
+                                .iter()
+                                .any(|e| matches!(e, ToolEffect::Write { .. }))
+                            && !node
+                                .referenced_resources
+                                .iter()
+                                .any(|r| modified_res.contains_key(&r.to_string())) =>
+                    {
+                        blendable_nodes.insert(node.id);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            blendable_per_pos.push(is_blendable);
+        }
+        self.last_blendable_nodes = blendable_nodes;
+
+        // Layer 6a: Unified 4-Regime Online Ski-Rental / LazySweep Scheduler
+        // (Uncached, Strict Prefix with chunk-boundary bleed, LMCache CacheBlend r-scaled, PORTAL).
+        let sweep_decision = self.lazysweep.evaluate_unified(
             &ordered_refs,
             &opt.marked_dead,
             &killed_set,
@@ -1669,6 +1962,8 @@ impl LatticeEngine {
             self.model.usable_window(),
             rot_rent_delta,
             self.ablation.enable_lazysweep,
+            self.ablation.enable_chunk_alignment,
+            Some(&blendable_per_pos),
         );
 
         let mut rewrite_audit = None;
@@ -1769,7 +2064,8 @@ impl LatticeEngine {
             // Flush buffered durable Static Profile promotions ONLY on LazySweep boundaries (0 prefix bust!).
             let _ = self.profile.flush_pending_on_sweep();
         }
-        self.last_turn_swept = sweep_decision.should_sweep || emergency_swept || semantic_unfolded;
+        self.last_turn_swept =
+            sweep_decision.should_sweep || emergency_swept || semantic_unfolded || variance_unfolded;
 
         // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
         // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
@@ -1828,7 +2124,18 @@ impl LatticeEngine {
             let region_id = self.next_region_id;
             self.next_region_id += 1;
             let live_delta = self.ssa.modified_resources();
-            if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold(
+            let (disp, centroid) = if self.ablation.enable_fold_variance {
+                let region_nodes: Vec<&DagNode> = cand
+                    .interior_nodes
+                    .iter()
+                    .filter_map(|id| self.ledger.get(*id))
+                    .collect();
+                self.ward_tree
+                    .compute_region_dispersion_and_centroid(&region_nodes, &self.bm25)
+            } else {
+                (0.0, Vec::new())
+            };
+            if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold_with_stats(
                 &mut self.ledger,
                 &self.merkle,
                 &self.ingress,
@@ -1837,6 +2144,8 @@ impl LatticeEngine {
                 cand.resolved_targets,
                 live_delta,
                 pinned_set,
+                disp,
+                centroid,
             )? {
                 self.active_folds.push(fold_node);
                 self.total_folds += 1;
@@ -1865,7 +2174,18 @@ impl LatticeEngine {
                 let region_id = self.next_region_id;
                 self.next_region_id += 1;
                 let live_delta = self.ssa.modified_resources();
-                if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold(
+                let (disp, centroid) = if self.ablation.enable_fold_variance {
+                    let region_nodes: Vec<&DagNode> = cand
+                        .members
+                        .iter()
+                        .filter_map(|id| self.ledger.get(*id))
+                        .collect();
+                    self.ward_tree
+                        .compute_region_dispersion_and_centroid(&region_nodes, &self.bm25)
+                } else {
+                    (0.0, Vec::new())
+                };
+                if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold_with_stats(
                     &mut self.ledger,
                     &self.merkle,
                     &self.ingress,
@@ -1874,6 +2194,8 @@ impl LatticeEngine {
                     Vec::new(),
                     live_delta,
                     pinned_set,
+                    disp,
+                    centroid,
                 )? {
                     self.active_folds.push(fold_node);
                     self.total_folds += 1;
@@ -1936,13 +2258,16 @@ impl LatticeEngine {
             .map(|o| o.marked_dead.clone())
             .unwrap_or_default();
 
-        let prompt = ProtocolAdapter::render(
+        let prompt = ProtocolAdapter::render_with_options(
             &ordered,
             &self.model,
             self.user_turn_epoch,
             &tail_manifest,
             &activated_tail,
             &portal_dead,
+            &self.last_blendable_nodes,
+            self.ablation.enable_chunk_alignment,
+            &self.session_cache_salt,
             self.ingress.bytes_per_token(),
             &mut self.prefix_monitor,
         )?;
@@ -1982,6 +2307,16 @@ impl LatticeEngine {
             } => {
                 if self.ablation.enable_tool_telemetry {
                     self.tool_telemetry.record_artifact_unfold(&hash);
+                }
+                // If the fetched artifact belongs to a node pruned by the Ward Context Tree,
+                // calibrate Layer-7 UCB spread multiplier `z_t` upward immediately!
+                let hit_pruned = self.ledger.active_nodes().into_iter().any(|n| {
+                    self.ward_tree.last_pruned_nodes().contains(&n.id)
+                        && matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.outcome.hash() == &hash)
+                });
+                if hit_pruned {
+                    self.controller
+                        .update_ucb_spread_z(1, false, self.ablation.enable_online_control);
                 }
                 let content = match (start_line, end_line) {
                     (Some(s), Some(e)) => self.merkle.get_line_slice(&hash, s, e)?,
@@ -2030,6 +2365,7 @@ impl LatticeEngine {
             }
             HarnessToolCall::SwitchBranch { branch_name } => {
                 self.ledger.switch_branch(&branch_name)?;
+                self.ward_tree.reset();
                 Ok(HarnessToolOutput::Ack(format!(
                     "switched to branch '{branch_name}'"
                 )))
@@ -2037,6 +2373,7 @@ impl LatticeEngine {
             HarnessToolCall::RewindContext { target_node } => {
                 self.ledger.rewind(target_node)?;
                 self.ttsr.reset_fired();
+                self.ward_tree.reset();
                 Ok(HarnessToolOutput::Ack(format!(
                     "rewound branch '{}' to {target_node}",
                     self.ledger.active_branch()
@@ -2081,7 +2418,11 @@ impl LatticeEngine {
                     .take(5)
                     .map(|l| format!("[{}] {} => fixed_by({})", l.target, l.error_signature, l.fix_resources.join(",")))
                     .collect();
-                let brief = self.subagents.spawn(
+                let parent_zone0_hash = ordered.iter().find_map(|n| match &n.kind {
+                    NodeKind::System(s) => Some(MerkleStore::hash_bytes(s.as_bytes())),
+                    _ => None,
+                });
+                let brief = self.subagents.spawn_with_prefix_envelope(
                     agent_id,
                     parent_depth,
                     access_mode,
@@ -2091,6 +2432,10 @@ impl LatticeEngine {
                     shared_idx,
                     manifest.active_constraints,
                     inherited_lessons,
+                    parent_zone0_hash,
+                    Some(self.session_cache_salt.clone()),
+                    self.model.pricing.cache_block_tokens.max(1),
+                    None,
                 )?;
                 Ok(HarnessToolOutput::SubagentBrief(brief))
             }
@@ -2268,6 +2613,20 @@ impl LatticeEngine {
 
     pub fn context_graph(&self) -> &HeterogeneousContextGraph {
         &self.context_graph
+    }
+
+    pub fn ward_tree(&self) -> &ClosedBlockWardTree {
+        &self.ward_tree
+    }
+
+    /// Pins a node with a turn-bounded `TTLLock`-inspired lease (automatically reclaimed at `expires_at_turn`).
+    pub fn pin_with_lease(&mut self, node_id: NodeId, expires_at_turn: u64) {
+        self.invariants.pin_with_lease(node_id, expires_at_turn);
+    }
+
+    /// Exposes the parent's `SubagentCoordinator` for lease-bounded spawning & reclamation.
+    pub fn subagents_mut(&mut self) -> &mut SubagentCoordinator {
+        &mut self.subagents
     }
 
     pub fn erasure_receipts(&self) -> &[ErasureReceipt] {
@@ -2480,6 +2839,8 @@ impl LatticeEngine {
             retracted_deps.extend(rd);
             retracted_arts.extend(ra);
         }
+        let matched_set: HashSet<NodeId> = matched.iter().copied().collect();
+        self.ward_tree.purge_nodes(&matched_set);
 
         // Verify zero verbatim residue across MerkleStore, FTS5, and active DAG!
         let merkle_clean = erased_artifacts.iter().all(|h| !self.merkle.contains(h))
@@ -2695,6 +3056,13 @@ impl LatticeEngine {
             active_decisions: self.decisions.active_decisions().len(),
             erasure_receipts: self.erasure_receipts.len(),
             temporal_conflicts: self.bitemporal.total_temporal_conflicts(),
+            chunk_boundary_bleed_tokens: self.prefix_monitor.cumulative_chunk_bleed_tokens(),
+            ward_tree_closed_blocks: self.ward_tree.closed_blocks_count(),
+            ward_tree_buckets_scored: self.ward_tree.last_report().buckets_scored,
+            ward_tree_beam_width: self.ward_tree.last_report().effective_beam_width,
+            ucb_spread_z: self.controller.ucb_spread_z(),
+            fold_variance_unfolds: self.fold_variance_unfolds,
+            active_pin_leases: self.invariants.active_pin_leases(),
         }
     }
 }

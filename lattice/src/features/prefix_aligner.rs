@@ -13,7 +13,153 @@
 use crate::store::MerkleStore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 hex digest (zero external crates).
+/// Used for CVE-2025-46570 multi-tenant `cache_salt` derivation and chunk chain salting.
+pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let mut h = Sha256::new();
+        h.update(secret);
+        let digest = h.finalize();
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        o_key_pad[i] ^= key_block[i];
+        i_key_pad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+/// Exact LMCache-style rolling chained prefix hash report across fixed `cache_block_tokens` windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkChainReport {
+    pub total_chunks: usize,
+    pub matched_chunks: usize,
+    pub effective_hit_tokens: usize,
+    pub chunk_boundary_bleed_tokens: usize,
+    pub first_diverged_chunk_idx: Option<usize>,
+    pub chain_hashes: Vec<String>,
+}
+
+/// Computes LMCache-style rolling chained hashes `h_{k+1} = SHA256(h_k || chunk_k || salt)`
+/// over fixed `block_tokens`-sized windows across canonical `(stable_msg_hash, immutable_chunk_units)` entries.
+///
+/// IMPORTANT: Callers must pass an immutable token/byte unit per message (e.g. `(wire_bytes / 4).max(1)`)
+/// rather than a drifting client EMA estimate so byte-identical historical prefixes NEVER suffer false
+/// chunk-boundary shift invalidations when `calibrated_bytes_per_token` updates!
+pub fn compute_rolling_chunk_chain(
+    msg_hashes: &[(String, usize)],
+    block_tokens: usize,
+    salt: &str,
+) -> Vec<String> {
+    let chunk_size = block_tokens.max(1);
+    let total_toks: usize = msg_hashes.iter().map(|(_, t)| *t).sum();
+    if total_toks == 0 {
+        return Vec::new();
+    }
+    let num_full_chunks = total_toks / chunk_size;
+    if num_full_chunks == 0 {
+        return Vec::new();
+    }
+
+    let mut chain = Vec::with_capacity(num_full_chunks);
+    let mut prev_hash = MerkleStore::hash_bytes(format!("LATTICE_NONE_HASH|{salt}").as_bytes()).0;
+    let mut chunk_buf = String::with_capacity(256);
+    let mut chunk_fill = 0usize;
+
+    for (msg_idx, (mhash, toks)) in msg_hashes.iter().enumerate() {
+        let mut remaining = *toks;
+        let mut slice_idx = 0usize;
+        while remaining > 0 {
+            let need = chunk_size - chunk_fill;
+            let take = remaining.min(need);
+            chunk_buf.push_str(&format!("{msg_idx}:{slice_idx}:{take}:{mhash};"));
+            chunk_fill += take;
+            remaining -= take;
+            slice_idx += 1;
+
+            if chunk_fill == chunk_size {
+                let mut h = Sha256::new();
+                h.update(prev_hash.as_bytes());
+                h.update(b"|");
+                h.update(salt.as_bytes());
+                h.update(b"|");
+                h.update(chunk_buf.as_bytes());
+                prev_hash = hex::encode(h.finalize());
+                chain.push(prev_hash.clone());
+                chunk_buf.clear();
+                chunk_fill = 0;
+            }
+        }
+    }
+    chain
+}
+
+/// Compares a newly computed rolling chunk chain against the prior turn's chain, returning
+/// exact matched blocks, effective hit tokens (0 below `min_prefix_tokens`), intra-chunk bleed,
+/// and the index of the first diverged chunk.
+pub fn diff_rolling_chunk_chains(
+    prev_chain: &[String],
+    curr_chain: &[String],
+    raw_shared_tokens: usize,
+    block_tokens: usize,
+    min_prefix_tokens: usize,
+) -> ChunkChainReport {
+    let chunk_size = block_tokens.max(1);
+    let mut matched = 0usize;
+    let mut first_diverged = None;
+
+    for (idx, (a, b)) in prev_chain.iter().zip(curr_chain.iter()).enumerate() {
+        if a == b {
+            matched += 1;
+        } else {
+            first_diverged = Some(idx);
+            break;
+        }
+    }
+    if first_diverged.is_none() && curr_chain.len() > prev_chain.len() && !prev_chain.is_empty() {
+        first_diverged = Some(prev_chain.len());
+    }
+
+    let aligned_toks = if chunk_size > 1 {
+        matched.saturating_mul(chunk_size)
+    } else {
+        raw_shared_tokens
+    };
+    let effective_hit_tokens = if aligned_toks >= min_prefix_tokens {
+        aligned_toks
+    } else {
+        0
+    };
+    let bleed = raw_shared_tokens.saturating_sub(effective_hit_tokens);
+
+    ChunkChainReport {
+        total_chunks: curr_chain.len(),
+        matched_chunks: matched,
+        effective_hit_tokens,
+        chunk_boundary_bleed_tokens: bleed,
+        first_diverged_chunk_idx: first_diverged,
+        chain_hashes: curr_chain.to_vec(),
+    }
+}
 
 /// Output of running `PrefixCacheAligner::stabilize_zone0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

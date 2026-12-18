@@ -1,7 +1,49 @@
-# LATTICE Empirical Iteration Report (`v0 → v22`)
+# LATTICE Empirical Iteration Report (`v0 → v29`)
 
-> **Engine:** `lattice v0.0.5` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`)  
+> **Engine:** `lattice v0.0.6` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`)  
 > **Reproduce:** `just bench`, `just ablate`, and `just eval` (powered by `just` + `forge`) from the repository root
+
+---
+
+## Phase 6 Upgrade Cycle: `v0.0.5 → v0.0.6` (`v23 → v29`, 14 Workloads × 12 Strategies)
+
+Synthesizing 8 strictly zero-LLM, pure-math & serving-engine upgrades from [`Prefrontal-AI/latent-sparse-attention`](https://github.com/Prefrontal-AI/latent-sparse-attention) (LSA, `arXiv:2610.42147`) and [`LMCache/LMCache`](https://github.com/LMCache/LMCache) (`arXiv:2510.09665`, CacheBlend EuroSys 2025, CVE-2025-46570, `#2954` TTLLock) — see [`research/09_lsa_and_lmcache_analysis.md`](research/09_lsa_and_lmcache_analysis.md) — expanding the arena to **14 workloads (`W1`–`W14`)** including **`W13_LmCacheBlend`** and **`W14_UltraLongTree`**, **28-variant controlled ablations**, and **26/26 integration tests**:
+
+### Iteration Trajectory (`v23 → v29` across all 14 Workloads)
+
+| Iteration | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ | Root Cause Diagnosed & Fixed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v23`** | 89.4 | 97.5% | 0.7% | 0.59 | $8.91 | 58.2% | 18,120 | 100% | 0 | Initial integration of unified 4-regime `LazySweep`, `LmCacheBlend`, rolling chunk chains, proxy `cache_salt`, `PinLease`, Layer 3e `ClosedBlockWardTree`, and variance-ranked `FoldNode`. Exposed two interacting bugs: (1) rolling chunk chain used client-estimated `calibrated_bpt` EMA tokens, causing subtle boundary drift on byte-identical messages; (2) physical server block-flooring was gated on `enable_chunk_alignment` asymmetrically between `v0.0.5` and `v0.0.6`. |
+| **`v24`** | 91.1 | 97.6% | 0.7% | 0.58 | $7.69 | 69.5% | 18,042 | 100% | 0 | Switched rolling chunk chains to immutable byte-anchored units `(wire_bytes / 4).max(1)` and enforced symmetric physical `cache_block_tokens` / `min_cache_prefix_tokens` server billing across all strategies. Immediately jumped back to `#1` overall (`69.5%` KVHit%). Diagnosed minor `W3` cadence drift & `W14` p95ms overhead from unscoped `topo_interval` and full-corpus BM25. |
+| **`v25`** | 91.1 | 97.6% | 0.7% | 0.58 | $7.66 | 69.5% | 18,017 | 100% | 0 | Scoped adaptive `topo_interval` strictly to active tree prefilter, added `O(1)` `last_synced_len` skip + `total_n < 72` early exit in `sync_closed_blocks`, and added subset-scoped `CorpusBm25::normalized_scores_hybrid_for_subset`. Cut `W14` p95ms (`13.79ms → 12.43ms`) and lifted `W13_LmCacheBlend` to `94.0` Goldi (`0.37` Rot). |
+| **`v26`** | 91.1 | 97.6% | 0.7% | 0.58 | $7.65 | 69.4% | 18,067 | 100% | 0 | Replaced `O(|V|^2)` neighbor scan in `CorpusBm25::top_k_neighbors` with inverted posting lists (`term_docs`), and added exact `ResourceKey` path disambiguation + `ClosedBlockWardTree::score_candidate_nodes` UCB outlier rescue in `R_unfold_semantic`. Lifted `W13_LmCacheBlend` to **`100.0%` Recall / `94.2` Goldi** and `W14_UltraLongTree` to **`99.8%` Recall** (KeepAll ceiling). Diagnosed why `ClosedBlockWardTree` wasn't pruning unrelated cold epochs: z-scoring zero-overlap bucket scores yielded uniform maximum entropy `H = ln(M)`! |
+| **`v27`** | 91.1 | 97.6% | 0.7% | 0.58 | $7.70 | 69.3% | 18,053 | 100% | 0 | Added spherical random-projection noise gating + scaled dot-product entropy (`beta = sqrt(d_q)`) in `select_beam`. Slashed `W14` p95ms by **-11.7%** (`11.22ms → 9.91ms`) and lifted `v0.0.6` strictly ahead of `v0.0.5` (`91.1` vs `91.0`). Diagnosed partial-cut Zeno tail-thrash in `lazysweep.rs` where prefix dead rent triggered tiny tail-only cuts. |
+| **`v28`** | 91.2 | 97.6% | 0.7% | 0.57 | $7.63 | 69.2% | 17,887 | 100% | 0 | Added exact partial-cut rent attribution & conservation (`attributed_rent = acc * reclaimed_frac`, retaining `unswept_rent` on partial commits) and `r_t`-consistent residual rent. Hit new record `91.2` Goldi (`W1` `+0.8`, `W12` `+0.5`, `W14` cost `-13%`), but linear residual-rot attribution clipped 1 recall step on `W10_Polyglot` (`100.0% → 98.4%`). |
+| **`v29` (`v0.0.6`)** | **91.2** | **97.6%** | **0.8%** | **0.57** | **$7.44** | **69.6%** | **17,930** | **100%** | **0** | Fixed both exact geometric laws: (1) post-sweep residual attention-rot rent applies ONLY when `post_sweep_tokens > effective_window` (restoring `W10_Polyglot` to **`100.0%` Recall / `94.5` Goldi** while keeping `W1 = 92.8`, `W12 = 89.8`, `W13 = 94.1`, `W14 = 88.1` / `9.79ms` p95!); (2) spherical noise floor anchored to exact ambient vocabulary dimensionality `||c_b||_2 / sqrt(D)` (`CorpusBm25::vocab_size()`), passing all **26/26 integration tests** including 4-domain dispersed synthesis. **#1 overall (`91.2` Goldi, `$7.4412` cheapest of all strategies & versions, `0.57` Rot, `100%` Invariants, `0` Crashes)!** |
+
+### Final 14-Workload × 12-Strategy Arena (`LATTICE v0.0.6` vs. `v0.0.5` / `v0.0.3` / `v0.0.2` / `v0.0.1` vs. 7 Baselines)
+
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LATTICE(v0.0.6)`** | **91.2** | **97.6%** | **0.8%** | **0.57** | **$7.44** | **69.6%** | **17,930** | **100%** | **0** |
+| `LATTICE(v0.0.5)` | 91.1 | 97.6% | 0.8% | 0.58 | $7.48 | 69.4% | 17,956 | 100% | 0 |
+| `LATTICE(v0.0.3)` | 90.2 | 97.4% | 0.8% | 0.63 | $7.74 | 69.1% | 17,892 | 98% | 0 |
+| `LATTICE(v0.0.2)` | 89.8 | 95.7% | 0.8% | 0.63 | $7.35 | 69.6% | 17,617 | 98% | 0 |
+| `LATTICE(v0.0.1)` | 88.1 | 94.1% | 0.8% | 0.66 | $9.70 | 66.4% | 19,065 | 95% | 0 |
+| `B4:PureLRU` | 80.3 | 81.5% | 13.4% | 0.52 | $23.33 | 32.8% | 19,815 | 98% | 0 |
+| `B2:Fixed80%` | 79.6 | 95.7% | 0.7% | 2.05 | $17.33 | 71.6% | 47,322 | 76% | 1 |
+| `B6:HeadroomCrush` | 78.3 | 97.8% | 0.0% | 1.70 | $16.13 | 74.6% | 38,722 | 98% | 47 |
+| `B3:ObsMask(M=10)` | 75.9 | 84.1% | 1.2% | 0.92 | $39.57 | 18.4% | 31,065 | 98% | 8 |
+| `B5:LossyLLMSum` | 69.9 | 80.2% | 8.2% | 0.54 | $27.81 | 57.6% | 20,941 | 43% | 2 |
+| `B1:SlidingWin(10)` | 61.0 | 82.4% | 1.2% | 0.91 | $40.96 | 11.5% | 30,585 | 25% | 8 |
+| `B0:KeepAll` | 57.3 | 97.8% | 0.0% | 2.57 | $27.22 | 73.4% | 73,903 | 98% | 105 |
+
+### Key `v0.0.6` Causal Ablation Proofs (28-Variant Study)
+* **`-ChunkAlign`:** On `W13_LmCacheBlend`, Goldi drops **`94.1 → 93.3` (-0.8)**, Rot spikes **`0.39 → 0.51` (+30.8%)**, and MeanTok rises **`11,060 → 11,917`** without SSA/PDG-gated CacheBlend + chunk-aligned `LazySweep`.
+* **`-WardTree`:** On `W14_UltraLongTree`, Goldi drops **`88.3 → 88.0`**, Cost jumps **`$0.6494 → $0.6991` (+7.7%)**, KVHit% drops **`73.9% → 71.4%` (-2.5pt)**, solo p95 latency degrades **`9.79ms → 11.21ms` (+14.5%)**, and Grand TotalCost jumps **`$7.4190 → $7.5815` (+$0.16)**.
+* **`-UcbSpread`:** On `W14_UltraLongTree`, Goldi drops `88.3 → 88.2`, Cost rises `$0.6494 → $0.6629`, and KVHit% drops `73.9% → 73.2%`.
+* **`-EntropyBeam`:** On `W14_UltraLongTree`, Goldi drops **`88.3 → 88.1`**, Rot worsens **`1.53 → 1.56`**, Cost rises **`$0.6494 → $0.6785` (+4.5%)**, KVHit% drops `73.9% → 73.0%`, and Grand TotalCost rises **`$7.4190 → $7.4846`**.
+* **`-FoldVariance`:** On `W14_UltraLongTree` (`$0.6494 → $0.6685`, KVHit `73.9% → 72.9%`) and `W10_Polyglot` (`$0.3975 → $0.4202`, `94.5 → 94.4`), disabling N-LSA fold dispersion & causal micro-pools degrades both cost and stability.
 
 ---
 

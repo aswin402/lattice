@@ -1,9 +1,13 @@
 use crate::error::{LatticeError, Result};
+use crate::features::prefix_aligner::{compute_rolling_chunk_chain, diff_rolling_chunk_chains};
 use crate::invariants::TailArtifactManifest;
 use crate::store::MerkleStore;
-use crate::types::{ArtifactHash, DagNode, ModelSpec, NodeKind, ProviderKind};
+use crate::types::{ArtifactHash, DagNode, ModelSpec, NodeId, NodeKind, ProviderKind, ProviderPricing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// BPE-safe padded LMCache CacheBlend segment delimiter (prevents cross-boundary token merges).
+pub const LMCACHE_BLEND_SEPARATOR: &str = "\n # # \n";
 
 /// Provider-agnostic rendered chat message emitted by the Protocol Adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,14 +50,28 @@ pub struct MaterializedPrompt {
     pub portal_visibility_mask: Option<Vec<bool>>,
     /// Exact serialized token-chunk sequence used for prefix comparison across turns.
     pub canonical_wire_bytes_len: usize,
+    /// v0.0.6 (LMCache): intra-chunk prefix bleed tokens lost to block rounding / min-prefix floor.
+    #[serde(default)]
+    pub chunk_boundary_bleed_tokens: usize,
+    /// v0.0.6 (LMCache): index of the first diverged chunk in the rolling chained prefix hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_diverged_chunk_idx: Option<usize>,
+    /// v0.0.6 (LMCache CacheBlend): count of PDG-decoupled read-only segments framed with `LMCACHE_BLEND_SEPARATOR`.
+    #[serde(default)]
+    pub blend_segment_count: usize,
 }
 
-/// Prefix-stability tracker + Active Cache Warming monitor (Crush PR #4011).
+/// Prefix-stability tracker + LMCache rolling chunk-chain monitor + Active Cache Warming (Crush PR #4011).
 #[derive(Debug, Default, Clone)]
 pub struct PrefixStabilityMonitor {
     last_message_hashes: Vec<(String, usize)>, // (sha256 of canonical message, est_tokens)
+    last_chunk_chain: Vec<String>,
+    seen_blend_segments: HashSet<String>,
     last_zone0_hash: Option<ArtifactHash>,
     zone0_bust_count: u64,
+    last_chunk_bleed_tokens: usize,
+    last_first_diverged_chunk: Option<usize>,
+    cumulative_chunk_bleed_tokens: u64,
 }
 
 impl PrefixStabilityMonitor {
@@ -61,12 +79,29 @@ impl PrefixStabilityMonitor {
         self.zone0_bust_count
     }
 
+    pub fn last_chunk_bleed_tokens(&self) -> usize {
+        self.last_chunk_bleed_tokens
+    }
+
+    pub fn last_first_diverged_chunk(&self) -> Option<usize> {
+        self.last_first_diverged_chunk
+    }
+
+    pub fn cumulative_chunk_bleed_tokens(&self) -> u64 {
+        self.cumulative_chunk_bleed_tokens
+    }
+
     pub fn reset(&mut self) {
         self.last_message_hashes.clear();
+        self.last_chunk_chain.clear();
+        self.seen_blend_segments.clear();
         self.last_zone0_hash = None;
+        self.last_chunk_bleed_tokens = 0;
+        self.last_first_diverged_chunk = None;
     }
 
     /// Computes exact prefix-cache reuse ratio against previous turn's emitted message sequence.
+    /// Backward-compatible wrapper using default block granularity (`1`).
     pub fn observe_emission(
         &mut self,
         zone0_hash: &ArtifactHash,
@@ -74,6 +109,45 @@ impl PrefixStabilityMonitor {
         supports_prefix_cache: bool,
         supports_portal: bool,
     ) -> (usize, f64) {
+        let pricing = if supports_portal {
+            ProviderPricing::portal_sglang()
+        } else if supports_prefix_cache {
+            ProviderPricing {
+                cache_block_tokens: 1,
+                min_cache_prefix_tokens: 0,
+                ..ProviderPricing::anthropic_sonnet()
+            }
+        } else {
+            ProviderPricing::uncached_api()
+        };
+        let (shared, ratio, _, _) = self.observe_emission_with_pricing(
+            zone0_hash,
+            msg_hashes.clone(),
+            &msg_hashes,
+            &pricing,
+            false,
+            &[],
+            "default",
+        );
+        (shared, ratio)
+    }
+
+    /// Pricing- & chunk-granularity-aware KV prefix + CacheBlend telemetry observer.
+    /// Applies symmetric physical server billing rules (`cache_block_tokens` & `min_cache_prefix_tokens`)
+    /// to ALL configurations, using immutable byte-anchored rolling chunk chains (zero false busts from
+    /// client `bytes_per_token` EMA drift!) and granting CacheBlend non-prefix segment reuse strictly
+    /// when `pricing.supports_cache_blend && enable_chunk_alignment` (PDG-gated framing active).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_emission_with_pricing(
+        &mut self,
+        zone0_hash: &ArtifactHash,
+        msg_hashes: Vec<(String, usize)>,
+        immutable_chunk_units: &[(String, usize)],
+        pricing: &ProviderPricing,
+        enable_chunk_alignment: bool,
+        blend_segment_flags: &[bool],
+        cache_salt: &str,
+    ) -> (usize, f64, usize, Option<usize>) {
         if let Some(prev_z0) = &self.last_zone0_hash {
             if prev_z0 != zone0_hash {
                 self.zone0_bust_count += 1;
@@ -82,31 +156,109 @@ impl PrefixStabilityMonitor {
         self.last_zone0_hash = Some(zone0_hash.clone());
 
         let total_toks: usize = msg_hashes.iter().map(|(_, t)| *t).sum();
-        if !supports_prefix_cache || self.last_message_hashes.is_empty() || total_toks == 0 {
+        let block_tokens = pricing.cache_block_tokens.max(1);
+        let curr_chain = if pricing.supports_prefix_cache && block_tokens > 1 {
+            compute_rolling_chunk_chain(immutable_chunk_units, block_tokens, cache_salt)
+        } else {
+            Vec::new()
+        };
+
+        if !pricing.supports_prefix_cache || self.last_message_hashes.is_empty() || total_toks == 0 {
+            if pricing.supports_cache_blend && enable_chunk_alignment {
+                for (idx, (h, toks)) in msg_hashes.iter().enumerate() {
+                    if blend_segment_flags.get(idx).copied().unwrap_or(false)
+                        && *toks >= pricing.blend_min_tokens
+                    {
+                        self.seen_blend_segments.insert(h.clone());
+                    }
+                }
+            }
             self.last_message_hashes = msg_hashes;
-            return (0, 0.0);
+            self.last_chunk_chain = curr_chain;
+            self.last_chunk_bleed_tokens = 0;
+            self.last_first_diverged_chunk = None;
+            return (0, 0.0, 0, None);
         }
 
-        if supports_portal {
+        if pricing.supports_portal_visibility {
             // PORTAL keeps physical radix prefix intact via visibility mask -> ~98% cache reuse!
             let prev_total: usize = self.last_message_hashes.iter().map(|(_, t)| *t).sum();
             let shared = prev_total.min(total_toks);
             let ratio = (shared as f64 / total_toks as f64).clamp(0.0, 0.99);
             self.last_message_hashes = msg_hashes;
-            return (shared, ratio);
+            self.last_chunk_chain = curr_chain;
+            self.last_chunk_bleed_tokens = 0;
+            self.last_first_diverged_chunk = None;
+            return (shared, ratio, 0, None);
         }
 
-        let mut shared_toks = 0usize;
+        // Exact prefix match across leading canonical message hashes (100% immune to bpt EMA drift!).
+        let mut prefix_matched_msgs = 0usize;
+        let mut raw_shared_toks = 0usize;
         for (a, b) in self.last_message_hashes.iter().zip(msg_hashes.iter()) {
             if a.0 == b.0 {
-                shared_toks += b.1;
+                raw_shared_toks += b.1;
+                prefix_matched_msgs += 1;
             } else {
                 break;
             }
         }
-        let ratio = (shared_toks as f64 / total_toks as f64).clamp(0.0, 1.0);
+
+        // Symmetric physical server KV billing: floor shared prefix to `cache_block_tokens`
+        // and enforce `min_cache_prefix_tokens`, verified against immutable byte-anchored chain!
+        let (prefix_hit_toks, bleed_toks, first_div) = if block_tokens > 1 {
+            let report = diff_rolling_chunk_chains(
+                &self.last_chunk_chain,
+                &curr_chain,
+                raw_shared_toks,
+                block_tokens,
+                pricing.min_cache_prefix_tokens,
+            );
+            let floored = (raw_shared_toks / block_tokens) * block_tokens;
+            let eff = if floored >= pricing.min_cache_prefix_tokens {
+                floored
+            } else {
+                0
+            };
+            let bleed = raw_shared_toks.saturating_sub(eff);
+            (eff, bleed, report.first_diverged_chunk_idx)
+        } else if pricing.min_cache_prefix_tokens > 0 {
+            if raw_shared_toks >= pricing.min_cache_prefix_tokens {
+                (raw_shared_toks, 0, None)
+            } else {
+                (0, raw_shared_toks, Some(0))
+            }
+        } else {
+            (raw_shared_toks, 0, None)
+        };
+
+        // CacheBlend non-prefix reuse: any PDG-decoupled framed segment appearing AFTER a prefix
+        // break whose exact content hash was previously cached saves `(1 - r) * seg_toks`!
+        let mut blend_reuse_toks = 0usize;
+        if pricing.supports_cache_blend && enable_chunk_alignment {
+            let keep_frac = (1.0 - pricing.blend_recompute_ratio).clamp(0.0, 1.0);
+            for (idx, (h, toks)) in msg_hashes.iter().enumerate() {
+                let is_blendable = blend_segment_flags.get(idx).copied().unwrap_or(false)
+                    && *toks >= pricing.blend_min_tokens;
+                if idx >= prefix_matched_msgs && is_blendable && self.seen_blend_segments.contains(h)
+                {
+                    blend_reuse_toks += ((*toks as f64) * keep_frac).floor() as usize;
+                }
+                if is_blendable {
+                    self.seen_blend_segments.insert(h.clone());
+                }
+            }
+        }
+
+        let effective_total_hit = (prefix_hit_toks + blend_reuse_toks).min(total_toks);
+        let ratio = (effective_total_hit as f64 / total_toks as f64).clamp(0.0, 1.0);
+
         self.last_message_hashes = msg_hashes;
-        (shared_toks, ratio)
+        self.last_chunk_chain = curr_chain;
+        self.last_chunk_bleed_tokens = bleed_toks;
+        self.last_first_diverged_chunk = first_div;
+        self.cumulative_chunk_bleed_tokens += bleed_toks as u64;
+        (effective_total_hit, ratio, bleed_toks, first_div)
     }
 
     /// Active Prompt Cache Warming predicate (Crush PR #4011):
@@ -129,11 +281,45 @@ impl ProtocolAdapter {
         current_user_epoch: u64,
         tail_manifest: &TailArtifactManifest,
         activated_tools_tail: &str,
-        portal_dead_nodes: &HashSet<crate::types::NodeId>,
+        portal_dead_nodes: &HashSet<NodeId>,
+        bytes_per_token: f64,
+        monitor: &mut PrefixStabilityMonitor,
+    ) -> Result<MaterializedPrompt> {
+        let empty_blend = HashSet::new();
+        Self::render_with_options(
+            ordered_nodes,
+            model,
+            current_user_epoch,
+            tail_manifest,
+            activated_tools_tail,
+            portal_dead_nodes,
+            &empty_blend,
+            true,
+            "default",
+            bytes_per_token,
+            monitor,
+        )
+    }
+
+    /// Full v0.0.6 protocol renderer supporting LMCache chunk-floored rolling chain telemetry
+    /// and PDG-gated CacheBlend BPE-safe segment framing (`LMCACHE_BLEND_SEPARATOR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_options(
+        ordered_nodes: &[&DagNode],
+        model: &ModelSpec,
+        current_user_epoch: u64,
+        tail_manifest: &TailArtifactManifest,
+        activated_tools_tail: &str,
+        portal_dead_nodes: &HashSet<NodeId>,
+        blendable_nodes: &HashSet<NodeId>,
+        enable_chunk_alignment: bool,
+        cache_salt: &str,
         bytes_per_token: f64,
         monitor: &mut PrefixStabilityMonitor,
     ) -> Result<MaterializedPrompt> {
         let mut messages: Vec<RenderedMessage> = Vec::with_capacity(ordered_nodes.len() * 2 + 2);
+        let mut blend_flags: Vec<bool> = Vec::with_capacity(ordered_nodes.len() * 2 + 2);
+        let mut blend_segment_count = 0usize;
         let mut portal_mask: Option<Vec<bool>> = if model.pricing.supports_portal_visibility {
             Some(Vec::new())
         } else {
@@ -163,6 +349,7 @@ impl ProtocolAdapter {
             reasoning_signature: None,
             cache_breakpoint: model.provider == ProviderKind::Anthropic,
         });
+        blend_flags.push(false);
         if let Some(mask) = &mut portal_mask {
             mask.push(true);
         }
@@ -184,6 +371,7 @@ impl ProtocolAdapter {
                             constraints.join("; ")
                         )
                     };
+                    let prev_len = messages.len();
                     push_with_role_guard(
                         &mut messages,
                         &mut portal_mask,
@@ -200,12 +388,16 @@ impl ProtocolAdapter {
                         is_visible,
                         model.provider,
                     );
+                    if messages.len() > prev_len {
+                        blend_flags.push(false);
+                    }
                 }
                 NodeKind::Assistant {
                     text, reasoning, ..
                 } => {
                     let (r_content, r_sig) =
                         select_reasoning(reasoning.as_ref(), model.provider, node.user_turn_epoch, current_user_epoch);
+                    let prev_len = messages.len();
                     push_with_role_guard(
                         &mut messages,
                         &mut portal_mask,
@@ -222,6 +414,9 @@ impl ProtocolAdapter {
                         is_visible,
                         model.provider,
                     );
+                    if messages.len() > prev_len {
+                        blend_flags.push(false);
+                    }
                 }
                 NodeKind::ToolSpan(ts) => {
                     // Session-Typed Atomic Emission: ALWAYS emit assistant call + matching tool result together!
@@ -245,9 +440,21 @@ impl ProtocolAdapter {
                         ProviderKind::Anthropic => "user",
                         _ => "tool",
                     };
+                    let should_frame_blend = model.pricing.supports_cache_blend
+                        && enable_chunk_alignment
+                        && ts.is_full()
+                        && blendable_nodes.contains(&node.id)
+                        && ts.outcome.token_count() >= model.pricing.blend_min_tokens;
+                    let raw_body = non_empty(&ts.outcome.render_text());
+                    let framed_body = if should_frame_blend {
+                        blend_segment_count += 1;
+                        format!("{LMCACHE_BLEND_SEPARATOR}{raw_body}{LMCACHE_BLEND_SEPARATOR}")
+                    } else {
+                        raw_body
+                    };
                     let result_msg = RenderedMessage {
                         role: result_role.to_string(),
-                        content: non_empty(&ts.outcome.render_text()),
+                        content: framed_body,
                         tool_call_id: Some(ts.call_id.clone()),
                         tool_name: Some(ts.tool_name.clone()),
                         tool_args_json: None,
@@ -257,12 +464,15 @@ impl ProtocolAdapter {
                     };
                     messages.push(call_msg);
                     messages.push(result_msg);
+                    blend_flags.push(false);
+                    blend_flags.push(should_frame_blend);
                     if let Some(mask) = &mut portal_mask {
                         mask.push(is_visible);
                         mask.push(is_visible);
                     }
                 }
                 NodeKind::Fold(fold) => {
+                    let prev_len = messages.len();
                     push_with_role_guard(
                         &mut messages,
                         &mut portal_mask,
@@ -279,6 +489,9 @@ impl ProtocolAdapter {
                         true,
                         model.provider,
                     );
+                    if messages.len() > prev_len {
+                        blend_flags.push(false);
+                    }
                 }
             }
         }
@@ -309,6 +522,7 @@ impl ProtocolAdapter {
             reasoning_signature: None,
             cache_breakpoint: false,
         });
+        blend_flags.push(false);
         if let Some(mask) = &mut portal_mask {
             mask.push(true);
         }
@@ -321,11 +535,13 @@ impl ProtocolAdapter {
         let mut total_bytes = 0usize;
         let mut total_tokens_est = 0usize;
         let mut msg_hashes = Vec::with_capacity(messages.len());
+        let mut immutable_chunk_units = Vec::with_capacity(messages.len());
 
         for msg in &messages {
             let wire = serde_json::to_string(msg)?;
             let b = wire.len();
             let t = ((b as f64) / bytes_per_token.max(1.0)).ceil() as usize;
+            let stable_units = (b / 4).max(1);
             total_bytes += b;
             total_tokens_est += t;
             let stable_h = crate::features::PrefixCacheAligner::hash_stable_message_bytes(
@@ -337,15 +553,20 @@ impl ProtocolAdapter {
                 msg.reasoning_content.as_deref(),
                 msg.reasoning_signature.as_deref(),
             );
+            immutable_chunk_units.push((stable_h.clone(), stable_units));
             msg_hashes.push((stable_h, t));
         }
 
-        let (shared_prefix_toks, kv_hit_ratio) = monitor.observe_emission(
-            &zone0_prefix_hash,
-            msg_hashes,
-            model.pricing.supports_prefix_cache,
-            model.pricing.supports_portal_visibility,
-        );
+        let (shared_prefix_toks, kv_hit_ratio, bleed_toks, first_div) = monitor
+            .observe_emission_with_pricing(
+                &zone0_prefix_hash,
+                msg_hashes,
+                &immutable_chunk_units,
+                &model.pricing,
+                enable_chunk_alignment,
+                &blend_flags,
+                cache_salt,
+            );
 
         Ok(MaterializedPrompt {
             provider: model.provider,
@@ -358,6 +579,9 @@ impl ProtocolAdapter {
             simulated_kv_hit_ratio: kv_hit_ratio,
             portal_visibility_mask: portal_mask,
             canonical_wire_bytes_len: total_bytes,
+            chunk_boundary_bleed_tokens: bleed_toks,
+            first_diverged_chunk_idx: first_div,
+            blend_segment_count,
         })
     }
 

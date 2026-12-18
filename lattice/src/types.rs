@@ -354,7 +354,7 @@ impl ToolSpan {
 }
 
 /// Deterministic folded sub-task node created by SESE dominators or Leiden conductance folding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldNode {
     pub region_id: u64,
     pub entry_node: NodeId,
@@ -365,6 +365,16 @@ pub struct FoldNode {
     pub resolved_targets: Vec<String>,
     pub summary_line: String,
     pub token_count: usize,
+    /// v0.0.6 (N-LSA variance-aware folding): within-fold dispersion sigma^2(C) in [0, 1].
+    #[serde(default)]
+    pub intra_dispersion: f64,
+    /// v0.0.6: compact sparse L2-normalized centroid signature `(term, weight)` for zero-LLM
+    /// query-conditioned expansion error scoring (`E_hat(C | q_t)`).
+    #[serde(default)]
+    pub centroid_terms: Vec<(String, f64)>,
+    /// v0.0.6: total original tokens before folding (used in `ln(1 + L(C))` error scaling).
+    #[serde(default)]
+    pub original_tokens: usize,
 }
 
 impl FoldNode {
@@ -496,6 +506,10 @@ pub enum ProviderKind {
     OpenAiChat,
     DeepSeekV32,
     PortalNative,
+    /// LMCache / vLLM / SGLang chunked strict prefix cache (default 256-token rolling chain).
+    LmCachePrefix,
+    /// LMCache CacheBlend non-prefix segment reuse with HKVD selective recomputation fraction r.
+    LmCacheBlend,
     Generic,
 }
 
@@ -512,12 +526,25 @@ pub struct ProviderPricing {
     pub supports_prefix_cache: bool,
     /// Whether engine supports PORTAL token-level visibility masks (P_buy -> 0).
     pub supports_portal_visibility: bool,
-    /// Block granularity in tokens (e.g. 64 for DeepSeek disk cache, 16 for vLLM).
+    /// Whether engine supports LMCache CacheBlend non-prefix segment KV reuse.
+    #[serde(default)]
+    pub supports_cache_blend: bool,
+    /// Selective HKVD recomputation fraction r in [0, 1] (`0.0` PORTAL, `~0.15` CacheBlend, `1.0` strict prefix).
+    #[serde(default = "default_blend_recompute_ratio")]
+    pub blend_recompute_ratio: f64,
+    /// Minimum chunk size in tokens eligible for CacheBlend framing (prevents tiny-chunk BPE/sink drift).
+    #[serde(default)]
+    pub blend_min_tokens: usize,
+    /// Block granularity in tokens (e.g. 256 for LMCache, 128 for OpenAI, 64 for DeepSeek, 16 for vLLM/PORTAL).
     pub cache_block_tokens: usize,
     /// Minimum prefix length before caching activates.
     pub min_cache_prefix_tokens: usize,
     /// Cache TTL in seconds (used for active cache-warming telemetry).
     pub cache_ttl_secs: u64,
+}
+
+fn default_blend_recompute_ratio() -> f64 {
+    1.0
 }
 
 impl ProviderPricing {
@@ -528,6 +555,9 @@ impl ProviderPricing {
             cache_read_per_mtok: 0.30,
             supports_prefix_cache: true,
             supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
             cache_block_tokens: 1,
             min_cache_prefix_tokens: 1024,
             cache_ttl_secs: 300,
@@ -541,6 +571,9 @@ impl ProviderPricing {
             cache_read_per_mtok: 0.25,
             supports_prefix_cache: true,
             supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
             cache_block_tokens: 128,
             min_cache_prefix_tokens: 1024,
             cache_ttl_secs: 600,
@@ -554,6 +587,9 @@ impl ProviderPricing {
             cache_read_per_mtok: 0.028,
             supports_prefix_cache: true,
             supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
             cache_block_tokens: 64,
             min_cache_prefix_tokens: 64,
             cache_ttl_secs: 3600,
@@ -567,6 +603,9 @@ impl ProviderPricing {
             cache_read_per_mtok: 2.0,
             supports_prefix_cache: false,
             supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
             cache_block_tokens: 1,
             min_cache_prefix_tokens: 0,
             cache_ttl_secs: 0,
@@ -580,8 +619,45 @@ impl ProviderPricing {
             cache_read_per_mtok: 0.05,
             supports_prefix_cache: true,
             supports_portal_visibility: true,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 0.0,
+            blend_min_tokens: 0,
             cache_block_tokens: 16,
             min_cache_prefix_tokens: 16,
+            cache_ttl_secs: 3600,
+        }
+    }
+
+    /// vLLM + LMCache chunked prefix tiering (256-token rolling chain chunks, CPU/NVMe offload).
+    pub fn lmcache_prefix() -> Self {
+        Self {
+            prefill_per_mtok: 1.0,
+            cache_write_per_mtok: 1.0,
+            cache_read_per_mtok: 0.08,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 256,
+            min_cache_prefix_tokens: 256,
+            cache_ttl_secs: 3600,
+        }
+    }
+
+    /// vLLM + LMCache CacheBlend (EuroSys 2025): non-prefix segment KV reuse paying r = 0.15 HKVD recompute.
+    pub fn lmcache_blend() -> Self {
+        Self {
+            prefill_per_mtok: 1.0,
+            cache_write_per_mtok: 1.0,
+            cache_read_per_mtok: 0.08,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: true,
+            blend_recompute_ratio: 0.15,
+            blend_min_tokens: 256,
+            cache_block_tokens: 256,
+            min_cache_prefix_tokens: 256,
             cache_ttl_secs: 3600,
         }
     }
@@ -679,6 +755,28 @@ impl ModelSpec {
             max_output_tokens: 8_192,
             effective_window: 24_576,
             pricing: ProviderPricing::portal_sglang(),
+        }
+    }
+
+    pub fn lmcache_prefix_128k() -> Self {
+        Self {
+            model_id: "vllm-lmcache-prefix-128k".to_string(),
+            provider: ProviderKind::LmCachePrefix,
+            nominal_window: 128_000,
+            max_output_tokens: 8_192,
+            effective_window: 24_576,
+            pricing: ProviderPricing::lmcache_prefix(),
+        }
+    }
+
+    pub fn lmcache_blend_128k() -> Self {
+        Self {
+            model_id: "vllm-lmcache-blend-128k".to_string(),
+            provider: ProviderKind::LmCacheBlend,
+            nominal_window: 128_000,
+            max_output_tokens: 8_192,
+            effective_window: 24_576,
+            pricing: ProviderPricing::lmcache_blend(),
         }
     }
 
@@ -793,6 +891,16 @@ pub struct AblationConfig {
     pub enable_dual_profile: bool,
     /// v0.0.4 Layer 3d: Zero-LLM Adamic-Adar / Resource Allocation Link Prediction & Multiplicative Path Confidence.
     pub enable_link_prediction: bool,
+    /// v0.0.6 Layer 6a/6c (LMCache): Chunk-boundary bleed Ski-Rental, block-floored rolling prefix hashing & CacheBlend r-scaling.
+    pub enable_chunk_alignment: bool,
+    /// v0.0.6 Layer 3e (LSA): Closed-block causal epoch partitioning + bounded Ward Context Tree O(log |V|) prefilter.
+    pub enable_ward_tree: bool,
+    /// v0.0.6 Layer 3e (LSA): Rank-r anisotropic bucket spread sketch S_b + Layer-7 online z_t UCB scoring.
+    pub enable_ucb_spread: bool,
+    /// v0.0.6 Layer 3e (LSA): Shannon-entropy effective-support dynamic beam width ceil(exp(H(p))).
+    pub enable_entropy_beam: bool,
+    /// v0.0.6 Layer 3c/6b (N-LSA): Within-fold dispersion sigma^2(C), query-conditioned error R_unfold & SESE/PDG causal micro-pools.
+    pub enable_fold_variance: bool,
 }
 
 impl Default for AblationConfig {
@@ -818,12 +926,17 @@ impl Default for AblationConfig {
             enable_trust_lattice: true,
             enable_dual_profile: true,
             enable_link_prediction: true,
+            enable_chunk_alignment: true,
+            enable_ward_tree: true,
+            enable_ucb_spread: true,
+            enable_entropy_beam: true,
+            enable_fold_variance: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.4 layers disabled).
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.6 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -835,11 +948,16 @@ impl AblationConfig {
             enable_trust_lattice: false,
             enable_dual_profile: false,
             enable_link_prediction: false,
+            enable_chunk_alignment: false,
+            enable_ward_tree: false,
+            enable_ucb_spread: false,
+            enable_entropy_beam: false,
+            enable_fold_variance: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.4 layers disabled).
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.6 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
@@ -847,17 +965,39 @@ impl AblationConfig {
             enable_trust_lattice: false,
             enable_dual_profile: false,
             enable_link_prediction: false,
+            enable_chunk_alignment: false,
+            enable_ward_tree: false,
+            enable_ucb_spread: false,
+            enable_entropy_beam: false,
+            enable_fold_variance: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4 layers disabled).
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.6 layers disabled).
     pub fn v0_0_3_reference() -> Self {
         Self {
             enable_dred_tms: false,
             enable_trust_lattice: false,
             enable_dual_profile: false,
             enable_link_prediction: false,
+            enable_chunk_alignment: false,
+            enable_ward_tree: false,
+            enable_ucb_spread: false,
+            enable_entropy_beam: false,
+            enable_fold_variance: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6 LMCache/LSA layers disabled).
+    pub fn v0_0_5_reference() -> Self {
+        Self {
+            enable_chunk_alignment: false,
+            enable_ward_tree: false,
+            enable_ucb_spread: false,
+            enable_entropy_beam: false,
+            enable_fold_variance: false,
             ..Self::default()
         }
     }

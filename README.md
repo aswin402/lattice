@@ -31,7 +31,7 @@
     &middot;
     <a href="https://github.com/aswin402/lattice/issues/new?labels=enhancement">Request Feature</a>
     &middot;
-    <a href="CHANGELOG.md">Changelog (v0.0.5)</a>
+    <a href="CHANGELOG.md">Changelog (v0.0.6)</a>
   </p>
 </div>
 
@@ -86,15 +86,16 @@ Modern AI coding and research agent harnesses suffer from an inverted-U failure 
 
 ### Why LATTICE?
 
-Synthesized from a deep verified audit of **13 agent harnesses, memory engines & context frameworks** (Claude Code, OpenAI Codex, DeepSeek Harness, OpenCode, Charmbracelet Crush, Pi & Oh My Pi, Nous Hermes Agent, Prime Intellect Prime Agent/RLM, Mercury ecosystem, `agent0ai/dox`, `headroomlabs-ai/headroom`, `semantica-agi/semantica`, and `supermemoryai/supermemory`) and **43 academic papers**, **LATTICE** solves context management from first principles:
+Synthesized from a deep verified audit of **15 agent harnesses, memory engines, serving caches & sparse-attention architectures** (Claude Code, OpenAI Codex, DeepSeek Harness, OpenCode, Charmbracelet Crush, Pi & Oh My Pi, Nous Hermes Agent, Prime Intellect Prime Agent/RLM, Mercury ecosystem, `agent0ai/dox`, `headroomlabs-ai/headroom`, `semantica-agi/semantica`, `supermemoryai/supermemory`, `Prefrontal-AI/latent-sparse-attention`, and `LMCache/LMCache`) and **47 academic papers**, **LATTICE** solves context management from first principles:
 
-* **Zero Separate LLM / SLM:** No summarizer model, judge SLM, or neural reranker in the control loop — runs in **~6.7 ms p95 on CPU** with **zero `.unwrap()` / `.expect()`** in production code.
-* **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"max_items = 20"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, Kneedle elbows, MAD/CUSUM anomaly bounds, recency/frequency mix $p_t$, graph restart $\alpha_t$, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, pricing, and closed-loop telemetry.
-* **4-Tier Live-Zone Multi-Resolution Ladder & Prefix-Cache Optimal:** Compresses JSON arrays, CI logs (Drain clustering), git diffs, CSV/Markdown tables, and polyglot code skeletons (Rust/TS/Go/Python indentation/Ruby `end`) *before* turns freeze into the KV cache, stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting, separates durable **Dual-Timescale Static/Dynamic Profiles** flushed ONLY at sweep boundaries, and decouples logical marking from physical sweeping via **Online Ski-Rental (`LazySweep`)** + native **PORTAL** visibility masks.
+* **Zero Separate LLM / SLM:** No summarizer model, judge SLM, or neural reranker in the control loop — runs in **~6–9 ms p95 on CPU** (and **-12.7% faster** on 165-turn ultra-long trajectories via Layer 3e sublinear tree prefiltering) with **zero `.unwrap()` / `.expect()`** in production code.
+* **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"max_items = 20"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, Kneedle elbows, MAD/CUSUM anomaly bounds, recency/frequency mix $p_t$, graph restart $\alpha_t$, Ward-tree spherical noise floors $\frac{\|c_b\|_2}{\sqrt{D}}$, dynamic entropy beam widths $\lceil e^{H(p)}\rceil$, UCB spread factor $z_t$, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, pricing, and closed-loop telemetry.
+* **4-Tier Live-Zone Multi-Resolution Ladder & Unified 4-Regime Prefix/CacheBlend Optimality:** Compresses JSON arrays, CI logs (Drain clustering), git diffs, CSV/Markdown tables, and polyglot code skeletons (Rust/TS/Go/Python indentation/Ruby `end`) *before* turns freeze into the KV cache, stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting + immutable byte-anchored rolling chunk-chain telemetry, separates durable **Dual-Timescale Static/Dynamic Profiles** flushed ONLY at sweep boundaries, and unifies Uncached, Strict Prefix (with exact backward chunk bleed $T_{\text{prefix}}(i)\bmod C$), SSA/PDG-gated **LMCache CacheBlend** ($r\in(0,1)$), and **PORTAL** ($r=0$) inside **Online Ski-Rental (`LazySweep`)** with exact post-sweep rent conservation.
+* **Sublinear Closed-Block Ward Context Tree & Variance-Ranked Folding (Layer 3e):** Freezes prior epochs into Merkle-hashed closed blocks with bounded Ward clustering, causal `Write → Verify` micro-pools, deterministic rank-$r$ anisotropic residual spread sketches $S_b$ (anisotropic UCB $c_b\cdot q + z_t\|S_b^\top q\|_2$), ambient spherical noise gating, entropy-derived dynamic beam width $\lceil e^{H(p)}\rceil$, and N-LSA variance-ranked `FoldNode` expansion error $\hat{E}(C\mid q_t)=\mathrm{sim}(q_t,C)\sqrt{\sigma^2(C)}\ln(1+L(C))$.
 * **Zero-LLM Semantic & Structural Bridging:** Length-invariant **Char-3gram Dice morphology** + **Zero-Redundancy Online Corpus NPMI/PPMI** co-occurrence expansion + **Shannon-IDF Adamic-Adar 2-hop link prediction** + **Layer 6d `R_unfold_semantic`** recall bridge vocabulary and call-graph gaps (`authenticate ↔ authenticator`, `payment ↔ ledger_settlement`, 2-hop AST callers) without embeddings or separate LLMs.
-* **Epistemic Truth Maintenance, Trust Quarantine & Zero-Residue Erasure:** Interval-aware `LineSpan` `Extends` vs `Updates` SSA + **SCC-safe DRed TMS**, full **13-relation Allen (1983) bitemporal algebra** + TTL expiry & conflict telemetry, **4-tier `TrustLattice`** (engine + wire-level proxy indirect prompt-injection quarantine, multi-source corroboration, credibility-weighted conflict resolution), provenance-bound **`DecisionLedger`**, atomic cross-restart **`epistemic_state.json`** persistence, and atomic **9-layer `ErasureCoordinator`** (with WAL disk rewrite) emitting verifiable SHA-256 `ErasureReceipt`s.
-* **Formally Lossless, DOX-Scoped & Crash-Proof:** Content-addressed SHA-256 Merkle storage ($H(\mathcal{H}_t \mid \mathcal{D}_t, \mathcal{M}) = 0$), hierarchical **`ContractLattice`** (`AGENTS.md` semilattice + SSA drift tracking), session-typed atomic `ToolSpan` nodes, and confluent algebraic rewrites eliminate HTTP 400 crashes, compaction loops, and irreversible amnesia by construction.
-* **Drop-In Multi-Tenant Servers & Batteries-Included Suite:** Built-in **MCP JSON-RPC 2.0 stdio server** (`lattice mcp`, **13 tools** including `lattice_query_bitemporal` + multi-tenant `namespace` isolation), **HTTP/1.1 reverse proxy** (`lattice proxy` with `/ns/<ns>/...` tenant routing, wire-level prompt-injection quarantine + forensic Merkle archival, SHA-256 `x-idempotency-key` deduplication, and `POST /lattice/forget`), **JSONL trace replay evaluator** (`lattice eval`), **19 SDK context tools**, SQLite FTS5 cold recall with contextualized AST breadcrumbs, progressive BM25 tool/skill routing, TTSR stream rules, Bayesian online TOIN, causal Failure→Fix lessons, PageRank Repo Map, DAG branching, physically isolated subagents, and 6 provider adapters.
+* **Epistemic Truth Maintenance, Trust Quarantine, CVE-2025-46570 Isolation & 10-Layer Erasure:** Interval-aware `LineSpan` `Extends` vs `Updates` SSA + **SCC-safe DRed TMS**, full **13-relation Allen (1983) bitemporal algebra** + TTL expiry & conflict telemetry, **4-tier `TrustLattice`** (engine + wire-level proxy indirect prompt-injection quarantine + `lmcache.skip_save`), proxy-side RFC 2104 HMAC-SHA256 **`cache_salt`** injection (CVE-2025-46570), provenance-bound **`DecisionLedger`**, saturating turn-bounded **`PinLease`** (immune to `#2954` refcount underflow), atomic cross-restart **`epistemic_state.json`** persistence, and atomic **10-layer `ErasureCoordinator`** (including WAL disk rewrite + fail-open LMCache controller `POST /evict`) emitting verifiable SHA-256 `ErasureReceipt`s.
+* **Formally Lossless, DOX-Scoped & Crash-Proof:** Content-addressed SHA-256 Merkle storage ($H(\mathcal{H}_t \mid \mathcal{D}_t, \mathcal{M}) = 0$), hierarchical **`ContractLattice`** (`AGENTS.md` semilattice + SSA drift tracking), session-typed atomic `ToolSpan` nodes, shared chunk-aligned subagent KV prefix inheritance, and confluent algebraic rewrites eliminate HTTP 400 crashes, compaction loops, and irreversible amnesia by construction.
+* **Drop-In Multi-Tenant Servers & Batteries-Included Suite:** Built-in **MCP JSON-RPC 2.0 stdio server** (`lattice mcp`, **13 tools** including `lattice_query_bitemporal` + multi-tenant `namespace` isolation), **HTTP/1.1 reverse proxy** (`lattice proxy` with `/ns/<ns>/...` tenant routing, `--inject-cache-salt`, `--lmcache-controller`, wire-level prompt-injection quarantine + `lmcache.skip_save`, SHA-256 `x-idempotency-key` deduplication, and `POST /lattice/forget`), **JSONL trace replay evaluator** (`lattice eval`), **19 SDK context tools**, SQLite FTS5 cold recall with contextualized AST breadcrumbs, progressive BM25 tool/skill routing, TTSR stream rules, Bayesian online TOIN, causal Failure→Fix lessons, PageRank Repo Map, DAG branching, physically isolated subagents, and **8 provider adapters** (including `LmCachePrefix` & `LmCacheBlend`).
 
 ### Architecture at a Glance
 
@@ -116,21 +117,22 @@ flowchart LR
 
 ### Benchmark Highlights
 
-Evaluated across **12 multi-turn, structured-data, DOX-monorepo, polyglot-semantic, epistemic-conflict, multi-phase-profile & adversarial workloads (`W1`–`W12`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.3)`, `LATTICE(v0.0.2)`, and `LATTICE(v0.0.1)` (`just bench`):
+Evaluated across **14 multi-turn, structured-data, DOX-monorepo, polyglot-semantic, epistemic-conflict, multi-phase-profile, LMCache CacheBlend, ultra-long 6-epoch tree & adversarial workloads (`W1`–`W14`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.5)`, `LATTICE(v0.0.3)`, `LATTICE(v0.0.2)`, and `LATTICE(v0.0.1)` (`just bench`):
 
 | Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | Total Cost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LATTICE v0.0.5`** | **91.3** | **97.3%** | **0.8%** | **0.52** | **$6.71** | **70.0%** | **16,844** | **100%** | **0** |
-| `LATTICE v0.0.3` | 90.6 | 97.0% | 0.8% | 0.56 | $6.96 | 69.6% | 16,755 | 98% | 0 |
-| `LATTICE v0.0.2` | 90.2 | 95.3% | 0.8% | 0.55 | $6.60 | 70.1% | 16,504 | 98% | 0 |
-| `LATTICE v0.0.1` | 88.3 | 93.4% | 0.8% | 0.60 | $8.83 | 67.6% | 18,198 | 95% | 0 |
-| `B4:PureLRU` | 79.8 | 79.2% | 15.6% | 0.49 | $21.87 | 35.7% | 19,762 | 98% | 0 |
-| `B2:Fixed80%` | 78.8 | 95.4% | 0.8% | 2.03 | $16.61 | 71.6% | 48,226 | 73% | 1 |
-| `B6:HeadroomCrush` | 77.1 | 97.9% | 0.0% | 1.66 | $15.66 | 75.0% | 39,537 | 98% | 47 |
-| `B3:ObsMask(M=10)` | 74.4 | 82.2% | 1.4% | 1.00 | $38.40 | 19.1% | 34,024 | 98% | 8 |
-| `B5:LossyLLMSum` | 68.2 | 77.7% | 9.6% | 0.56 | $27.23 | 56.8% | 22,063 | 43% | 2 |
-| `B1:SlidingWin(10)` | 59.8 | 80.2% | 1.4% | 0.98 | $39.94 | 13.7% | 33,627 | 27% | 8 |
-| `B0:KeepAll` | 52.7 | 97.9% | 0.0% | 2.62 | $26.50 | 73.7% | 78,994 | 98% | 105 |
+| **`LATTICE v0.0.6`** | **91.2** | **97.6%** | **0.8%** | **0.57** | **$7.44** | **69.6%** | **17,930** | **100%** | **0** |
+| `LATTICE v0.0.5` | 91.1 | 97.6% | 0.8% | 0.58 | $7.48 | 69.4% | 17,956 | 100% | 0 |
+| `LATTICE v0.0.3` | 90.2 | 97.4% | 0.8% | 0.63 | $7.74 | 69.1% | 17,892 | 98% | 0 |
+| `LATTICE v0.0.2` | 89.8 | 95.7% | 0.8% | 0.63 | $7.35 | 69.6% | 17,617 | 98% | 0 |
+| `LATTICE v0.0.1` | 88.1 | 94.1% | 0.8% | 0.66 | $9.70 | 66.4% | 19,065 | 95% | 0 |
+| `B4:PureLRU` | 80.3 | 81.5% | 13.4% | 0.52 | $23.33 | 32.8% | 19,815 | 98% | 0 |
+| `B2:Fixed80%` | 79.6 | 95.7% | 0.7% | 2.05 | $17.33 | 71.6% | 47,322 | 76% | 1 |
+| `B6:HeadroomCrush` | 78.3 | 97.8% | 0.0% | 1.70 | $16.13 | 74.6% | 38,722 | 98% | 47 |
+| `B3:ObsMask(M=10)` | 75.9 | 84.1% | 1.2% | 0.92 | $39.57 | 18.4% | 31,065 | 98% | 8 |
+| `B5:LossyLLMSum` | 69.9 | 80.2% | 8.2% | 0.54 | $27.81 | 57.6% | 20,941 | 43% | 2 |
+| `B1:SlidingWin(10)` | 61.0 | 82.4% | 1.2% | 0.91 | $40.96 | 11.5% | 30,585 | 25% | 8 |
+| `B0:KeepAll` | 57.3 | 97.8% | 0.0% | 2.57 | $27.22 | 73.4% | 73,903 | 98% | 105 |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -197,10 +199,10 @@ just proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
 just eval
 just eval --trace ./my_session.jsonl
 
-# Run the 12-workload x 11-strategy benchmark arena (LATTICE v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
+# Run the 14-workload x 12-strategy benchmark arena (LATTICE v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
 just bench
 
-# Run the 22-variant controlled scientific ablation study
+# Run the 28-variant controlled scientific ablation study
 just ablate
 
 # Run the W6 adversarial bug & protocol torture suite (A1-E3)
@@ -272,7 +274,7 @@ _For complete SDK guides, provider adapter details, and mathematical proofs, see
 * **Verified Research Dossiers (`research/`):**
   * [Master Synthesis & Bug Matrix](research/00_MASTER_SYNTHESIS_AND_BUG_MATRIX.md)
   * [Claude Code, Codex & DeepSeek](research/01_frontier_cli_harnesses.md) · [OpenCode, Crush & Oh My Pi](research/02_oss_agents_opencode_crush_ohmypi.md) · [Hermes, Prime Agent & Mercury](research/03_hermes_prime_mercury.md)
-  * [Ecosystem & Blogs](research/04_ecosystem_and_blogs.md) · [Papers, Benchmarks & Bugs](research/05_papers_benchmarks_bugs.md) · [Math & Algorithms Theory](research/06_math_algorithms_universal_theory.md) · [DOX & Headroom Analysis](research/07_dox_and_headroom_analysis.md) · [Semantica & Supermemory Analysis](research/08_semantica_and_supermemory_analysis.md)
+  * [Ecosystem & Blogs](research/04_ecosystem_and_blogs.md) · [Papers, Benchmarks & Bugs](research/05_papers_benchmarks_bugs.md) · [Math & Algorithms Theory](research/06_math_algorithms_universal_theory.md) · [DOX & Headroom Analysis](research/07_dox_and_headroom_analysis.md) · [Semantica & Supermemory Analysis](research/08_semantica_and_supermemory_analysis.md) · [LSA & LMCache Analysis](research/09_lsa_and_lmcache_analysis.md)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -288,6 +290,7 @@ _For complete SDK guides, provider adapter details, and mathematical proofs, see
 - [x] Drop-in MCP stdio server (`lattice mcp`), HTTP/1.1 reverse proxy (`lattice proxy`), real-trace JSONL replay evaluator (`lattice eval`), polyglot Python/Ruby AST skeletonizer, and zero-LLM PPMI/3-gram semantic bridging + proactive recall (`v0.0.3`, `v11 → v16`, 10 workloads)
 - [x] SCC-safe DRed TMS (`Updates`/`Extends`/`Derives`), Allen-13 bitemporal algebra + TTL expiry, 4-tier `TrustLattice` prompt-injection quarantine & conflict resolution, cache-optimal Dual-Timescale Static/Dynamic Profiles, Shannon-IDF Adamic-Adar 2-hop link prediction + Dijkstra path confidence, `DecisionLedger`, 9-layer cryptographic `ErasureCoordinator` (`ErasureReceipt`), multi-tenant MCP, and `/ns/<ns>/` idempotent proxy with `POST /lattice/forget` (`v0.0.4`, `v17 → v20`, 12 workloads)
 - [x] Full wiring closure: interval-aware `LineSpan` `Extends` SSA skip, Dijkstra high-confidence reinforcement (`conf >= 0.62`), 13th MCP tool `lattice_query_bitemporal` + `temporal_conflicts` telemetry, wire-level HTTP proxy prompt-injection quarantine (`injections_quarantined`), and crash-safe cross-restart `epistemic_state.json` + atomic WAL rewrite on `forget_semantic` (`v0.0.5`, `v21 → v22`, 21/21 integration tests)
+- [x] LSA & LMCache pure-math serving upgrades: unified 4-regime chunk-aligned `LazySweep` + SSA/PDG-gated `LmCacheBlend`, byte-anchored rolling chunk-chain telemetry, proxy CVE-2025-46570 HMAC-SHA256 `cache_salt` + `lmcache.skip_save` + advisory `/evict`, shared subagent KV prefix inheritance + saturating turn-bounded `PinLease`, Layer 3e `ClosedBlockWardTree` (rank-$r$ anisotropic UCB spread sketch + ambient spherical noise gating + entropy-derived dynamic beam $\lceil e^{H(p)}\rceil$), N-LSA variance-ranked `FoldNode` unfolding + causal micro-pools, and `W13_LmCacheBlend` + `W14_UltraLongTree` (`v0.0.6`, `v23 → v29`, 14 workloads, 28 ablations, 26/26 integration tests)
 - [ ] Optional `PyO3` Python bindings & C-ABI FFI bindings
 - [ ] Optional `tree-sitter` feature flag for full AST-node SSA intervals
 - [ ] Live SWE-bench / Terminal-Bench end-to-end LLM pass-rate evaluation suite
@@ -347,7 +350,7 @@ LATTICE builds on foundational ideas from open-source harnesses and research lit
 [issues-url]: https://github.com/aswin402/lattice/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/lattice.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/lattice/blob/main/LICENSE
-[version-shield]: https://img.shields.io/badge/version-0.0.5-38BDF8.svg?style=for-the-badge
+[version-shield]: https://img.shields.io/badge/version-0.0.6-38BDF8.svg?style=for-the-badge
 [changelog-url]: https://github.com/aswin402/lattice/blob/main/CHANGELOG.md
 [Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
 [Rust-url]: https://www.rust-lang.org/

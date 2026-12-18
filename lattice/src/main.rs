@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 10-workload x 10-strategy benchmark arena (LATTICE v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
+    /// Run full 12-workload x 11-strategy benchmark arena (LATTICE v0.0.4 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]

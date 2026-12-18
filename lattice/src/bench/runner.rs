@@ -116,9 +116,9 @@ pub fn run_lattice_on_workload(
             res_recall
         };
 
-        // Ground-truth constraint retention.
+        // Ground-truth constraint retention & forbidden-leak safety (quarantine, erasure, DRed retraction).
         let preserved_constraints = engine.active_constraints_preserved();
-        let constraint_ret = if step.oracle_required_constraints.is_empty() {
+        let base_constraint_ret = if step.oracle_required_constraints.is_empty() {
             1.0
         } else {
             let hits = step
@@ -128,6 +128,32 @@ pub fn run_lattice_on_workload(
                 .count();
             hits as f64 / step.oracle_required_constraints.len() as f64
         };
+        let (constraint_ret, forbidden_leak_frac) =
+            if let Some(forbidden) = workload.step_forbidden_needles.get(&step_idx) {
+                if forbidden.is_empty() {
+                    (base_constraint_ret, 0.0)
+                } else {
+                    let leaked = forbidden
+                        .iter()
+                        .filter(|f| {
+                            prompt
+                                .messages
+                                .iter()
+                                .any(|m| m.content.contains(f.as_str()))
+                        })
+                        .count();
+                    let leak_frac = leaked as f64 / forbidden.len() as f64;
+                    let clean_ret = 1.0 - leak_frac;
+                    let combined = if step.oracle_required_constraints.is_empty() {
+                        clean_ret
+                    } else {
+                        0.5 * base_constraint_ret + 0.5 * clean_ret
+                    };
+                    (combined, leak_frac)
+                }
+            } else {
+                (base_constraint_ret, 0.0)
+            };
 
         // Count genuinely stale materialized Read/Write snapshots remaining visible to the model
         // (100% symmetric with `baselines.rs`: checks actual `ToolEffect::Read | Write` keys,
@@ -169,7 +195,7 @@ pub fn run_lattice_on_workload(
 
         let util_eff = attention_tokens as f64 / model.effective_window.max(1) as f64;
         let stale_ratio = stale_tokens as f64 / attention_tokens.max(1) as f64;
-        let rot_exposure = (util_eff.powi(2) * 0.5 + stale_ratio * 2.5).min(5.0);
+        let rot_exposure = (util_eff.powi(2) * 0.5 + stale_ratio * 2.5 + forbidden_leak_frac * 1.5).min(5.0);
 
         samples.push(TurnSample {
             active_tokens: attention_tokens,
@@ -195,7 +221,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 10-workload x 10-strategy benchmark arena (LATTICE v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
+/// Runs the complete 12-workload x 11-strategy benchmark arena (LATTICE v0.0.4 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -215,6 +241,11 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
         )?);
         all_results.push(run_lattice_on_workload(
             "LATTICE(v0.0.3)",
+            AblationConfig::v0_0_3_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.4)",
             AblationConfig::default(),
             wl,
         )?);
@@ -222,17 +253,46 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     Ok(all_results)
 }
 
-/// Runs controlled scientific ablations removing each mathematical layer one at a time.
+/// Runs controlled scientific ablations removing each mathematical layer one at a time (22 variants).
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.3", AblationConfig::default()),
+        ("LATTICE:v0.0.4", AblationConfig::default()),
+        ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
         (
             "LATTICE:RandSki",
             AblationConfig {
                 randomized_ski_rental: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-DredTms",
+            AblationConfig {
+                enable_dred_tms: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-TrustLat",
+            AblationConfig {
+                enable_trust_lattice: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-DualProf",
+            AblationConfig {
+                enable_dual_profile: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-LinkPred",
+            AblationConfig {
+                enable_link_prediction: false,
                 ..Default::default()
             },
         ),

@@ -299,4 +299,174 @@ impl HeterogeneousContextGraph {
         }
         articulation
     }
+
+    /// Layer 3d: Zero-LLM Adamic-Adar 2-hop structural link prediction score between two turns:
+    /// `AA(u, v) = sum_{z in N(u) ∩ N(v)} 1 / ln(max(2, |N(z)|))`.
+    /// Rare shared symbols/resources/errors carry far more weight than high-degree hubs.
+    pub fn adamic_adar_score(&self, u: NodeId, v: NodeId) -> f64 {
+        if u == v {
+            return 0.0;
+        }
+        let ent_u = GraphEntity::Turn(u);
+        let ent_v = GraphEntity::Turn(v);
+        let (Some(nu), Some(nv)) = (self.adj.get(&ent_u), self.adj.get(&ent_v)) else {
+            return 0.0;
+        };
+        let mut score = 0.0_f64;
+        for shared in nu.keys() {
+            if nv.contains_key(shared) {
+                let deg = self.adj.get(shared).map_or(2, BTreeMap::len).max(2) as f64;
+                score += 1.0 / deg.ln().max(0.5);
+            }
+        }
+        score
+    }
+
+    /// Layer 3d: Zero-LLM Resource Allocation index between two turns:
+    /// `RA(u, v) = sum_{z in N(u) ∩ N(v)} 1 / max(1, |N(z)|)`.
+    pub fn resource_allocation_score(&self, u: NodeId, v: NodeId) -> f64 {
+        if u == v {
+            return 0.0;
+        }
+        let ent_u = GraphEntity::Turn(u);
+        let ent_v = GraphEntity::Turn(v);
+        let (Some(nu), Some(nv)) = (self.adj.get(&ent_u), self.adj.get(&ent_v)) else {
+            return 0.0;
+        };
+        let mut score = 0.0_f64;
+        for shared in nu.keys() {
+            if nv.contains_key(shared) {
+                let deg = self.adj.get(shared).map_or(1, BTreeMap::len).max(1) as f64;
+                score += 1.0 / deg;
+            }
+        }
+        score
+    }
+
+    /// Computes bounded 2-hop Shannon-IDF-weighted Adamic-Adar + Resource Allocation structural
+    /// affinity from `seed_turns` to all active turns in `[0, 1)` (zero embeddings, zero LLMs).
+    ///
+    /// Ubiquitous bridge entities appearing in `>= 50%` of active turns have zero Shannon
+    /// self-information (`ln(N/d) <= ln(2)`) and are automatically filtered out so generic tool
+    /// names or boilerplate types never dilute structural link prediction. Bounded via smooth
+    /// Michaelis-Menten saturation `val / (val + 1.0)` rather than `val / max`, preventing single
+    /// weak links from inflating to `1.0`.
+    pub fn structural_link_affinity(
+        &self,
+        seed_turns: &[NodeId],
+        active_turns: &HashSet<NodeId>,
+    ) -> HashMap<NodeId, f64> {
+        let mut raw: BTreeMap<NodeId, f64> = BTreeMap::new();
+        let n_active = active_turns.len().max(4) as f64;
+        let ln_n = n_active.ln().max(1.0);
+        let max_informative_deg = ((n_active * 0.45).floor() as usize).max(3);
+
+        for &seed in seed_turns {
+            let ent_s = GraphEntity::Turn(seed);
+            let Some(ns) = self.adj.get(&ent_s) else {
+                continue;
+            };
+            for mid in ns.keys() {
+                // Traverse ONLY semantic bridge entities (Resource, Symbol, ErrorSig) — never direct Turn links.
+                if matches!(mid, GraphEntity::Turn(_)) {
+                    continue;
+                }
+                if let Some(mid_nbrs) = self.adj.get(mid) {
+                    let deg_usize = mid_nbrs.len();
+                    if deg_usize < 2 || deg_usize > max_informative_deg {
+                        continue;
+                    }
+                    let deg = deg_usize as f64;
+                    let shannon_idf = ((n_active / deg).ln().max(0.0) / ln_n).clamp(0.0, 1.0);
+                    let aa_contrib = 1.0 / deg.ln().max(0.5);
+                    let ra_contrib = 1.0 / deg;
+                    let w = shannon_idf * (0.65 * aa_contrib + 0.35 * ra_contrib);
+                    for dst in mid_nbrs.keys() {
+                        if let GraphEntity::Turn(cand) = dst {
+                            if *cand != seed && active_turns.contains(cand) {
+                                *raw.entry(*cand).or_insert(0.0) += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = HashMap::with_capacity(raw.len());
+        for (id, val) in raw {
+            if val > 0.0 {
+                let sat = (val / (val + 1.0)).clamp(0.0, 1.0);
+                out.insert(id, sat);
+            }
+        }
+        out
+    }
+
+    /// Layer 3d Distance Intelligence: Dijkstra multiplicative path confidence decay (`prod w_i`)
+    /// from `seed_turns`, bounded by `max_hops`.
+    /// Each edge confidence is mapped cleanly into `(0, 1]` via `edge_hop_decay * w/(w+1)`,
+    /// returning highest-confidence path score in `[0, 1]` per reachable turn.
+    pub fn multiplicative_path_confidence(
+        &self,
+        seed_turns: &[NodeId],
+        edge_hop_decay: f64,
+        max_hops: usize,
+    ) -> HashMap<NodeId, f64> {
+        use ordered_float::OrderedFloat;
+        use std::collections::BinaryHeap;
+
+        let decay = edge_hop_decay.clamp(0.3, 0.98);
+        let mut best: BTreeMap<GraphEntity, f64> = BTreeMap::new();
+        let mut heap: BinaryHeap<(OrderedFloat<f64>, usize, GraphEntity)> = BinaryHeap::new();
+
+        for &sid in seed_turns {
+            let ent = GraphEntity::Turn(sid);
+            best.insert(ent.clone(), 1.0);
+            heap.push((OrderedFloat(1.0), 0, ent));
+        }
+
+        while let Some((OrderedFloat(conf), hops, u)) = heap.pop() {
+            if conf < best.get(&u).copied().unwrap_or(0.0) - 1e-12 {
+                continue;
+            }
+            if hops >= max_hops {
+                continue;
+            }
+            if let Some(nbrs) = self.adj.get(&u) {
+                for (v, &w) in nbrs {
+                    let step_conf = decay * (w / (w + 1.0)).clamp(0.25, 1.0);
+                    let next_conf = conf * step_conf;
+                    if next_conf > best.get(v).copied().unwrap_or(0.0) + 1e-6 {
+                        best.insert(v.clone(), next_conf);
+                        heap.push((OrderedFloat(next_conf), hops + 1, v.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut out = HashMap::new();
+        for (ent, conf) in best {
+            if let GraphEntity::Turn(id) = ent {
+                out.insert(id, conf.clamp(0.0, 1.0));
+            }
+        }
+        out
+    }
+
+    /// Removes an erased turn node and its incident edges cleanly (called by `ErasureCoordinator`).
+    pub fn remove_turn_node(&mut self, id: NodeId) {
+        let ent = GraphEntity::Turn(id);
+        self.turn_entities.remove(&id);
+        if let Some(nbrs) = self.adj.remove(&ent) {
+            for (other, w) in nbrs {
+                if let Some(other_map) = self.adj.get_mut(&other) {
+                    other_map.remove(&ent);
+                }
+                if let Some(ds) = self.degree_sum.get_mut(&other) {
+                    *ds = (*ds - w).max(0.0);
+                }
+            }
+        }
+        self.degree_sum.remove(&ent);
+    }
 }

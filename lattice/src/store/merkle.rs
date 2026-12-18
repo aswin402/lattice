@@ -128,4 +128,57 @@ impl MerkleStore {
     pub fn dedup_hits(&self) -> u64 {
         self.dedup_hits
     }
+
+    /// Cryptographically scrubs an artifact from memory and disk storage (called by `ErasureCoordinator`).
+    /// Returns `true` if an object was removed.
+    pub fn purge(&mut self, hash: &ArtifactHash) -> Result<bool> {
+        let mut removed = false;
+        if let Some(old) = self.objects.remove(hash) {
+            self.total_bytes_stored = self.total_bytes_stored.saturating_sub(old.len());
+            removed = true;
+        }
+        if let Some(dir) = &self.disk_dir {
+            let path = dir.join(format!("{}.art", hash.0));
+            if path.exists() {
+                fs::remove_file(&path)?;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Scans stored Merkle objects (including standalone MCP/Proxy compressed blobs not attached
+    /// to a DAG node) for case-insensitive substring matches so `ErasureCoordinator` guarantees
+    /// zero verbatim residue across all ingress paths.
+    pub fn find_hashes_matching(&self, needle_lower: &str) -> Vec<ArtifactHash> {
+        if needle_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: std::collections::BTreeSet<ArtifactHash> = std::collections::BTreeSet::new();
+        for (h, body) in &self.objects {
+            if body.to_ascii_lowercase().contains(needle_lower) {
+                hits.insert(h.clone());
+            }
+        }
+        if let Some(dir) = &self.disk_dir {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("art") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            let h = ArtifactHash(stem.to_string());
+                            if !hits.contains(&h) {
+                                if let Ok(data) = fs::read_to_string(&path) {
+                                    if data.to_ascii_lowercase().contains(needle_lower) {
+                                        hits.insert(h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hits.into_iter().collect()
+    }
 }

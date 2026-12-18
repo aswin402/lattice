@@ -23,6 +23,11 @@ Invoke any tool via `LatticeEngine::execute_tool(call)`:
 | `CommitSubagentHandoff { handoff }` | $O(|R|)$ | Validates typed handoff findings/evidence, commits results, and releases exclusive write locks |
 | `RegisterContract { scope_path, markdown }` | $O(|P|)$ | Parses and registers a hierarchical DOX `AGENTS.md` scoped contract (with non-weakening invariants & verification command) without mutating Zone 0 |
 | `InspectDoxContracts` | $O(|S|)$ | Returns currently active path-walked DOX scoped contracts and any SSA-dirty contract drift reminders |
+| `RecordDecision { scenario, choice, rationale, premises, confidence? }` | $O(|P|)$ | Records a provenance-bound architectural/debugging decision into `DecisionLedger` and DRed `TruthMaintenanceGraph` (auto-retracted if premises change or are erased) |
+| `FindPrecedents { query, limit }` | $< 1\text{ ms}$ | Zero-LLM Jaccard + token-overlap precedent lookup over grounded (non-retracted) decisions |
+| `QueryBitemporal { valid_at, known_at }` | $O(|N|)$ | Bitemporal `as_of(valid_at, known_at)` historical slice query over the Allen-13 `BitemporalIndex` |
+| `ForgetSemantic { query, reason, dry_run }` | Near-linear | Atomic 9-layer Cryptographic Erasure Coordinator (supports `dry_run` preview + real purge across DAG, MerkleStore, FTS5, BM25/PPMI, Graph, Bitemporal, Trust, DRed TMS, DecisionLedger) returning a SHA-256 `ErasureReceipt` |
+| `InspectProfile` | $O(|E|)$ | Returns `ProfileSnapshot` of cache-optimal Dual-Timescale Static vs. Dynamic Profile state |
 
 ---
 
@@ -73,10 +78,13 @@ Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit + simulated/wi
 
 ---
 
-## 7. Drop-In MCP Server (`lattice mcp`) & HTTP Reverse Proxy (`lattice proxy`) (`v0.0.3`)
+## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.4`)
 
-- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, and `lattice_inspect_state`.
+- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with optional per-call multi-tenant `namespace` isolation, exposing **12 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, `lattice_inspect_state`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_forget_semantic`, and `lattice_inspect_profile`.
 - **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses` with:
+  - Multi-tenant namespace isolation via `/ns/<namespace>/...` path prefix (stripped before forwarding upstream) or `x-lattice-namespace` header
+  - SHA-256 request idempotency deduplication via `x-idempotency-key` (`idempotent_replays` in `ProxyStats`) preventing duplicate archiving/billing on client retries
+  - Atomic cryptographic erasure via `POST /lattice/forget` (or `/ns/<ns>/lattice/forget`) scrubbing engine layers PLUS proxy `frozen_transform_cache` and `idempotency_cache`, returning JSON `ErasureReceipt`
   - Zone-0 volatile token hoisting (`PrefixCacheAligner`)
   - Memoized `sha256(raw) -> crushed_text` live-zone compression guaranteeing 100% Byte-Faithful Frozen Prefixes across repeated turns
   - Lossless Merkle archival (`GET /lattice/artifact/<hash>`)

@@ -298,3 +298,47 @@ pub fn build_repo_map(
     }
     best
 }
+
+/// Zero-LLM Contextualized AST Scope Header (`code-chunk` pattern):
+/// Builds a deterministic single-line structural breadcrumb (`file > scopes + imports`)
+/// prepended into SQLite FTS5 indexing so symbol/import cold search matches exact code scope
+/// without any embeddings or LLM calls.
+pub fn build_contextualized_ast_header(file_path: Option<&str>, text: &str) -> String {
+    let ex = UniversalSymbolExtractor.extract(text);
+    let mut imports: Vec<String> = Vec::new();
+    for line in text.lines().take(40) {
+        let t = line.trim();
+        if t.starts_with("use ")
+            || t.starts_with("import ")
+            || t.starts_with("from ")
+            || t.starts_with("require ")
+            || t.starts_with("require_relative ")
+        {
+            let compact: String = t.chars().take(64).collect();
+            imports.push(compact);
+            if imports.len() >= 6 {
+                break;
+            }
+        }
+    }
+    let defs: Vec<String> = ex
+        .definitions
+        .iter()
+        .take(10)
+        .map(|(s, l)| format!("{s}:L{l}"))
+        .collect();
+    if file_path.is_none() && imports.is_empty() && defs.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(fp) = file_path {
+        parts.push(format!("file={fp}"));
+    }
+    if !defs.is_empty() {
+        parts.push(format!("scopes=[{}]", defs.join(", ")));
+    }
+    if !imports.is_empty() {
+        parts.push(format!("imports=[{}]", imports.join("; ")));
+    }
+    format!("[AST_CONTEXT {}]", parts.join(" "))
+}

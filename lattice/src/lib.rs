@@ -20,12 +20,17 @@ pub mod store;
 pub mod transform;
 pub mod types;
 
+pub use compiler::{
+    AllenRelation, BitemporalIndex, BitemporalRecord, RelationKind, TimeInterval,
+    TruthMaintenanceGraph, ValidityPolicy,
+};
 pub use engine::{CompressedPayloadReport, LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
-    ContextStateSnapshot, ContractLattice, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
-    PrefixCacheAligner, ScopedContract, SubagentAccessMode, SubagentBrief, SubagentHandoff,
-    ToolTelemetryMatrix,
+    ConflictResolution, ContextStateSnapshot, ContractLattice, DecisionLedger, DecisionRecord,
+    DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
+    PrefixCacheAligner, ProfileSnapshot, ScopedContract, SubagentAccessMode, SubagentBrief,
+    SubagentHandoff, ToolTelemetryMatrix, TrustLattice, TrustTier,
 };
 pub use server::{LatticeProxy, McpServer, ProxyConfig, ProxyStats};
 pub use transform::ContentKind;

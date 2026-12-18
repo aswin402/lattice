@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.4] - 2026-12-18
+
+### Added
+
+#### Research Synthesis (`research/08_semantica_and_supermemory_analysis.md`)
+- Deep architectural audit of [`semantica-agi/semantica`](https://github.com/semantica-agi/semantica) and [`supermemoryai/supermemory`](https://github.com/supermemoryai/supermemory), extracting 7 strictly zero-LLM, non-hardcoded mathematical & systems upgrades while rejecting write-time LLM extraction, dreaming lag, neural GraphRAG, non-recursive TMS, and cache-busting hooks.
+
+#### Layer 1d & 1e: SCC-Safe DRed TMS & Allen-13 Bitemporal Algebra (`lattice/src/compiler/tms.rs`, `temporal.rs`)
+- **`TruthMaintenanceGraph` (`compiler/tms.rs`):** Typed epistemic/structural relation graph (`Updates`, `Extends`, `Derives`) with `LineSpan` interval classification (`classify_span_relation`), `DerivedArtifact` (`ValidityPolicy::Dependencies | Snapshot`), and **SCC-safe DRed (Delete-and-Rederive)** well-founded least-fixpoint retraction that soundly retracts cyclic self-supporting ghost loops `{A <-> B}` once external base facts retract, while auto-retracting stale `ResolvedLesson`s and `DecisionRecord`s on upstream file overwrites or erasure.
+- **`BitemporalIndex` (`compiler/temporal.rs`):** Full **Allen (1983) 13-relation Interval Algebra** (`Before`, `After`, `Meets`, `MetBy`, `Overlaps`, `OverlappedBy`, `Starts`, `StartedBy`, `During`, `Contains`, `Finishes`, `FinishedBy`, `Equals`), bitemporal `valid_at × known_at` `as_of` snapshots, temporal conflict detection, and deterministic `ttl_turns` (`forgetAfter`) expiration coupled to DRed retraction.
+
+#### Layer 2c, 2d, 0f & 6e: Epistemic Trust Lattice, Dual-Timescale Profiles, Decision Ledger & Cryptographic Erasure (`lattice/src/features/`)
+- **`TrustLattice` (`features/trust.rs`):** Monotone 4-tier epistemic lattice (`Quarantined < Unverified < Corroborated < Verified`) with deterministic zero-LLM indirect prompt-injection & credential-leak screening (`screen_security_hazards`), `Option<f64>` confidence (never fabricated `1.0`), multi-source corroboration promotion (`Unverified → Corroborated`), and credibility-weighted epistemic conflict resolution (scoped strictly to non-verified vs verified/competing claims so normal verified SSA edits never self-conflict).
+- **`DualTimescaleProfile` (`features/profile.rs`):** Cache-optimal separation of durable `StaticProfileEntry` invariants (root DOX rules, pinned constraints, and ARC `T2` anchors surviving `>= 2` JSD phase shifts with `trust >= Corroborated`, buffered and flushed canonically ONLY at `LazySweep` boundaries for **0 Zone-0 KV-cache busts**) vs. compact Zone-3 dynamic notes, feeding durable anchors into Layer 5b `frequent_anchors` with zero-duplication Zone-3 rendering.
+- **`DecisionLedger` & `ErasureReceipt` (`features/erasure.rs`):** Provenance-bound architectural/debugging `DecisionRecord`s with zero-LLM Jaccard+token precedent lookup (`find_precedents`), plus atomic 9-layer **`ErasureCoordinator` (`forget_semantic`)** supporting `dry_run` preview and verifiable SHA-256 `ErasureReceipt` zero-residue scrubbing across DAG, MerkleStore (including standalone MCP/Proxy blobs), SQLite FTS5, BM25/PPMI, ContextGraph, BitemporalIndex, TrustLattice, DRed TMS, and DecisionLedger.
+
+#### Layer 3d: Shannon-IDF Adamic-Adar Link Prediction, Dijkstra Path Confidence & Contextualized AST FTS5 Headers (`lattice/src/graph/`)
+- **`HeterogeneousContextGraph` (`graph/context_graph.rs`):** Added zero-LLM `adamic_adar_score`, `resource_allocation_score`, Shannon-IDF-weighted Michaelis-Menten bounded `structural_link_affinity` (coupled into both Layer 3b `ppr_scores` and Layer 6d `R_unfold_semantic` 2-hop structural recall), Dijkstra `multiplicative_path_confidence`, and `remove_turn_node`.
+- **Contextualized AST Breadcrumbs (`graph/symbols.rs`):** Prepends deterministic `[AST_CONTEXT file=... scopes=[...] imports=[...]]` headers (`code-chunk` pattern) into SQLite FTS5 indexing for higher-precision cold recall.
+
+#### 19 SDK Tools, 12-Tool Multi-Tenant MCP Server & Namespaced Idempotent HTTP Proxy (`lattice/src/server/`)
+- Added **5 new `HarnessToolCall` tools** (`RecordDecision`, `FindPrecedents`, `QueryBitemporal`, `ForgetSemantic`, `InspectProfile` → **19 SDK tools total**) and **4 new MCP tools** (`lattice_record_decision`, `lattice_find_precedents`, `lattice_forget_semantic`, `lattice_inspect_profile` → **12 MCP tools total**) with optional multi-tenant `namespace` isolation.
+- Upgraded **`LatticeProxy` (`server/proxy.rs`)** with `/ns/<namespace>/...` path-prefix & `x-lattice-namespace` multi-tenant bucket isolation, SHA-256 request idempotency deduplication (`x-idempotency-key` → `idempotent_replays`), and `POST /lattice/forget` scrubbing engine layers plus proxy `frozen_transform_cache` and `idempotency_cache`.
+
+#### Workloads `W11_TruthConflict`, `W12_MultiSessionProfile` & 18 Integration Tests
+- Expanded benchmark arena to **12 workloads × 11 strategies** (`LATTICE v0.0.4` vs `v0.0.3` vs `v0.0.2` vs `v0.0.1` vs 7 baselines) and **22-variant ablation suite**, with symmetric `step_forbidden_needles` security/erasure/retraction grading across all strategies.
+- Expanded integration test suite from 13 → **18 tests** (proving cyclic DRed retraction, all 13 Allen relations, prompt-injection quarantine, multi-source corroboration & conflict resolution, 9-layer zero-residue erasure, Adamic-Adar/Dijkstra confidence, dual profile, 12-tool multi-tenant MCP, and multi-namespace idempotent proxy with `POST /lattice/forget`).
+
+### Changed & Fixed (Empirical Iterations `v17 → v20`)
+- **`v17 → v18`:** Fixed two real bugs exposed by `W11`/proxy tests and `v17` ablations: (1) standalone MCP/Proxy MerkleStore blobs now scrub atomically in `forget_semantic`; (2) `ResolvedLesson` DRed premise matching now strips SSA `@vN` suffixes; (3) scoped `TrustLattice` conflict resolution to epistemic non-verified claims and `Read`/`Write`-only effects (eliminating `W1` 14.3% fault regression → **0.0%** and `W8` 94.0% recall drop → **100.0%**); (4) upgraded Adamic-Adar to Shannon-IDF + Michaelis-Menten saturation; (5) deduplicated `StaticProfile` against `active_constraints` / `dox_contracts_block`.
+- **`v19 → v20`:** Fed durable `StaticProfile` phase-surviving anchors into Layer 5b `frequent_anchors` while deduplicating live resources from Zone 3 (driving `W10_Polyglot` to **100.0% Recall / $0.3880 / 82.6% KVHit%**) and refined Layer 3d+6d 2-hop structural seeds strictly to `ToolSpan` AST nodes.
+- **Verified `v0.0.4` Grand Summary (12 Workloads):** **`91.3` Goldilocks (#1 overall, Pareto-dominating `v0.0.3` `90.6`, `v0.0.2` `90.2`, `v0.0.1` `88.3`, and all 7 baselines by +11.5 to +38.6 pts)**, **`97.3%` Recall**, **`0.8%` Faults**, **`0.52` Rot (lowest!)**, **`$6.82` Total Cost (2.3×–5.9× cheaper than every baseline)**, **`70.0%` KVHit%**, **`100%` Invariants**, **`7.78ms` p95**, **`0` Crashes**, **18/18 integration tests passing**.
+
+---
+
 ## [0.0.3] - 2026-12-18
 
 ### Added

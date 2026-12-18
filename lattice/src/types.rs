@@ -745,6 +745,20 @@ pub enum TurnEvent {
     UnpinNode {
         node_id: NodeId,
     },
+    /// v0.0.4: Records a first-class provenance-bound decision linked into DRed TMS.
+    RecordDecision {
+        scenario: String,
+        choice: String,
+        rationale: String,
+        premises: BTreeSet<NodeId>,
+        confidence: Option<f64>,
+    },
+    /// v0.0.4: Cryptographic semantic erasure / soft-forget across all LATTICE layers.
+    ForgetSemantic {
+        query: String,
+        reason: String,
+        dry_run: bool,
+    },
 }
 
 /// Controlled scientific ablation toggles for verifying each architectural layer.
@@ -771,6 +785,14 @@ pub struct AblationConfig {
     pub enable_tool_telemetry: bool,
     /// v0.0.3 Layer 4c: Zero-LLM Character 3-gram IDF + Online Corpus PPMI semantic query expansion.
     pub enable_ppmi_subword: bool,
+    /// v0.0.4 Layer 1d/1e: SCC-Safe DRed Truth Maintenance + Bitemporal Allen's 13 Interval Algebra.
+    pub enable_dred_tms: bool,
+    /// v0.0.4 Layer 2c: Epistemic Corroboration Trust Lattice + Prompt-Injection Quarantine + Conflict Resolution.
+    pub enable_trust_lattice: bool,
+    /// v0.0.4 Layer 6e: Cache-Optimal Dual-Timescale Static vs. Dynamic Profile Compiler.
+    pub enable_dual_profile: bool,
+    /// v0.0.4 Layer 3d: Zero-LLM Adamic-Adar / Resource Allocation Link Prediction & Multiplicative Path Confidence.
+    pub enable_link_prediction: bool,
 }
 
 impl Default for AblationConfig {
@@ -792,13 +814,16 @@ impl Default for AblationConfig {
             enable_contract_lattice: true,
             enable_tool_telemetry: true,
             enable_ppmi_subword: true,
+            enable_dred_tms: true,
+            enable_trust_lattice: true,
+            enable_dual_profile: true,
+            enable_link_prediction: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2 & v0.0.3 layers disabled)
-    /// for direct apples-to-apples benchmark regression & gain measurement.
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.4 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -806,15 +831,33 @@ impl AblationConfig {
             enable_contract_lattice: false,
             enable_tool_telemetry: false,
             enable_ppmi_subword: false,
+            enable_dred_tms: false,
+            enable_trust_lattice: false,
+            enable_dual_profile: false,
+            enable_link_prediction: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3 PPMI/subword layer disabled)
-    /// for version-over-version benchmark comparison.
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.4 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
+            enable_dred_tms: false,
+            enable_trust_lattice: false,
+            enable_dual_profile: false,
+            enable_link_prediction: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4 layers disabled).
+    pub fn v0_0_3_reference() -> Self {
+        Self {
+            enable_dred_tms: false,
+            enable_trust_lattice: false,
+            enable_dual_profile: false,
+            enable_link_prediction: false,
             ..Self::default()
         }
     }

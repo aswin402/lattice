@@ -118,6 +118,23 @@ impl CorpusBm25 {
         self.doc_tf.insert(id, tf);
     }
 
+    /// Completely removes an erased document from exact BM25, DF counts, and PPMI posting lists.
+    pub fn remove_document(&mut self, id: NodeId) {
+        if let Some(old_tf) = self.doc_tf.remove(&id) {
+            for term in old_tf.keys() {
+                if let Some(cnt) = self.df.get_mut(term) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                if let Some(docs) = self.term_docs.get_mut(term) {
+                    docs.remove(&id);
+                }
+            }
+        }
+        if let Some(old_len) = self.doc_len.remove(&id) {
+            self.total_len = self.total_len.saturating_sub(old_len);
+        }
+    }
+
     pub fn num_docs(&self) -> usize {
         self.doc_len.len()
     }

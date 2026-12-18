@@ -1,17 +1,20 @@
 use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
 use crate::compiler::{
-    find_sese_fold_candidates, PageFaultKind, PdgEdgeKind, ProgramDependenceGraph, SsaTracker,
+    find_sese_fold_candidates, BitemporalIndex, PageFaultKind, PdgEdgeKind,
+    ProgramDependenceGraph, RelationKind, SsaTracker, TruthMaintenanceGraph, ValidityPolicy,
 };
 use crate::control::{OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
-    ContextStateSnapshot, ContractLattice, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
-    PrefixCacheAligner, PrefixStabilityMonitor, ProtocolAdapter, ScopedContract,
-    SubagentCoordinator, ToolSkillRouter, ToolTelemetryMatrix, TtsrEngine,
+    ContextStateSnapshot, ContractLattice, DecisionLedger, DualTimescaleProfile, ErasureReceipt,
+    HarnessToolCall, HarnessToolOutput, MaterializedPrompt, PrefixCacheAligner,
+    PrefixStabilityMonitor, ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter,
+    ToolTelemetryMatrix, TrustLattice, TrustTier, TtsrEngine,
 };
 use crate::graph::{
-    build_repo_map, detect_leiden_communities, find_leiden_fold_candidates,
-    HeterogeneousContextGraph, SymbolExtractor, UniversalSymbolExtractor,
+    build_contextualized_ast_header, build_repo_map, detect_leiden_communities,
+    find_leiden_fold_candidates, HeterogeneousContextGraph, SymbolExtractor,
+    UniversalSymbolExtractor,
 };
 use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
 use crate::ingress::IngressGate;
@@ -72,14 +75,20 @@ pub struct LatticeEngine {
     fts: FtsIndex,
     ingress: IngressGate,
 
-    // Layer 1: Compiler IR & Dataflow
+    // Layer 1: Compiler IR, Dataflow, DRed Truth Maintenance & Bitemporal Allen Algebra
     ssa: SsaTracker,
     pdg: ProgramDependenceGraph,
+    tms: TruthMaintenanceGraph,
+    bitemporal: BitemporalIndex,
     killed_registry: BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
 
-    // Layer 2: Formal Logic Invariants & DOX Hierarchical Contract Semilattice
+    // Layer 2: Formal Logic Invariants, DOX ContractLattice, Epistemic Trust Lattice & Decisions
     invariants: InvariantGuard,
     contract_lattice: ContractLattice,
+    trust: TrustLattice,
+    decisions: DecisionLedger,
+    erasure_seq: u64,
+    erasure_receipts: Vec<ErasureReceipt>,
 
     // Layer 3: Heterogeneous Graph & Progressive Disclosure
     symbol_extractor: UniversalSymbolExtractor,
@@ -106,10 +115,11 @@ pub struct LatticeEngine {
     total_ssa_page_faults: u64,
     total_external_refreshes: u64,
 
-    // Layer 7: Closed-Loop Online Controller, Prefix Aligner, Bayesian TOIN & Adapters
+    // Layer 7: Closed-Loop Online Controller, Prefix Aligner, Dual Profile, Bayesian TOIN & Adapters
     controller: OnlineController,
     prefix_monitor: PrefixStabilityMonitor,
     prefix_aligner: PrefixCacheAligner,
+    profile: DualTimescaleProfile,
     tool_telemetry: ToolTelemetryMatrix,
     subagents: SubagentCoordinator,
     latest_user_query_terms: HashSet<String>,
@@ -206,9 +216,15 @@ impl LatticeEngine {
             ingress,
             ssa: SsaTracker::new(),
             pdg,
+            tms: TruthMaintenanceGraph::new(),
+            bitemporal: BitemporalIndex::new(),
             killed_registry: BTreeMap::new(),
             invariants: InvariantGuard::new(),
             contract_lattice: ContractLattice::new(),
+            trust: TrustLattice::new(),
+            decisions: DecisionLedger::new(),
+            erasure_seq: 0,
+            erasure_receipts: Vec::new(),
             symbol_extractor: UniversalSymbolExtractor,
             context_graph,
             tool_router,
@@ -231,6 +247,7 @@ impl LatticeEngine {
             controller: OnlineController::new(eff, usable),
             prefix_monitor: PrefixStabilityMonitor::default(),
             prefix_aligner,
+            profile: DualTimescaleProfile::new(),
             tool_telemetry: ToolTelemetryMatrix::new(),
             subagents: SubagentCoordinator::new(2, global_tools),
             latest_user_query_terms: HashSet::new(),
@@ -312,7 +329,18 @@ impl LatticeEngine {
                 markdown,
             } => {
                 if self.ablation.enable_contract_lattice {
-                    let parsed = ScopedContract::parse_dox_markdown(scope_path, &markdown);
+                    let parsed = ScopedContract::parse_dox_markdown(scope_path.clone(), &markdown);
+                    if self.ablation.enable_dual_profile && scope_path.trim().is_empty() {
+                        for rule in &parsed.non_weakening_rules {
+                            self.profile.register_explicit_static(
+                                "dox_root",
+                                rule,
+                                None,
+                                TrustTier::Verified,
+                                self.turn_counter <= 2,
+                            );
+                        }
+                    }
                     self.contract_lattice
                         .register_contract(parsed, self.turn_counter);
                 }
@@ -326,6 +354,41 @@ impl LatticeEngine {
                 self.invariants.unpin(node_id);
                 return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
             }
+            TurnEvent::RecordDecision {
+                scenario,
+                choice,
+                rationale,
+                premises,
+                confidence,
+            } => {
+                let rec = self.decisions.record_decision(
+                    self.turn_counter,
+                    self.ledger.head(),
+                    scenario,
+                    choice,
+                    rationale,
+                    premises.clone(),
+                    confidence,
+                );
+                if self.ablation.enable_dred_tms {
+                    self.tms.register_derived_artifact(
+                        rec.id,
+                        rec.node_id,
+                        "decision",
+                        premises,
+                        ValidityPolicy::Dependencies,
+                    );
+                }
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::ForgetSemantic {
+                query,
+                reason,
+                dry_run,
+            } => {
+                let _ = self.forget_semantic(&query, &reason, dry_run)?;
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
             TurnEvent::ExternalFileMutation { key, new_content } => {
                 let clean = IngressGate::sanitize_utf8(&new_content);
                 let hash = self.merkle.put(&clean)?;
@@ -336,6 +399,7 @@ impl LatticeEngine {
                 for (kid, rk, ver) in ssa_rep.killed_nodes {
                     self.killed_registry.insert(kid, (rk, ver));
                     self.total_ssa_kills += 1;
+                    self.retract_killed_node_dependents(kid);
                 }
                 return self.recompute_control_plane(None, kills, Vec::new(), 1, 0, false, false);
             }
@@ -381,7 +445,36 @@ impl LatticeEngine {
                 if phase_shift {
                     self.controller.on_jsd_phase_shift();
                     self.tool_router.clear_extensions();
+                    if self.ablation.enable_dual_profile {
+                        self.record_profile_phase_survivals();
+                    }
                 }
+
+                if self.ablation.enable_dual_profile && pin {
+                    for c in &constraints {
+                        self.profile.register_explicit_static(
+                            "constraint",
+                            c,
+                            Some(node_id),
+                            TrustTier::Verified,
+                            turn_idx <= 2,
+                        );
+                    }
+                }
+                if self.ablation.enable_dred_tms {
+                    self.tms.register_base_fact(node_id);
+                    self.bitemporal.record_node(node_id, None, turn_idx, turn_idx, None);
+                }
+                let _ = self.trust.classify_and_register(
+                    node_id,
+                    "user",
+                    &clean,
+                    turn_idx,
+                    None,
+                    Some(hash.clone()),
+                    true,
+                    self.ablation.enable_trust_lattice,
+                );
 
                 let causal_parents: Vec<NodeId> = self.ledger.head().into_iter().collect();
                 let node = DagNode {
@@ -624,12 +717,123 @@ impl LatticeEngine {
                     .collect();
 
                 // Layer 1a: Run O(1) SSA Reaching Definitions & Exact Page-Fault Discrimination.
+                let prev_lessons_len = self.ssa.resolved_lessons().len();
                 let ssa_rep = self.ssa.apply_effects(node_id, &effects, &stubbed_set);
                 if self.ablation.enable_ssa_kill {
                     ssa_kills = ssa_rep.killed_nodes.len();
                     for (kid, rk, ver) in ssa_rep.killed_nodes {
                         self.killed_registry.insert(kid, (rk, ver));
                         self.total_ssa_kills += 1;
+                        if self.ablation.enable_dred_tms {
+                            self.tms.record_relation(node_id, kid, RelationKind::Updates);
+                        }
+                        self.retract_killed_node_dependents(kid);
+                    }
+                }
+
+                // Layer 1d/1e: Register base fact in DRed TMS + Bitemporal Index (with optional `ttl_turns`)
+                // & expire any elapsed TTLs deterministically.
+                let primary_res_key = resources.iter().next().cloned();
+                let ttl_turn = args_json
+                    .get("ttl_turns")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|dt| turn_idx.saturating_add(dt));
+                let is_extends_slice = args_json.get("extends_interval").is_some()
+                    || (args_json.get("start_line").is_some() && args_json.get("end_line").is_some());
+                if self.ablation.enable_dred_tms {
+                    self.tms.register_base_fact(node_id);
+                    if is_extends_slice {
+                        if let Some(prev_id) = ssa_rep.data_producers.first().copied() {
+                            self.tms.record_relation(node_id, prev_id, RelationKind::Extends);
+                        }
+                    }
+                    // Register any newly distilled ResolvedLessons as DRed-tracked derived artifacts
+                    // backed by their fixing write nodes so later overwrites retract stale lessons!
+                    let new_lessons: Vec<_> = self
+                        .ssa
+                        .resolved_lessons()
+                        .iter()
+                        .skip(prev_lessons_len)
+                        .cloned()
+                        .collect();
+                    for lesson in new_lessons {
+                        let mut premises: BTreeSet<NodeId> = self
+                            .ssa
+                            .resources()
+                            .iter()
+                            .filter(|(rk, _)| {
+                                let rk_str = rk.to_string();
+                                let prefix = format!("{rk_str}@");
+                                lesson
+                                    .fix_resources
+                                    .iter()
+                                    .any(|fr| fr == &rk_str || fr.starts_with(&prefix))
+                            })
+                            .map(|(_, st)| st.last_write_node.unwrap_or(st.writer_or_reader_node))
+                            .collect();
+                        if premises.is_empty() {
+                            premises.insert(lesson.resolved_at_node);
+                        }
+                        let art_id = format!("lesson:{}@{}", lesson.target, lesson.error_signature);
+                        self.tms.register_derived_artifact(
+                            art_id,
+                            Some(lesson.resolved_at_node),
+                            "resolved_lesson",
+                            premises,
+                            ValidityPolicy::Dependencies,
+                        );
+                    }
+                    self.bitemporal.record_node(
+                        node_id,
+                        primary_res_key.clone(),
+                        turn_idx,
+                        turn_idx,
+                        ttl_turn,
+                    );
+                    let expired_ids = self.bitemporal.expire_ttls(turn_idx);
+                    for exp_id in expired_ids {
+                        self.retract_killed_node_dependents(exp_id);
+                    }
+                }
+
+                // Layer 2c: Epistemic Corroboration Trust Lattice + Prompt-Injection Screening + Conflict Resolution!
+                // Only actual Read/Write content observations register as epistemic claimants on a ResourceKey
+                // (never ErrorSignal mentions inside compiler/test logs!).
+                let trust_claim = effects.iter().find_map(|e| match e {
+                    ToolEffect::Read { key, content_hash }
+                    | ToolEffect::Write { key, content_hash } => {
+                        Some((key.clone(), content_hash.clone()))
+                    }
+                    _ => None,
+                });
+                let (trust_res_key, trust_hash) = match trust_claim {
+                    Some((k, h)) => (Some(k), Some(h)),
+                    None => (None, Some(out_hash.clone())),
+                };
+                let is_verified_ground = !is_error
+                    && (tool_name == "read_file"
+                        || tool_name == "edit_file"
+                        || tool_name == "write_file"
+                        || effects.iter().any(|e| matches!(e, ToolEffect::TestPass { .. })));
+                let (trust_rec, conflict_res) = self.trust.classify_and_register(
+                    node_id,
+                    &tool_name,
+                    &sanitized_out,
+                    turn_idx,
+                    trust_res_key,
+                    trust_hash,
+                    is_verified_ground,
+                    self.ablation.enable_trust_lattice,
+                );
+                if let Some(conf) = conflict_res {
+                    for loser_id in conf.losers {
+                        if loser_id != node_id {
+                            self.killed_registry.insert(
+                                loser_id,
+                                (conf.resource.clone(), SsaVersion(turn_idx)),
+                            );
+                            self.retract_killed_node_dependents(loser_id);
+                        }
                     }
                 }
 
@@ -704,24 +908,52 @@ impl LatticeEngine {
                 };
 
                 // Layer 0d + 0e: Live-Zone Structural ContentRouter + Online-Knapsack Ingress Gate.
-                let (outcome, density_rho, raw_bytes) = self.ingress.evaluate_ingress(
-                    out_hash.clone(),
-                    &tool_name,
-                    primary_res_label,
-                    ssa_rep.assigned_version,
-                    &sanitized_out,
-                    sym_vec,
-                    current_tokens + args_token_count,
-                    self.model.effective_window,
-                    self.model.usable_window(),
-                    is_direct_resource_read,
-                    self.ablation.enable_ingress_spill,
-                    self.ablation.enable_structural_crushing,
-                    &self.latest_user_query_terms,
-                    &active_symbols,
-                    &toin_forward_refs,
-                    toin_fidelity,
-                );
+                // Layer 2c Security Gate: Quarantined prompt-injection payloads NEVER enter live context!
+                let (outcome, density_rho, raw_bytes) =
+                    if self.ablation.enable_trust_lattice && trust_rec.tier == TrustTier::Quarantined {
+                        if self.ablation.enable_dred_tms {
+                            let _ = self.tms.retract_base_fact(node_id);
+                            self.bitemporal.close_validity(node_id, turn_idx);
+                        }
+                        let q_body = format!(
+                            "[LATTICE_QUARANTINED ref={} tool={} signals={}] External payload blocked by zero-LLM prompt-injection guard. Forensics: fetch_artifact(\"{}\")",
+                            out_hash,
+                            tool_name,
+                            trust_rec.screening.matched_signals.join(","),
+                            out_hash.0
+                        );
+                        let q_toks = self.ingress.estimate_tokens(&q_body);
+                        (
+                            crate::types::Outcome::Full {
+                                hash: out_hash.clone(),
+                                body: q_body,
+                                ssa_version: ssa_rep.assigned_version,
+                                raw_bytes: sanitized_out.len(),
+                                token_count: q_toks,
+                            },
+                            intrinsic_density(sanitized_out.as_bytes()),
+                            sanitized_out.len(),
+                        )
+                    } else {
+                        self.ingress.evaluate_ingress(
+                            out_hash.clone(),
+                            &tool_name,
+                            primary_res_label,
+                            ssa_rep.assigned_version,
+                            &sanitized_out,
+                            sym_vec,
+                            current_tokens + args_token_count,
+                            self.model.effective_window,
+                            self.model.usable_window(),
+                            is_direct_resource_read,
+                            self.ablation.enable_ingress_spill,
+                            self.ablation.enable_structural_crushing,
+                            &self.latest_user_query_terms,
+                            &active_symbols,
+                            &toin_forward_refs,
+                            toin_fidelity,
+                        )
+                    };
 
                 if let crate::types::Outcome::Crushed {
                     content_kind,
@@ -746,6 +978,9 @@ impl LatticeEngine {
                 phase_shift = shifted;
                 if phase_shift {
                     self.controller.on_jsd_phase_shift();
+                    if self.ablation.enable_dual_profile {
+                        self.record_profile_phase_survivals();
+                    }
                 }
 
                 // Causal parents = SSA data producers + immediate predecessor on active branch.
@@ -813,7 +1048,9 @@ impl LatticeEngine {
             | TurnEvent::SystemPromptRefresh { .. }
             | TurnEvent::RegisterContract { .. }
             | TurnEvent::PinNode { .. }
-            | TurnEvent::UnpinNode { .. } => {}
+            | TurnEvent::UnpinNode { .. }
+            | TurnEvent::RecordDecision { .. }
+            | TurnEvent::ForgetSemantic { .. } => {}
         }
 
         self.recompute_control_plane(
@@ -850,8 +1087,20 @@ impl LatticeEngine {
             .insert(node_id, crate::info::compression::compressed_len(c_slice));
         self.bm25.index_document(node_id, full_text);
         let sym_str: String = syms.iter().cloned().collect::<Vec<_>>().join(" ");
+        // Prepend deterministic contextualized AST scope breadcrumb (`code-chunk` zero-LLM pattern)
+        // into SQLite FTS5 indexing body so cold recall matches exact file/scope/import context.
+        let primary_path = resources.iter().find_map(|r| match r {
+            ResourceKey::File { path, .. } => Some(path.as_str()),
+            _ => None,
+        });
+        let ast_hdr = build_contextualized_ast_header(primary_path, full_text);
+        let fts_body = if ast_hdr.is_empty() {
+            full_text.to_string()
+        } else {
+            format!("{ast_hdr}\n{full_text}")
+        };
         self.fts
-            .index_node(node_id, turn_idx, kind, artifact_hash, &sym_str, full_text)?;
+            .index_node(node_id, turn_idx, kind, artifact_hash, &sym_str, &fts_body)?;
 
         // Update PDG data/control edges.
         self.pdg.ensure_node(node_id);
@@ -939,6 +1188,39 @@ impl LatticeEngine {
                     let user_hybrid = self
                         .bm25
                         .normalized_scores_hybrid_excluding(&user_text, &exclude_self);
+                    let all_active_ids: HashSet<NodeId> = self
+                        .ledger
+                        .active_nodes()
+                        .into_iter()
+                        .map(|n| n.id)
+                        .collect();
+                    // Layer 3d + 6d synergy: also compute Shannon-IDF Adamic-Adar 2-hop structural
+                    // affinity from the user query + its strongest directly matched anchor nodes!
+                    let struct_aff = if self.ablation.enable_link_prediction
+                        && self.ablation.enable_ppr_graph
+                    {
+                        let mut seeds = vec![nid];
+                        let mut top_anchors: Vec<(f64, NodeId)> = user_hybrid
+                            .iter()
+                            .filter(|(id, sc)| {
+                                **sc >= 0.30
+                                    && !killed_set.contains(id)
+                                    && self
+                                        .ledger
+                                        .get(**id)
+                                        .is_some_and(|n| matches!(n.kind, NodeKind::ToolSpan(_)))
+                            })
+                            .map(|(id, sc)| (*sc, *id))
+                            .collect();
+                        top_anchors.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        for (_, aid) in top_anchors.into_iter().take(3) {
+                            seeds.push(aid);
+                        }
+                        self.context_graph
+                            .structural_link_affinity(&seeds, &all_active_ids)
+                    } else {
+                        HashMap::new()
+                    };
                     let live_res_now = self.materialized_live_resources();
                     let mut recall_cands: Vec<(f64, NodeId)> = self
                         .ledger
@@ -963,7 +1245,13 @@ impl LatticeEngine {
                             if !has_missing_res {
                                 return None;
                             }
-                            let score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
+                            let lex_score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
+                            let aa_score = struct_aff.get(&n.id).copied().unwrap_or(0.0);
+                            let score = if aa_score >= 0.45 {
+                                lex_score.max(aa_score)
+                            } else {
+                                lex_score
+                            };
                             if score >= 0.30 {
                                 Some((score, n.id))
                             } else {
@@ -972,7 +1260,7 @@ impl LatticeEngine {
                         })
                         .collect();
                     recall_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    recall_cands.truncate(2);
+                    recall_cands.truncate(3);
 
                     let usable_cap = self.model.usable_window();
                     let mut cur_tok = self.active_token_count();
@@ -1091,6 +1379,9 @@ impl LatticeEngine {
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
         let mut pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
         pinned_set.extend(semantic_recalled_ids.iter().copied());
+        if self.ablation.enable_trust_lattice {
+            pinned_set.retain(|id| self.trust.is_allowed_for_assembly(*id));
+        }
 
         // Build active task frontier C_t = latest user goal + unresolved errors + most recent 2 turns.
         let mut frontier_ids: Vec<NodeId> = self.ssa.unresolved_error_nodes().into_iter().collect();
@@ -1126,13 +1417,29 @@ impl LatticeEngine {
             2.0
         };
 
-        // Layer 3b: Sublinear ACL Local Push PPR + amortized Tarjan bridges & Leiden communities.
-        let ppr_scores = if self.ablation.enable_ppr_graph {
+        // Layer 3b + 3d: Sublinear ACL Local Push PPR + Adamic-Adar/Resource Allocation Link Prediction
+        // + amortized Tarjan bridges & Leiden communities.
+        let mut ppr_scores = if self.ablation.enable_ppr_graph {
             self.context_graph
                 .local_push_ppr(&frontier_ids, median_radius, 2e-3)
         } else {
             HashMap::new()
         };
+        if self.ablation.enable_link_prediction && self.ablation.enable_ppr_graph {
+            let link_aff = self
+                .context_graph
+                .structural_link_affinity(&frontier_ids, &active_set);
+            for (nid, aff) in link_aff {
+                // Only elevate genuine multi-symbol / high-specificity 2-hop structural bridges!
+                if aff >= 0.40 {
+                    let boost = 0.55 * aff;
+                    let entry = ppr_scores.entry(nid).or_insert(0.0);
+                    if boost > *entry {
+                        *entry = boost;
+                    }
+                }
+            }
+        }
         let refresh_graph_struct = phase_shift
             || self.cached_communities.is_empty()
             || self.turn_counter.saturating_sub(self.last_graph_topology_turn) >= 5;
@@ -1160,7 +1467,7 @@ impl LatticeEngine {
             self.bm25.normalized_scores(&frontier_query)
         };
 
-        // Layer 5a: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS).
+        // Layer 5a + 6e: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS) + Durable Static Profile anchors.
         let mut cache_scores = HashMap::with_capacity(ordered_refs.len());
         let mut frequent_anchors = HashSet::new();
         if self.ablation.enable_arc_s3fifo {
@@ -1175,6 +1482,17 @@ impl LatticeEngine {
                 cache_scores.insert(n.id, self.cache_prior.retention_prior(&ckey));
                 if self.cache_prior.is_frequent_anchor(&ckey) {
                     frequent_anchors.insert(n.id);
+                }
+            }
+        }
+        if self.ablation.enable_dual_profile {
+            for anchor_id in self.profile.durable_anchor_nodes() {
+                if active_set.contains(&anchor_id) {
+                    frequent_anchors.insert(anchor_id);
+                    let entry = cache_scores.entry(anchor_id).or_insert(0.0);
+                    if *entry < 0.85 {
+                        *entry = 0.85;
+                    }
                 }
             }
         }
@@ -1320,6 +1638,10 @@ impl LatticeEngine {
             }
         }
 
+        if self.ablation.enable_dual_profile && (sweep_decision.should_sweep || emergency_swept) {
+            // Flush buffered durable Static Profile promotions ONLY on LazySweep boundaries (0 prefix bust!).
+            let _ = self.profile.flush_pending_on_sweep();
+        }
         self.last_turn_swept = sweep_decision.should_sweep || emergency_swept || semantic_unfolded;
 
         // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
@@ -1438,12 +1760,45 @@ impl LatticeEngine {
         RewriteEngine::verify_protocol_invariants(&ordered)?;
 
         let mut tail_manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+        if self.ablation.enable_dred_tms {
+            tail_manifest.resolved_lessons.retain(|l| {
+                let art_id = format!("lesson:{}@{}", l.target, l.error_signature);
+                !self.tms.contains_artifact(&art_id) || self.tms.is_artifact_grounded(&art_id)
+            });
+        }
         tail_manifest.hoisted_volatile_bindings = self.prefix_aligner.render_hoisted_tail();
         tail_manifest.dox_contracts_block = if self.ablation.enable_contract_lattice {
             self.contract_lattice.render_zone3_block()
         } else {
             None
         };
+        if self.ablation.enable_dual_profile {
+            let mut already_rendered: HashSet<String> =
+                tail_manifest.active_constraints.iter().cloned().collect();
+            if self.ablation.enable_contract_lattice {
+                for rule in self.contract_lattice.active_rules() {
+                    already_rendered.insert(rule);
+                }
+            }
+            for rk in self.materialized_live_resources() {
+                already_rendered.insert(format!("durable_resource:{rk}"));
+            }
+            tail_manifest.static_profile_block =
+                self.profile.render_static_block_dedup(&already_rendered);
+            let mut dyn_notes = Vec::new();
+            if self.decisions.total_count() > 0 {
+                dyn_notes.push(format!(
+                    "decisions={}(retracted={})",
+                    self.decisions.active_decisions().len(),
+                    self.decisions.retracted_count()
+                ));
+            }
+            if self.trust.total_quarantined() > 0 {
+                dyn_notes.push(format!("quarantined={}", self.trust.total_quarantined()));
+            }
+            self.profile.set_dynamic_notes(dyn_notes);
+            tail_manifest.dynamic_profile_block = self.profile.render_dynamic_block();
+        }
         let activated_tail = self.tool_router.render_activated_tail(&self.fts)?;
         let portal_dead = self
             .last_optimization
@@ -1634,6 +1989,52 @@ impl LatticeEngine {
                     .unwrap_or_else(|| "[LATTICE_DOX_CONTRACTS] (none registered)".to_string());
                 Ok(HarnessToolOutput::Ack(summary))
             }
+            HarnessToolCall::RecordDecision {
+                scenario,
+                choice,
+                rationale,
+                premises,
+                confidence,
+            } => {
+                let rec = self.decisions.record_decision(
+                    self.turn_counter,
+                    self.ledger.head(),
+                    scenario,
+                    choice,
+                    rationale,
+                    premises.clone(),
+                    confidence,
+                );
+                if self.ablation.enable_dred_tms {
+                    self.tms.register_derived_artifact(
+                        rec.id.clone(),
+                        rec.node_id,
+                        "decision",
+                        premises,
+                        ValidityPolicy::Dependencies,
+                    );
+                }
+                Ok(HarnessToolOutput::DecisionRecorded(rec))
+            }
+            HarnessToolCall::FindPrecedents { query, limit } => {
+                let hits = self.decisions.find_precedents(&query, limit);
+                Ok(HarnessToolOutput::Precedents(hits))
+            }
+            HarnessToolCall::QueryBitemporal { valid_at, known_at } => {
+                let slice = self.bitemporal.as_of(valid_at, known_at);
+                Ok(HarnessToolOutput::BitemporalSlice(slice))
+            }
+            HarnessToolCall::ForgetSemantic {
+                query,
+                reason,
+                dry_run,
+            } => {
+                let receipt = self.forget_semantic(&query, &reason, dry_run)?;
+                Ok(HarnessToolOutput::ErasureReceipt(receipt))
+            }
+            HarnessToolCall::InspectProfile => {
+                Ok(HarnessToolOutput::ProfileSnapshot(self.profile.snapshot()))
+            }
         }
     }
 
@@ -1706,6 +2107,294 @@ impl LatticeEngine {
 
     pub fn tool_telemetry(&self) -> &ToolTelemetryMatrix {
         &self.tool_telemetry
+    }
+
+    pub fn tms(&self) -> &TruthMaintenanceGraph {
+        &self.tms
+    }
+
+    pub fn tms_mut(&mut self) -> &mut TruthMaintenanceGraph {
+        &mut self.tms
+    }
+
+    pub fn bitemporal(&self) -> &BitemporalIndex {
+        &self.bitemporal
+    }
+
+    pub fn trust_lattice(&self) -> &TrustLattice {
+        &self.trust
+    }
+
+    pub fn profile(&self) -> &DualTimescaleProfile {
+        &self.profile
+    }
+
+    pub fn decisions(&self) -> &DecisionLedger {
+        &self.decisions
+    }
+
+    pub fn context_graph(&self) -> &HeterogeneousContextGraph {
+        &self.context_graph
+    }
+
+    pub fn erasure_receipts(&self) -> &[ErasureReceipt] {
+        &self.erasure_receipts
+    }
+
+    /// Retracts a killed/expired/erased node across Bitemporal, DRed TMS, DecisionLedger, and Static Profile.
+    fn retract_killed_node_dependents(&mut self, kid: NodeId) {
+        if self.ablation.enable_dred_tms {
+            self.bitemporal.close_validity(kid, self.turn_counter);
+            let (_, retracted_arts) = self.tms.retract_base_fact(kid);
+            for aid in retracted_arts {
+                if aid.starts_with("dec_") {
+                    self.decisions.mark_retracted(&aid);
+                }
+            }
+        }
+        if self.ablation.enable_dual_profile {
+            self.profile.retract_by_node(kid);
+        }
+    }
+
+    /// Records durable ARC-T2 non-killed resource anchors surviving across a JSD phase shift.
+    fn record_profile_phase_survivals(&mut self) {
+        let mut survivors = Vec::new();
+        for n in self.ledger.active_nodes() {
+            if self.killed_registry.contains_key(&n.id) {
+                continue;
+            }
+            let tier = self.trust.tier_of(n.id);
+            if tier < TrustTier::Corroborated {
+                continue;
+            }
+            if let Some(rk) = n.referenced_resources.iter().next() {
+                let ckey = CacheKey::Resource(rk.clone());
+                if self.cache_prior.is_frequent_anchor(&ckey) {
+                    survivors.push((
+                        rk.to_string(),
+                        format!("durable_resource:{rk}"),
+                        Some(n.id),
+                        tier,
+                    ));
+                }
+            }
+        }
+        self.profile.on_phase_shift(&survivors);
+    }
+
+    /// Layer 0f Cryptographic Cross-Layer Semantic Erasure (`ErasureCoordinator`).
+    /// Matches non-system trajectory nodes by exact substring, FTS5 BM25, or hybrid PPMI/3-gram,
+    /// previews cleanly when `dry_run == true`, or atomically scrubs across DAG, MerkleStore,
+    /// FTS5, BM25/PPMI, HeterogeneousContextGraph, DRed TMS, Bitemporal, TrustLattice, and
+    /// DualTimescaleProfile when `dry_run == false`, emitting a verifiable SHA-256 `ErasureReceipt`.
+    pub fn forget_semantic(
+        &mut self,
+        query: &str,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<ErasureReceipt> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut matched: BTreeSet<NodeId> = BTreeSet::new();
+        let mut standalone_hashes: BTreeSet<ArtifactHash> = BTreeSet::new();
+        let mut standalone_fts_ids: BTreeSet<NodeId> = BTreeSet::new();
+
+        if !q_lower.is_empty() {
+            // 1. Exact substring match across active DAG nodes AND standalone Merkle blobs (MCP/Proxy)!
+            for n in self.ledger.active_nodes() {
+                if matches!(n.kind, NodeKind::System(_)) {
+                    continue;
+                }
+                if n.searchable_text().to_ascii_lowercase().contains(&q_lower) {
+                    matched.insert(n.id);
+                }
+            }
+            for h in self.merkle.find_hashes_matching(&q_lower) {
+                standalone_hashes.insert(h);
+            }
+            if let Ok(hits) = self.fts.search_session(query, 32) {
+                for h in hits {
+                    if let Some(n) = self.ledger.get(h.node_id) {
+                        if !matches!(n.kind, NodeKind::System(_)) {
+                            matched.insert(h.node_id);
+                        }
+                    } else {
+                        // Standalone FTS5 entry (e.g. from `compress_payload` via MCP or HTTP Proxy)
+                        standalone_fts_ids.insert(h.node_id);
+                        if let Some(ah) = h.artifact_hash {
+                            standalone_hashes.insert(ah);
+                        }
+                    }
+                }
+            }
+            // 2. Hybrid zero-LLM BM25 + PPMI + Char-3gram semantic match.
+            let hybrid = self.bm25.normalized_scores_hybrid(query);
+            for (nid, score) in hybrid {
+                if score >= 0.45 {
+                    if let Some(n) = self.ledger.get(nid) {
+                        if !matches!(n.kind, NodeKind::System(_)) {
+                            matched.insert(nid);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.erasure_seq += 1;
+        let seq = self.erasure_seq;
+        let matched_vec: Vec<NodeId> = matched.iter().copied().collect();
+
+        if dry_run {
+            let mut preview_arts: Vec<ArtifactHash> = standalone_hashes.into_iter().collect();
+            for &nid in &matched_vec {
+                if let Some(n) = self.ledger.get(nid) {
+                    if let NodeKind::ToolSpan(ts) = &n.kind {
+                        preview_arts.push(ts.outcome.hash().clone());
+                    }
+                }
+            }
+            let receipt = ErasureReceipt::build(
+                seq,
+                true,
+                query.to_string(),
+                reason.to_string(),
+                matched_vec,
+                preview_arts,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+            );
+            return Ok(receipt);
+        }
+
+        let mut erased_artifacts: Vec<ArtifactHash> = Vec::new();
+        let mut retracted_deps: Vec<NodeId> = Vec::new();
+        let mut retracted_arts: Vec<String> = Vec::new();
+        let receipt_tag = format!("erasure_{seq:04}");
+
+        // First scrub standalone MCP/Proxy Merkle blobs & FTS5 rows not attached to DAG nodes.
+        for h in standalone_hashes {
+            if self.merkle.purge(&h)? {
+                erased_artifacts.push(h);
+            }
+        }
+        for fid in standalone_fts_ids {
+            self.fts.delete_node(fid)?;
+        }
+
+        for &nid in &matched_vec {
+            let mut hashes_to_purge: Vec<ArtifactHash> = Vec::new();
+            if let Some(node) = self.ledger.get_mut(nid) {
+                match &mut node.kind {
+                    NodeKind::User {
+                        text, constraints, ..
+                    } => {
+                        hashes_to_purge.push(MerkleStore::hash_bytes(text.as_bytes()));
+                        *text = format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+                        constraints.clear();
+                    }
+                    NodeKind::Assistant { text, .. } => {
+                        hashes_to_purge.push(MerkleStore::hash_bytes(text.as_bytes()));
+                        *text = format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+                    }
+                    NodeKind::ToolSpan(ts) => {
+                        hashes_to_purge.push(ts.outcome.hash().clone());
+                        let erased_body =
+                            format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+                        let toks = self.ingress.estimate_tokens(&erased_body);
+                        ts.outcome = crate::types::Outcome::Full {
+                            hash: MerkleStore::hash_bytes(erased_body.as_bytes()),
+                            body: erased_body,
+                            ssa_version: ts.outcome.ssa_version(),
+                            raw_bytes: 0,
+                            token_count: toks,
+                        };
+                        node.token_count = ts.total_tokens();
+                    }
+                    NodeKind::Fold(f) => {
+                        for h in &f.merkle_refs {
+                            hashes_to_purge.push(h.clone());
+                        }
+                        f.summary_line =
+                            format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+                        f.merkle_refs.clear();
+                    }
+                    NodeKind::System(_) => {}
+                }
+                node.extracted_symbols.clear();
+                node.marked_dead = true;
+            }
+
+            // Purge raw bytes from MerkleStore, FTS5, BM25/PPMI, Graph, Trust, Bitemporal, Profile & DRed TMS!
+            for h in hashes_to_purge {
+                if self.merkle.purge(&h)? {
+                    erased_artifacts.push(h);
+                }
+            }
+            self.fts.delete_node(nid)?;
+            self.bm25.remove_document(nid);
+            self.context_graph.remove_turn_node(nid);
+            self.trust.remove_node(nid);
+            self.bitemporal.close_validity(nid, self.turn_counter);
+            self.profile.retract_by_node(nid);
+            let (rd, ra) = self.tms.retract_base_fact(nid);
+            for aid in &ra {
+                if aid.starts_with("dec_") {
+                    self.decisions.mark_retracted(aid);
+                }
+            }
+            retracted_deps.extend(rd);
+            retracted_arts.extend(ra);
+        }
+
+        // Verify zero verbatim residue across MerkleStore, FTS5, and active DAG!
+        let merkle_clean = erased_artifacts.iter().all(|h| !self.merkle.contains(h))
+            && (q_lower.is_empty() || self.merkle.find_hashes_matching(&q_lower).is_empty());
+        let fts_clean = q_lower.is_empty()
+            || self
+                .fts
+                .search_session(query, 4)
+                .map(|hits| {
+                    hits.iter()
+                        .all(|h| !matched.contains(&h.node_id))
+                })
+                .unwrap_or(true);
+        let dag_clean = q_lower.is_empty()
+            || matched_vec.iter().all(|nid| {
+                self.ledger
+                    .get(*nid)
+                    .is_none_or(|n| !n.searchable_text().to_ascii_lowercase().contains(&q_lower))
+            });
+        let zero_residue = merkle_clean && fts_clean && dag_clean;
+
+        let layers = vec![
+            "DagLedger".to_string(),
+            "MerkleStore".to_string(),
+            "SqliteFts5".to_string(),
+            "CorpusBm25Ppmi".to_string(),
+            "ContextGraph".to_string(),
+            "DredTms".to_string(),
+            "BitemporalIndex".to_string(),
+            "TrustLattice".to_string(),
+            "DualProfile".to_string(),
+        ];
+
+        let receipt = ErasureReceipt::build(
+            seq,
+            false,
+            query.to_string(),
+            reason.to_string(),
+            matched_vec,
+            erased_artifacts,
+            retracted_deps,
+            retracted_arts,
+            layers,
+            zero_residue,
+        );
+        self.erasure_receipts.push(receipt.clone());
+        self.last_turn_swept = true;
+        Ok(receipt)
     }
 
     pub fn prefix_aligner_mut(&mut self) -> &mut PrefixCacheAligner {
@@ -1858,6 +2547,12 @@ impl LatticeEngine {
             dirty_dox_contracts: self.contract_lattice.dirty_contracts().len(),
             resolved_failure_lessons: self.ssa.resolved_lessons().len(),
             calibrated_bytes_per_token: self.controller.calibrated_bytes_per_token(),
+            tms_retractions: self.tms.total_retractions(),
+            quarantined_nodes: self.trust.total_quarantined(),
+            conflicts_resolved: self.trust.total_conflicts_resolved(),
+            static_profile_entries: self.profile.static_entry_count(),
+            active_decisions: self.decisions.active_decisions().len(),
+            erasure_receipts: self.erasure_receipts.len(),
         }
     }
 }

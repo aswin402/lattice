@@ -7,4 +7,7 @@ pub use leiden::{
     community_conductance, detect_leiden_communities, find_leiden_fold_candidates,
     CommunityFoldCandidate,
 };
-pub use symbols::{build_repo_map, ExtractedSymbols, SymbolExtractor, UniversalSymbolExtractor};
+pub use symbols::{
+    build_contextualized_ast_header, build_repo_map, ExtractedSymbols, SymbolExtractor,
+    UniversalSymbolExtractor,
+};

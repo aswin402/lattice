@@ -1,3 +1,5 @@
+use crate::features::erasure::{DecisionRecord, ErasureReceipt};
+use crate::features::profile::ProfileSnapshot;
 use crate::features::subagents::{SubagentAccessMode, SubagentBrief, SubagentHandoff};
 use crate::store::{CatalogEntry, SessionSearchHit};
 use crate::types::{ArtifactHash, NodeId, ResourceKey};
@@ -71,6 +73,32 @@ pub enum HarnessToolCall {
     },
     /// Returns active DOX scoped contract rules & dirty contract drift flags.
     InspectDoxContracts,
+    /// v0.0.4: Records a provenance-bound architectural/tool decision in the DRed TMS graph.
+    RecordDecision {
+        scenario: String,
+        choice: String,
+        rationale: String,
+        premises: BTreeSet<NodeId>,
+        confidence: Option<f64>,
+    },
+    /// v0.0.4: Zero-LLM precedent retrieval over active (non-retracted) decisions.
+    FindPrecedents {
+        query: String,
+        limit: usize,
+    },
+    /// v0.0.4: Exact bitemporal state slice `as_of(valid_at, known_at)`.
+    QueryBitemporal {
+        valid_at: u64,
+        known_at: u64,
+    },
+    /// v0.0.4: Cryptographic cross-layer semantic erasure (`dry_run` preview supported).
+    ForgetSemantic {
+        query: String,
+        reason: String,
+        dry_run: bool,
+    },
+    /// v0.0.4: Inspects dual-timescale Static vs. Dynamic Profile state.
+    InspectProfile,
 }
 
 /// Typed tool execution results returned to the agent harness.
@@ -85,6 +113,11 @@ pub enum HarnessToolOutput {
     ContextDiagnostics(ContextStateSnapshot),
     RepoMap(String),
     SubagentBrief(SubagentBrief),
+    DecisionRecorded(DecisionRecord),
+    Precedents(Vec<(DecisionRecord, f64)>),
+    BitemporalSlice(Vec<NodeId>),
+    ErasureReceipt(ErasureReceipt),
+    ProfileSnapshot(ProfileSnapshot),
     Ack(String),
 }
 
@@ -121,4 +154,10 @@ pub struct ContextStateSnapshot {
     pub dirty_dox_contracts: usize,
     pub resolved_failure_lessons: usize,
     pub calibrated_bytes_per_token: f64,
+    pub tms_retractions: u64,
+    pub quarantined_nodes: u64,
+    pub conflicts_resolved: u64,
+    pub static_profile_entries: usize,
+    pub active_decisions: usize,
+    pub erasure_receipts: usize,
 }

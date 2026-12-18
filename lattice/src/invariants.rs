@@ -26,6 +26,8 @@ pub struct TailArtifactManifest {
     pub resolved_lessons: Vec<ResolvedLesson>,
     pub hoisted_volatile_bindings: Option<String>,
     pub dox_contracts_block: Option<String>,
+    pub static_profile_block: Option<String>,
+    pub dynamic_profile_block: Option<String>,
     pub active_subtask_goal: Option<String>,
 }
 
@@ -104,6 +106,12 @@ impl TailArtifactManifest {
         }
         if let Some(dox) = &self.dox_contracts_block {
             lines.push(dox.clone());
+        }
+        if let Some(sp) = &self.static_profile_block {
+            lines.push(sp.clone());
+        }
+        if let Some(dp) = &self.dynamic_profile_block {
+            lines.push(dp.clone());
         }
         lines.join("\n")
     }

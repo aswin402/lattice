@@ -19,7 +19,7 @@ use crate::store::MerkleStore;
 use crate::types::{AblationConfig, ApiUsageReport, ArtifactHash, ModelSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -64,14 +64,75 @@ pub struct ProxyStats {
     pub upstream_cached_tokens: u64,
     pub merkle_objects: usize,
     pub calibrated_bytes_per_token: f64,
+    #[serde(default)]
+    pub namespaces_active: usize,
+    #[serde(default)]
+    pub idempotent_replays: u64,
 }
 
-struct ProxyState {
+struct NamespaceBucket {
     engine: LatticeEngine,
-    stats: ProxyStats,
     /// Memoizes `sha256(raw_block) -> (crushed_text, orig_tokens, out_tokens)` so repeated
     /// historical turns replay 100% byte-identical prefixes without busting provider KV caches.
     frozen_transform_cache: HashMap<String, (String, usize, usize)>,
+    /// SHA-256 request idempotency cache (`idem:<key>:<body_hash> -> transformed_body`) preventing
+    /// duplicate billing & duplicate archiving on client retries.
+    idempotency_cache: HashMap<String, Vec<u8>>,
+}
+
+struct ProxyState {
+    default_bucket: NamespaceBucket,
+    namespaces: BTreeMap<String, NamespaceBucket>,
+    state_dir: Option<PathBuf>,
+    model: ModelSpec,
+    stats: ProxyStats,
+}
+
+impl ProxyState {
+    fn bucket_mut(&mut self, ns: &str) -> Result<&mut NamespaceBucket> {
+        if ns == "default" {
+            return Ok(&mut self.default_bucket);
+        }
+        if !self.namespaces.contains_key(ns) {
+            let engine = match &self.state_dir {
+                Some(dir) => LatticeEngine::open_persistent(
+                    dir.join(format!("ns_{ns}")),
+                    format!("LATTICE HTTP Reverse Proxy [{ns}]"),
+                    self.model.clone(),
+                    AblationConfig::default(),
+                )?,
+                None => LatticeEngine::new(
+                    format!("LATTICE HTTP Reverse Proxy [{ns}]"),
+                    self.model.clone(),
+                    AblationConfig::default(),
+                )?,
+            };
+            self.namespaces.insert(
+                ns.to_string(),
+                NamespaceBucket {
+                    engine,
+                    frozen_transform_cache: HashMap::new(),
+                    idempotency_cache: HashMap::new(),
+                },
+            );
+        }
+        self.namespaces
+            .get_mut(ns)
+            .ok_or_else(|| LatticeError::ProtocolViolation(format!("namespace '{ns}' missing")))
+    }
+
+    fn total_merkle_objects(&self) -> usize {
+        self.default_bucket.engine.merkle().len()
+            + self
+                .namespaces
+                .values()
+                .map(|b| b.engine.merkle().len())
+                .sum::<usize>()
+    }
+
+    fn namespaces_active(&self) -> usize {
+        1 + self.namespaces.len()
+    }
 }
 
 /// Running pure-Rust HTTP/1.1 LATTICE Reverse Proxy.
@@ -105,12 +166,19 @@ impl LatticeProxy {
         let local_addr = listener.local_addr()?;
 
         let state = Arc::new(Mutex::new(ProxyState {
-            engine,
+            default_bucket: NamespaceBucket {
+                engine,
+                frozen_transform_cache: HashMap::new(),
+                idempotency_cache: HashMap::new(),
+            },
+            namespaces: BTreeMap::new(),
+            state_dir: config.state_dir.clone(),
+            model: config.model.clone(),
             stats: ProxyStats {
                 calibrated_bytes_per_token: bpt,
+                namespaces_active: 1,
                 ..ProxyStats::default()
             },
-            frozen_transform_cache: HashMap::new(),
         }));
 
         Ok(Self {
@@ -134,8 +202,9 @@ impl LatticeProxy {
         match self.state.lock() {
             Ok(st) => {
                 let mut snap = st.stats.clone();
-                snap.merkle_objects = st.engine.merkle().len();
-                snap.calibrated_bytes_per_token = st.engine.bytes_per_token();
+                snap.merkle_objects = st.total_merkle_objects();
+                snap.calibrated_bytes_per_token = st.default_bucket.engine.bytes_per_token();
+                snap.namespaces_active = st.namespaces_active();
                 snap
             }
             Err(_) => ProxyStats::default(),
@@ -192,24 +261,32 @@ fn handle_connection(
         st.stats.requests_total += 1;
     }
 
-    // Built-in local diagnostics & artifact recovery endpoints.
-    if req.method == "GET" && req.path == "/health" {
+    // Multi-tenant namespace routing via `/ns/<namespace>/...` path prefix OR `x-lattice-namespace` header.
+    let (namespace, effective_path) = resolve_namespace_and_path(&req.path, &req.headers);
+    let idempotency_key = find_header_ci(&req.headers, "x-idempotency-key")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    // Built-in local diagnostics, artifact recovery, & cryptographic erasure endpoints.
+    if req.method == "GET" && effective_path == "/health" {
         let body = json!({
             "status": "ok",
             "service": "lattice-proxy",
             "version": env!("CARGO_PKG_VERSION"),
-            "upstream": upstream_base
+            "upstream": upstream_base,
+            "namespace": namespace
         })
         .to_string();
         return write_json_response(&mut client, "200 OK", &body);
     }
 
-    if req.method == "GET" && req.path == "/lattice/stats" {
+    if req.method == "GET" && effective_path == "/lattice/stats" {
         let snap = match state.lock() {
             Ok(st) => {
                 let mut s = st.stats.clone();
-                s.merkle_objects = st.engine.merkle().len();
-                s.calibrated_bytes_per_token = st.engine.bytes_per_token();
+                s.merkle_objects = st.total_merkle_objects();
+                s.calibrated_bytes_per_token = st.default_bucket.engine.bytes_per_token();
+                s.namespaces_active = st.namespaces_active();
                 s
             }
             Err(_) => ProxyStats::default(),
@@ -218,10 +295,11 @@ fn handle_connection(
         return write_json_response(&mut client, "200 OK", &body);
     }
 
-    if req.method == "GET" && req.path.starts_with("/lattice/artifact/") {
-        let hash_str = req.path.trim_start_matches("/lattice/artifact/");
+    if req.method == "GET" && effective_path.starts_with("/lattice/artifact/") {
+        let hash_str = effective_path.trim_start_matches("/lattice/artifact/");
         let lookup = state.lock().ok().and_then(|mut st| {
-            match st
+            let bucket = st.bucket_mut(&namespace).ok()?;
+            match bucket
                 .engine
                 .execute_tool(crate::features::HarnessToolCall::FetchArtifact {
                     hash: ArtifactHash(hash_str.to_string()),
@@ -239,19 +317,96 @@ fn handle_connection(
             None => write_json_response(
                 &mut client,
                 "404 Not Found",
-                &json!({"error": "artifact not found", "hash": hash_str}).to_string(),
+                &json!({"error": "artifact not found", "hash": hash_str, "namespace": namespace})
+                    .to_string(),
+            ),
+        };
+    }
+
+    if req.method == "POST" && effective_path == "/lattice/forget" {
+        let payload: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_json_response(
+                    &mut client,
+                    "400 Bad Request",
+                    &json!({"error": format!("invalid json body: {e}")}).to_string(),
+                );
+            }
+        };
+        let query = payload
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if query.trim().is_empty() {
+            return write_json_response(
+                &mut client,
+                "400 Bad Request",
+                &json!({"error": "missing required non-empty 'query' field"}).to_string(),
+            );
+        }
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("proxy_http_forget")
+            .to_string();
+        let dry_run = payload
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let result = state.lock().ok().and_then(|mut st| {
+            let bucket = st.bucket_mut(&namespace).ok()?;
+            let receipt = bucket.engine.forget_semantic(&query, &reason, dry_run).ok()?;
+            if !dry_run {
+                // Also scrub erased hashes AND matching raw/crushed payloads from the proxy's
+                // frozen transform cache & idempotency cache so zero residue can ever replay!
+                let q_lower = query.to_ascii_lowercase();
+                let erased_hash_set: std::collections::HashSet<&str> = receipt
+                    .erased_artifacts
+                    .iter()
+                    .map(|h| h.0.as_str())
+                    .collect();
+                bucket.frozen_transform_cache.retain(|raw_h, (crushed, _, _)| {
+                    !erased_hash_set.contains(raw_h.as_str())
+                        && !crushed.to_ascii_lowercase().contains(&q_lower)
+                });
+                bucket.idempotency_cache.retain(|_, cached_bytes| {
+                    !String::from_utf8_lossy(cached_bytes)
+                        .to_ascii_lowercase()
+                        .contains(&q_lower)
+                });
+            }
+            Some(receipt)
+        });
+        return match result {
+            Some(receipt) => {
+                let body = serde_json::to_string_pretty(&receipt)?;
+                write_json_response(&mut client, "200 OK", &body)
+            }
+            None => write_json_response(
+                &mut client,
+                "500 Internal Server Error",
+                &json!({"error": "erasure failed"}).to_string(),
             ),
         };
     }
 
     // Intercept LLM wire APIs with strict fail-open safety!
     let is_llm_endpoint = req.method == "POST"
-        && (req.path.starts_with("/v1/messages")
-            || req.path.starts_with("/v1/chat/completions")
-            || req.path.starts_with("/v1/responses"));
+        && (effective_path.starts_with("/v1/messages")
+            || effective_path.starts_with("/v1/chat/completions")
+            || effective_path.starts_with("/v1/responses"));
 
     let outbound_body = if is_llm_endpoint {
-        match intercept_llm_payload(&req.path, &req.body, &state) {
+        match intercept_llm_payload(
+            &effective_path,
+            &namespace,
+            idempotency_key.as_deref(),
+            &req.body,
+            &state,
+        ) {
             Some(transformed) => transformed,
             None => {
                 if let Ok(mut st) = state.lock() {
@@ -266,11 +421,11 @@ fn handle_connection(
 
     let sent_bytes = outbound_body.len();
 
-    // Forward upstream (native pure-Rust TcpStream for http://, streaming TLS client for https://).
+    // Forward upstream using stripped `effective_path` (so `/ns/<ns>/v1/messages` -> `/v1/messages`).
     match forward_upstream(
         upstream_base,
         &req.method,
-        &req.path,
+        &effective_path,
         &req.headers,
         &outbound_body,
         &mut client,
@@ -281,13 +436,16 @@ fn handle_connection(
                 if let Ok(resp_json) = serde_json::from_slice::<Value>(&resp_body) {
                     if let Some(usage) = extract_api_usage(&resp_json) {
                         if let Ok(mut st) = state.lock() {
-                            st.engine.report_api_usage(sent_bytes, usage);
-                            let total_in = usage.input_tokens
-                                + usage.cache_read_tokens
-                                + usage.cache_creation_tokens;
-                            st.stats.upstream_prompt_tokens += total_in as u64;
-                            st.stats.upstream_cached_tokens += usage.cache_read_tokens as u64;
-                            st.stats.calibrated_bytes_per_token = st.engine.bytes_per_token();
+                            if let Ok(bucket) = st.bucket_mut(&namespace) {
+                                bucket.engine.report_api_usage(sent_bytes, usage);
+                                let bpt = bucket.engine.bytes_per_token();
+                                let total_in = usage.input_tokens
+                                    + usage.cache_read_tokens
+                                    + usage.cache_creation_tokens;
+                                st.stats.upstream_prompt_tokens += total_in as u64;
+                                st.stats.upstream_cached_tokens += usage.cache_read_tokens as u64;
+                                st.stats.calibrated_bytes_per_token = bpt;
+                            }
                         }
                     }
                 }
@@ -309,141 +467,199 @@ fn handle_connection(
 }
 
 /// Prefix-safe live-zone wire payload transformer supporting Anthropic `/v1/messages`,
-/// OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses`.
+/// OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses`, with multi-tenant
+/// namespace isolation and SHA-256 request idempotency deduplication.
 /// Returns `None` on any parse error (fail-open!).
 fn intercept_llm_payload(
     path: &str,
+    namespace: &str,
+    idempotency_key: Option<&str>,
     raw_body: &[u8],
     state: &Arc<Mutex<ProxyState>>,
 ) -> Option<Vec<u8>> {
+    let mut st = state.lock().ok()?;
+
+    // SHA-256 request idempotency guard: replay exact transformed bytes without double-counting
+    // or re-archiving on client retry!
+    let idem_cache_key = idempotency_key.map(|k| {
+        let body_hash = MerkleStore::hash_bytes(raw_body).0;
+        format!("idem:{k}:{body_hash}")
+    });
+    if let Some(ref ikey) = idem_cache_key {
+        let cached = st
+            .bucket_mut(namespace)
+            .ok()
+            .and_then(|b| b.idempotency_cache.get(ikey).cloned());
+        if let Some(bytes) = cached {
+            st.stats.idempotent_replays += 1;
+            return Some(bytes);
+        }
+    }
+
     let mut json_val: Value = serde_json::from_slice(raw_body).ok()?;
     let obj = json_val.as_object_mut()?;
 
-    let mut st = state.lock().ok()?;
     st.stats.requests_intercepted += 1;
 
     // Extract latest user query hint for signal-preserving structural crushing.
     let query_hint = extract_latest_user_query(obj);
     let mut hoisted_notes: Vec<String> = Vec::new();
+    let mut delta = ProxyStats::default();
 
-    // 1. Zone-0 Volatile Prefix Alignment (`system` for Anthropic, leading `system`/`developer`
-    //    message for OpenAI Chat, `instructions` for OpenAI Responses).
-    if path.starts_with("/v1/messages") {
-        if let Some(sys_val) = obj.get_mut("system") {
-            stabilize_anthropic_system(sys_val, &mut st, &mut hoisted_notes);
-        }
-    } else if path.starts_with("/v1/responses") {
-        if let Some(instr) = obj
-            .get("instructions")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-        {
-            let stab = st.engine.prefix_aligner_mut().stabilize_zone0(&instr, true);
-            if stab.volatile_count > 0 {
-                st.stats.volatile_zone0_hoists += stab.volatile_count as u64;
-                obj.insert("instructions".to_string(), Value::String(stab.stabilized_text));
-                if let Some(tail) = st.engine.prefix_aligner_mut().render_hoisted_tail() {
-                    hoisted_notes.push(tail);
+    {
+        let bucket = st.bucket_mut(namespace).ok()?;
+
+        // 1. Zone-0 Volatile Prefix Alignment (`system` for Anthropic, leading `system`/`developer`
+        //    message for OpenAI Chat, `instructions` for OpenAI Responses).
+        if path.starts_with("/v1/messages") {
+            if let Some(sys_val) = obj.get_mut("system") {
+                stabilize_anthropic_system(sys_val, bucket, &mut delta, &mut hoisted_notes);
+            }
+        } else if path.starts_with("/v1/responses") {
+            if let Some(instr) = obj
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            {
+                let stab = bucket.engine.prefix_aligner_mut().stabilize_zone0(&instr, true);
+                if stab.volatile_count > 0 {
+                    delta.volatile_zone0_hoists += stab.volatile_count as u64;
+                    obj.insert("instructions".to_string(), Value::String(stab.stabilized_text));
+                    if let Some(tail) = bucket.engine.prefix_aligner_mut().render_hoisted_tail() {
+                        hoisted_notes.push(tail);
+                    }
                 }
             }
-        }
-    } else if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        if let Some(first) = msgs.first_mut() {
-            let role = first.get("role").and_then(Value::as_str).unwrap_or("");
-            if role == "system" || role == "developer" {
-                if let Some(sys_str) = first.get("content").and_then(Value::as_str).map(ToString::to_string) {
-                    let stab = st.engine.prefix_aligner_mut().stabilize_zone0(&sys_str, true);
-                    if stab.volatile_count > 0 {
-                        st.stats.volatile_zone0_hoists += stab.volatile_count as u64;
-                        if let Some(mobj) = first.as_object_mut() {
-                            mobj.insert("content".to_string(), Value::String(stab.stabilized_text));
-                        }
-                        if let Some(tail) = st.engine.prefix_aligner_mut().render_hoisted_tail() {
-                            hoisted_notes.push(tail);
+        } else if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+            if let Some(first) = msgs.first_mut() {
+                let role = first.get("role").and_then(Value::as_str).unwrap_or("");
+                if role == "system" || role == "developer" {
+                    if let Some(sys_str) =
+                        first.get("content").and_then(Value::as_str).map(ToString::to_string)
+                    {
+                        let stab =
+                            bucket.engine.prefix_aligner_mut().stabilize_zone0(&sys_str, true);
+                        if stab.volatile_count > 0 {
+                            delta.volatile_zone0_hoists += stab.volatile_count as u64;
+                            if let Some(mobj) = first.as_object_mut() {
+                                mobj.insert(
+                                    "content".to_string(),
+                                    Value::String(stab.stabilized_text),
+                                );
+                            }
+                            if let Some(tail) =
+                                bucket.engine.prefix_aligner_mut().render_hoisted_tail()
+                            {
+                                hoisted_notes.push(tail);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // 2. Memoized Live-Zone Structural Crushing across `messages` (or `input` for `/v1/responses`).
-    if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in msgs.iter_mut() {
-            let role = msg
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let tool_name = msg
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(if role == "tool" { "tool_result" } else { "message" })
-                .to_string();
+        // 2. Memoized Live-Zone Structural Crushing across `messages` (or `input` for `/v1/responses`).
+        if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+            for msg in msgs.iter_mut() {
+                let role = msg
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool_name = msg
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if role == "tool" { "tool_result" } else { "message" })
+                    .to_string();
 
-            if role == "tool" || role == "user" {
-                if let Some(content) = msg.get_mut("content") {
+                if role == "tool" || role == "user" {
+                    if let Some(content) = msg.get_mut("content") {
+                        compress_content_value(
+                            content,
+                            &tool_name,
+                            role == "tool",
+                            query_hint.as_deref(),
+                            bucket,
+                            &mut delta,
+                        );
+                    }
+                }
+            }
+
+            // Append hoisted Zone-0 volatile runtime bindings to trailing user message (Zone 3) so
+            // the model keeps 100% live visibility of timestamps/UUIDs with ZERO Zone-0 cache bust!
+            if !hoisted_notes.is_empty() {
+                let note_block = format!("\n[LATTICE_ZONE3_HOIST]\n{}", hoisted_notes.join("\n"));
+                if let Some(last_user) = msgs
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                {
+                    append_text_to_message(last_user, &note_block);
+                }
+            }
+        } else if let Some(input_arr) = obj.get_mut("input").and_then(Value::as_array_mut) {
+            for item in input_arr.iter_mut() {
+                let item_type = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if item_type == "function_call_output" {
+                    if let Some(output_val) = item.get_mut("output") {
+                        compress_content_value(
+                            output_val,
+                            "function_call_output",
+                            true,
+                            query_hint.as_deref(),
+                            bucket,
+                            &mut delta,
+                        );
+                    }
+                } else if let Some(content) = item.get_mut("content") {
                     compress_content_value(
                         content,
-                        &tool_name,
-                        role == "tool",
+                        "input",
+                        false,
                         query_hint.as_deref(),
-                        &mut st,
+                        bucket,
+                        &mut delta,
                     );
                 }
-            }
-        }
-
-        // Append hoisted Zone-0 volatile runtime bindings to trailing user message (Zone 3) so
-        // the model keeps 100% live visibility of timestamps/UUIDs with ZERO Zone-0 cache bust!
-        if !hoisted_notes.is_empty() {
-            let note_block = format!("\n[LATTICE_ZONE3_HOIST]\n{}", hoisted_notes.join("\n"));
-            if let Some(last_user) = msgs
-                .iter_mut()
-                .rev()
-                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-            {
-                append_text_to_message(last_user, &note_block);
-            }
-        }
-    } else if let Some(input_arr) = obj.get_mut("input").and_then(Value::as_array_mut) {
-        for item in input_arr.iter_mut() {
-            let item_type = item
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if item_type == "function_call_output" {
-                if let Some(output_val) = item.get_mut("output") {
-                    compress_content_value(
-                        output_val,
-                        "function_call_output",
-                        true,
-                        query_hint.as_deref(),
-                        &mut st,
-                    );
-                }
-            } else if let Some(content) = item.get_mut("content") {
-                compress_content_value(content, "input", false, query_hint.as_deref(), &mut st);
             }
         }
     }
 
-    serde_json::to_vec(&json_val).ok()
+    st.stats.blocks_crushed += delta.blocks_crushed;
+    st.stats.frozen_cache_replays += delta.frozen_cache_replays;
+    st.stats.volatile_zone0_hoists += delta.volatile_zone0_hoists;
+    st.stats.tokens_in_raw += delta.tokens_in_raw;
+    st.stats.tokens_out_compressed += delta.tokens_out_compressed;
+    st.stats.tokens_saved += delta.tokens_saved;
+    st.stats.namespaces_active = st.namespaces_active();
+
+    let encoded = serde_json::to_vec(&json_val).ok()?;
+    if let Some(ikey) = idem_cache_key {
+        if let Ok(bucket) = st.bucket_mut(namespace) {
+            bucket.idempotency_cache.insert(ikey, encoded.clone());
+        }
+    }
+    Some(encoded)
 }
 
 fn stabilize_anthropic_system(
     sys_val: &mut Value,
-    st: &mut ProxyState,
+    bucket: &mut NamespaceBucket,
+    delta: &mut ProxyStats,
     hoisted_notes: &mut Vec<String>,
 ) {
     match sys_val {
         Value::String(s) => {
-            let stab = st.engine.prefix_aligner_mut().stabilize_zone0(s, true);
+            let stab = bucket.engine.prefix_aligner_mut().stabilize_zone0(s, true);
             if stab.volatile_count > 0 {
-                st.stats.volatile_zone0_hoists += stab.volatile_count as u64;
+                delta.volatile_zone0_hoists += stab.volatile_count as u64;
                 *s = stab.stabilized_text;
-                if let Some(tail) = st.engine.prefix_aligner_mut().render_hoisted_tail() {
+                if let Some(tail) = bucket.engine.prefix_aligner_mut().render_hoisted_tail() {
                     hoisted_notes.push(tail);
                 }
             }
@@ -451,14 +667,21 @@ fn stabilize_anthropic_system(
         Value::Array(blocks) => {
             for blk in blocks.iter_mut() {
                 if blk.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(txt) = blk.get("text").and_then(Value::as_str).map(ToString::to_string) {
-                        let stab = st.engine.prefix_aligner_mut().stabilize_zone0(&txt, true);
+                    if let Some(txt) =
+                        blk.get("text").and_then(Value::as_str).map(ToString::to_string)
+                    {
+                        let stab = bucket.engine.prefix_aligner_mut().stabilize_zone0(&txt, true);
                         if stab.volatile_count > 0 {
-                            st.stats.volatile_zone0_hoists += stab.volatile_count as u64;
+                            delta.volatile_zone0_hoists += stab.volatile_count as u64;
                             if let Some(bobj) = blk.as_object_mut() {
-                                bobj.insert("text".to_string(), Value::String(stab.stabilized_text));
+                                bobj.insert(
+                                    "text".to_string(),
+                                    Value::String(stab.stabilized_text),
+                                );
                             }
-                            if let Some(tail) = st.engine.prefix_aligner_mut().render_hoisted_tail() {
+                            if let Some(tail) =
+                                bucket.engine.prefix_aligner_mut().render_hoisted_tail()
+                            {
                                 hoisted_notes.push(tail);
                             }
                         }
@@ -475,18 +698,18 @@ fn compress_content_value(
     tool_name: &str,
     always_try: bool,
     query_hint: Option<&str>,
-    st: &mut ProxyState,
+    bucket: &mut NamespaceBucket,
+    delta: &mut ProxyStats,
 ) {
     match content {
         Value::String(text) => {
             if text.len() < 384 || (!always_try && text.len() < 1024) {
-                let toks = estimate_tokens_fast(text, st.engine.bytes_per_token());
-                st.stats.tokens_in_raw += toks as u64;
-                st.stats.tokens_out_compressed += toks as u64;
+                let toks = estimate_tokens_fast(text, bucket.engine.bytes_per_token());
+                delta.tokens_in_raw += toks as u64;
+                delta.tokens_out_compressed += toks as u64;
                 return;
             }
-            if let Some(replaced) =
-                memoized_crush_text(text, tool_name, query_hint, st)
+            if let Some(replaced) = memoized_crush_text(text, tool_name, query_hint, bucket, delta)
             {
                 *text = replaced;
             }
@@ -500,11 +723,25 @@ fn compress_content_value(
                     .to_string();
                 if btype == "tool_result" {
                     if let Some(inner) = blk.get_mut("content") {
-                        compress_content_value(inner, "tool_result", true, query_hint, st);
+                        compress_content_value(
+                            inner,
+                            "tool_result",
+                            true,
+                            query_hint,
+                            bucket,
+                            delta,
+                        );
                     }
                 } else if btype == "text" {
                     if let Some(txt_val) = blk.get_mut("text") {
-                        compress_content_value(txt_val, tool_name, always_try, query_hint, st);
+                        compress_content_value(
+                            txt_val,
+                            tool_name,
+                            always_try,
+                            query_hint,
+                            bucket,
+                            delta,
+                        );
                     }
                 }
             }
@@ -519,28 +756,29 @@ fn memoized_crush_text(
     raw: &str,
     tool_name: &str,
     query_hint: Option<&str>,
-    st: &mut ProxyState,
+    bucket: &mut NamespaceBucket,
+    delta: &mut ProxyStats,
 ) -> Option<String> {
     let raw_hash = MerkleStore::hash_bytes(raw.as_bytes()).0;
-    if let Some((cached_text, orig_toks, out_toks)) = st.frozen_transform_cache.get(&raw_hash) {
-        st.stats.frozen_cache_replays += 1;
-        st.stats.tokens_in_raw += *orig_toks as u64;
-        st.stats.tokens_out_compressed += *out_toks as u64;
-        st.stats.tokens_saved += orig_toks.saturating_sub(*out_toks) as u64;
+    if let Some((cached_text, orig_toks, out_toks)) = bucket.frozen_transform_cache.get(&raw_hash) {
+        delta.frozen_cache_replays += 1;
+        delta.tokens_in_raw += *orig_toks as u64;
+        delta.tokens_out_compressed += *out_toks as u64;
+        delta.tokens_saved += orig_toks.saturating_sub(*out_toks) as u64;
         return Some(cached_text.clone());
     }
 
-    match st
+    match bucket
         .engine
         .compress_payload(tool_name, raw, query_hint, false)
     {
         Ok(rep) => {
-            st.stats.tokens_in_raw += rep.original_tokens as u64;
-            st.stats.tokens_out_compressed += rep.output_tokens as u64;
+            delta.tokens_in_raw += rep.original_tokens as u64;
+            delta.tokens_out_compressed += rep.output_tokens as u64;
             if rep.was_crushed {
-                st.stats.blocks_crushed += 1;
-                st.stats.tokens_saved += rep.tokens_saved as u64;
-                st.frozen_transform_cache.insert(
+                delta.blocks_crushed += 1;
+                delta.tokens_saved += rep.tokens_saved as u64;
+                bucket.frozen_transform_cache.insert(
                     raw_hash,
                     (rep.output_text.clone(), rep.original_tokens, rep.output_tokens),
                 );
@@ -551,6 +789,41 @@ fn memoized_crush_text(
         }
         Err(_) => None,
     }
+}
+
+fn find_header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn sanitize_proxy_namespace(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+/// Resolves `(namespace, stripped_upstream_path)` from `/ns/<ns>/...` prefix or `x-lattice-namespace`.
+fn resolve_namespace_and_path(path: &str, headers: &[(String, String)]) -> (String, String) {
+    if let Some(rest) = path.strip_prefix("/ns/") {
+        if let Some((raw_ns, tail)) = rest.split_once('/') {
+            let ns = sanitize_proxy_namespace(raw_ns);
+            return (ns, format!("/{tail}"));
+        }
+    }
+    let ns = find_header_ci(headers, "x-lattice-namespace")
+        .map(sanitize_proxy_namespace)
+        .unwrap_or_else(|| "default".to_string());
+    (ns, path.to_string())
 }
 
 fn extract_latest_user_query(obj: &serde_json::Map<String, Value>) -> Option<String> {

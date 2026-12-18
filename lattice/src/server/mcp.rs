@@ -9,17 +9,21 @@ use crate::engine::LatticeEngine;
 use crate::error::Result;
 use crate::features::{HarnessToolCall, HarnessToolOutput};
 use crate::store::CatalogEntry;
-use crate::types::{AblationConfig, ArtifactHash, ModelSpec};
+use crate::types::{AblationConfig, ArtifactHash, ModelSpec, NodeId};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Stateful MCP JSON-RPC 2.0 server wrapping a `LatticeEngine`.
+/// Stateful MCP JSON-RPC 2.0 server wrapping a default `LatticeEngine` plus
+/// isolated multi-tenant namespace engines (`namespace` tool argument).
 pub struct McpServer {
     engine: LatticeEngine,
+    namespaces: BTreeMap<String, LatticeEngine>,
+    state_dir: Option<PathBuf>,
+    model: ModelSpec,
     initialized: bool,
     requests_handled: u64,
 }
@@ -29,11 +33,14 @@ impl McpServer {
     pub fn in_memory(model: ModelSpec) -> Result<Self> {
         let engine = LatticeEngine::new(
             "LATTICE MCP Context Server",
-            model,
+            model.clone(),
             AblationConfig::default(),
         )?;
         Ok(Self {
             engine,
+            namespaces: BTreeMap::new(),
+            state_dir: None,
+            model,
             initialized: false,
             requests_handled: 0,
         })
@@ -42,14 +49,18 @@ impl McpServer {
     /// Creates a crash-safe disk-backed MCP server instance storing Merkle objects,
     /// DAG WAL, and SQLite FTS5 index inside `state_dir`.
     pub fn open_persistent(state_dir: impl AsRef<Path>, model: ModelSpec) -> Result<Self> {
+        let dir_buf = state_dir.as_ref().to_path_buf();
         let engine = LatticeEngine::open_persistent(
-            state_dir,
+            &dir_buf,
             "LATTICE MCP Context Server",
-            model,
+            model.clone(),
             AblationConfig::default(),
         )?;
         Ok(Self {
             engine,
+            namespaces: BTreeMap::new(),
+            state_dir: Some(dir_buf),
+            model,
             initialized: false,
             requests_handled: 0,
         })
@@ -61,6 +72,44 @@ impl McpServer {
 
     pub fn engine_mut(&mut self) -> &mut LatticeEngine {
         &mut self.engine
+    }
+
+    pub fn namespace_count(&self) -> usize {
+        1 + self.namespaces.len()
+    }
+
+    fn engine_for_args_mut(
+        &mut self,
+        args: &Value,
+    ) -> std::result::Result<&mut LatticeEngine, String> {
+        let raw_ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let ns = sanitize_namespace(raw_ns);
+        if ns == "default" {
+            return Ok(&mut self.engine);
+        }
+        if !self.namespaces.contains_key(&ns) {
+            let eng = match &self.state_dir {
+                Some(base) => LatticeEngine::open_persistent(
+                    base.join(format!("ns_{ns}")),
+                    format!("LATTICE MCP Context Server [{ns}]"),
+                    self.model.clone(),
+                    AblationConfig::default(),
+                ),
+                None => LatticeEngine::new(
+                    format!("LATTICE MCP Context Server [{ns}]"),
+                    self.model.clone(),
+                    AblationConfig::default(),
+                ),
+            }
+            .map_err(|e| format!("failed to initialize namespace '{ns}': {e}"))?;
+            self.namespaces.insert(ns.clone(), eng);
+        }
+        self.namespaces
+            .get_mut(&ns)
+            .ok_or_else(|| format!("namespace '{ns}' unavailable"))
     }
 
     pub fn requests_handled(&self) -> u64 {
@@ -202,6 +251,7 @@ impl McpServer {
     }
 
     fn dispatch_tool(&mut self, name: &str, args: &Value) -> std::result::Result<Value, String> {
+        let engine = self.engine_for_args_mut(args)?;
         match name {
             "lattice_compress" => {
                 let tool_name = args
@@ -218,8 +268,7 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
-                let report = self
-                    .engine
+                let report = engine
                     .compress_payload(tool_name, raw_output, query_hint, is_direct_read)
                     .map_err(|e| format!("compression failed: {e}"))?;
 
@@ -228,8 +277,7 @@ impl McpServer {
 
                 // Optional Zone-0 system prompt volatile stabilization in the same call.
                 if let Some(sys_prompt) = args.get("system_prompt").and_then(Value::as_str) {
-                    let stab = self
-                        .engine
+                    let stab = engine
                         .prefix_aligner_mut()
                         .stabilize_zone0(sys_prompt, true);
                     if let Some(obj) = resp.as_object_mut() {
@@ -260,8 +308,7 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .map(|v| v as usize);
 
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::FetchArtifact {
                         hash: ArtifactHash(hash_str.to_string()),
                         start_line,
@@ -290,8 +337,7 @@ impl McpServer {
                     .unwrap_or(5)
                     .clamp(1, 50) as usize;
 
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::SearchSession {
                         query: query.to_string(),
                         limit,
@@ -309,7 +355,7 @@ impl McpServer {
                     for entry_val in entries {
                         let entry: CatalogEntry = serde_json::from_value(entry_val.clone())
                             .map_err(|e| format!("invalid catalog entry: {e}"))?;
-                        self.engine
+                        engine
                             .register_catalog_entry(&entry)
                             .map_err(|e| format!("register catalog entry failed: {e}"))?;
                     }
@@ -332,8 +378,7 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::DiscoverTools {
                         query: query.to_string(),
                         category,
@@ -358,8 +403,7 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing required string parameter 'markdown'".to_string())?;
 
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::RegisterContract {
                         scope_path: scope_path.to_string(),
                         markdown: markdown.to_string(),
@@ -373,15 +417,14 @@ impl McpServer {
             }
 
             "lattice_inspect_dox" => {
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::InspectDoxContracts)
                     .map_err(|e| format!("inspect_dox failed: {e}"))?;
                 match out {
                     HarnessToolOutput::Ack(summary) => Ok(json!({
                         "summary": summary,
-                        "active_scopes": self.engine.contract_lattice().active_scope_count(),
-                        "dirty_contracts": self.engine.contract_lattice().dirty_contracts()
+                        "active_scopes": engine.contract_lattice().active_scope_count(),
+                        "dirty_contracts": engine.contract_lattice().dirty_contracts()
                     })),
                     _ => Err("unexpected tool output variant".to_string()),
                 }
@@ -424,8 +467,7 @@ impl McpServer {
                     .unwrap_or(512)
                     .clamp(32, 16_384) as usize;
 
-                let out = self
-                    .engine
+                let out = engine
                     .execute_tool(HarnessToolCall::GenerateRepoMap {
                         files,
                         active_files,
@@ -441,8 +483,119 @@ impl McpServer {
             }
 
             "lattice_inspect_state" => {
-                let snap = self.engine.diagnostics();
+                let snap = engine.diagnostics();
                 serde_json::to_value(&snap).map_err(|e| format!("serialization error: {e}"))
+            }
+
+            "lattice_record_decision" => {
+                let scenario = args
+                    .get("scenario")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'scenario'".to_string())?;
+                let choice = args
+                    .get("choice")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'choice'".to_string())?;
+                let rationale = args
+                    .get("rationale")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let premises: BTreeSet<NodeId> = args
+                    .get("premises")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(NodeId)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let confidence = args.get("confidence").and_then(Value::as_f64);
+
+                let out = engine
+                    .execute_tool(HarnessToolCall::RecordDecision {
+                        scenario: scenario.to_string(),
+                        choice: choice.to_string(),
+                        rationale: rationale.to_string(),
+                        premises,
+                        confidence,
+                    })
+                    .map_err(|e| format!("record_decision failed: {e}"))?;
+
+                match out {
+                    HarnessToolOutput::DecisionRecorded(rec) => {
+                        serde_json::to_value(&rec).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_find_precedents" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'query'".to_string())?;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 32) as usize;
+
+                let out = engine
+                    .execute_tool(HarnessToolCall::FindPrecedents {
+                        query: query.to_string(),
+                        limit,
+                    })
+                    .map_err(|e| format!("find_precedents failed: {e}"))?;
+
+                match out {
+                    HarnessToolOutput::Precedents(items) => {
+                        Ok(json!({ "precedents": items }))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_forget_semantic" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'query'".to_string())?;
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mcp_semantic_erasure");
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let out = engine
+                    .execute_tool(HarnessToolCall::ForgetSemantic {
+                        query: query.to_string(),
+                        reason: reason.to_string(),
+                        dry_run,
+                    })
+                    .map_err(|e| format!("forget_semantic failed: {e}"))?;
+
+                match out {
+                    HarnessToolOutput::ErasureReceipt(receipt) => serde_json::to_value(&receipt)
+                        .map_err(|e| format!("serialization error: {e}")),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_inspect_profile" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::InspectProfile)
+                    .map_err(|e| format!("inspect_profile failed: {e}"))?;
+
+                match out {
+                    HarnessToolOutput::ProfileSnapshot(snap) => {
+                        serde_json::to_value(&snap).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
             }
 
             other => Err(format!("unknown LATTICE MCP tool: '{other}'")),
@@ -542,11 +695,80 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "lattice_inspect_state",
-            "description": "Returns full LATTICE telemetry diagnostics (active tokens, B*, soft envelope, lambda_t, EXP3 weights, compression savings, volatile hoists, frozen prefix violations).",
+            "description": "Returns full LATTICE telemetry diagnostics (active tokens, B*, soft envelope, lambda_t, EXP3 weights, compression savings, volatile hoists, frozen prefix violations, DRed TMS retractions, trust quarantine, dual profile).",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "namespace": { "type": "string", "description": "Optional multi-tenant namespace isolation slug (default: 'default')" }
+                }
+            }
+        }),
+        json!({
+            "name": "lattice_record_decision",
+            "description": "Records a provenance-bound architectural/debugging decision into LATTICE's DecisionLedger and DRed TMS so stale decisions auto-retract if upstream premises are overwritten or erased.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scenario": { "type": "string", "description": "Problem/context scenario for future precedent matching" },
+                    "choice": { "type": "string", "description": "Decision taken" },
+                    "rationale": { "type": "string", "description": "Reasoning and tradeoffs" },
+                    "premises": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Optional supporting DAG NodeIds for DRed truth maintenance" },
+                    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Optional explicit confidence (never fabricated)" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["scenario", "choice"]
+            }
+        }),
+        json!({
+            "name": "lattice_find_precedents",
+            "description": "Zero-LLM precedent lookup over grounded (non-retracted) architectural decisions ranked by Jaccard + token overlap.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Scenario or architectural keyword query" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 32, "default": 5 },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "lattice_forget_semantic",
+            "description": "Atomic 9-layer Cryptographic Erasure Coordinator (MerkleStore, FTS5, BM25/PPMI, DAG, ContextGraph, Bitemporal, TrustLattice, DRed TMS, DecisionLedger) with dry_run preview and verifiable SHA-256 ErasureReceipt.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Secret, PII, or semantic target query to erase" },
+                    "reason": { "type": "string", "description": "Audit reason recorded in ErasureReceipt" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Preview matching targets without mutating state" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "lattice_inspect_profile",
+            "description": "Inspects LATTICE's cache-optimal Dual-Timescale Static vs Dynamic Profile (durable phase-surviving entries flushed only on LazySweep boundaries).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                }
             }
         }),
     ]
+}
+
+fn sanitize_namespace(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
 }

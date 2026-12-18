@@ -280,7 +280,10 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                 });
                 next_id += 1;
             }
-            TurnEvent::PinNode { .. } | TurnEvent::UnpinNode { .. } => {}
+            TurnEvent::PinNode { .. }
+            | TurnEvent::UnpinNode { .. }
+            | TurnEvent::RecordDecision { .. }
+            | TurnEvent::ForgetSemantic { .. } => {}
         }
 
         // Apply baseline-specific eviction/compaction policy.
@@ -485,7 +488,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
         } else {
             res_recall
         };
-        let constraint_ret = if step.oracle_required_constraints.is_empty() {
+        let base_constraint_ret = if step.oracle_required_constraints.is_empty() {
             1.0
         } else {
             let hits = step
@@ -495,11 +498,37 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                 .count();
             hits as f64 / step.oracle_required_constraints.len() as f64
         };
+        let (constraint_ret, forbidden_leak_frac) =
+            if let Some(forbidden) = workload.step_forbidden_needles.get(&step_idx) {
+                if forbidden.is_empty() {
+                    (base_constraint_ret, 0.0)
+                } else {
+                    let leaked = forbidden
+                        .iter()
+                        .filter(|f| {
+                            items
+                                .iter()
+                                .any(|it| !it.masked && it.rendered_text.contains(f.as_str()))
+                        })
+                        .count();
+                    let leak_frac = leaked as f64 / forbidden.len() as f64;
+                    let clean_ret = 1.0 - leak_frac;
+                    let combined = if step.oracle_required_constraints.is_empty() {
+                        clean_ret
+                    } else {
+                        0.5 * base_constraint_ret + 0.5 * clean_ret
+                    };
+                    (combined, leak_frac)
+                }
+            } else {
+                (base_constraint_ret, 0.0)
+            };
 
         let util_eff = active_tokens as f64 / model.effective_window.max(1) as f64;
         let stale_ratio = stale_tokens as f64 / active_tokens.max(1) as f64;
-        // Context-rot exposure combines convex length degradation (NoLiMa/Chroma) + stale distractor clash.
-        let rot_exposure = (util_eff.powi(2) * 0.5 + stale_ratio * 2.5).min(5.0);
+        // Context-rot exposure combines convex length degradation (NoLiMa/Chroma), stale distractor clash,
+        // and any prompt-injection / erased-secret / retracted-lesson contamination leak.
+        let rot_exposure = (util_eff.powi(2) * 0.5 + stale_ratio * 2.5 + forbidden_leak_frac * 1.5).min(5.0);
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0
             + if kind == BaselineKind::LossySummaryLlm && summary_cycles > 0 && extra_llm_summary_cost > 0.0 {

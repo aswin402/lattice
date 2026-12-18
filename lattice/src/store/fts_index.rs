@@ -120,6 +120,16 @@ impl FtsIndex {
         Ok(())
     }
 
+    /// Purges a node cleanly from both `session_meta` and `session_fts` (`ErasureCoordinator`).
+    pub fn delete_node(&self, node_id: NodeId) -> Result<()> {
+        let nid = node_id.0 as i64;
+        self.conn
+            .execute("DELETE FROM session_meta WHERE node_id = ?1", params![nid])?;
+        self.conn
+            .execute("DELETE FROM session_fts WHERE node_id = ?1", params![nid])?;
+        Ok(())
+    }
+
     /// Searches historical trajectory nodes using SQLite FTS5 BM25 ranking.
     pub fn search_session(&self, raw_query: &str, limit: usize) -> Result<Vec<SessionSearchHit>> {
         let query = sanitize_fts_query(raw_query);

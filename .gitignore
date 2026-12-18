@@ -1,0 +1,24 @@
+# Rust & Forge build artifacts
+**/target/
+**/*.rs.bk
+*.pdb
+.forge/
+
+# SQLite / local runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.jsonl.tmp
+*.art
+*.tmp
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

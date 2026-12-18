@@ -1,0 +1,762 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Monotonic node identifier inside the immutable trajectory DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub u64);
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "n{}", self.0)
+    }
+}
+
+/// SHA-256 content-addressed hash for the Merkle artifact store.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ArtifactHash(pub String);
+
+impl ArtifactHash {
+    pub fn short(&self) -> &str {
+        self.0.get(..12).unwrap_or(&self.0)
+    }
+}
+
+impl fmt::Display for ArtifactHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "artifact://{}", self.short())
+    }
+}
+
+/// Monotonic Static Single Assignment (SSA) version counter per resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SsaVersion(pub u64);
+
+impl fmt::Display for SsaVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+/// Canonical typed resource identifier for compiler-style SSA liveness tracking.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ResourceKey {
+    File {
+        path: String,
+        symbol: Option<String>,
+    },
+    EnvVar(String),
+    TestTarget(String),
+    GitRef(String),
+    Url(String),
+    Artifact(String),
+    Custom(String),
+}
+
+impl ResourceKey {
+    pub fn file(path: impl Into<String>) -> Self {
+        Self::File {
+            path: path.into(),
+            symbol: None,
+        }
+    }
+
+    pub fn file_symbol(path: impl Into<String>, symbol: impl Into<String>) -> Self {
+        Self::File {
+            path: path.into(),
+            symbol: Some(symbol.into()),
+        }
+    }
+
+    /// Returns true if `self` encompasses `other` (e.g. a whole-file write kills a symbol read in that file).
+    pub fn covers(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        match (self, other) {
+            (
+                Self::File {
+                    path: p1,
+                    symbol: None,
+                },
+                Self::File {
+                    path: p2,
+                    symbol: Some(_),
+                },
+            ) => p1 == p2,
+            _ => false,
+        }
+    }
+
+    /// Parent container key if this key is symbol-scoped inside a file.
+    pub fn file_container(&self) -> Option<Self> {
+        match self {
+            Self::File {
+                path,
+                symbol: Some(_),
+            } => Some(Self::File {
+                path: path.clone(),
+                symbol: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ResourceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File {
+                path,
+                symbol: Some(sym),
+            } => write!(f, "file:{path}::{sym}"),
+            Self::File { path, symbol: None } => write!(f, "file:{path}"),
+            Self::EnvVar(k) => write!(f, "env:{k}"),
+            Self::TestTarget(t) => write!(f, "test:{t}"),
+            Self::GitRef(r) => write!(f, "git:{r}"),
+            Self::Url(u) => write!(f, "url:{u}"),
+            Self::Artifact(a) => write!(f, "art:{a}"),
+            Self::Custom(c) => write!(f, "res:{c}"),
+        }
+    }
+}
+
+/// Deterministic abstract state effect attached to a tool span or environment event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolEffect {
+    Read {
+        key: ResourceKey,
+        content_hash: ArtifactHash,
+    },
+    Write {
+        key: ResourceKey,
+        content_hash: ArtifactHash,
+    },
+    TestFail {
+        target: String,
+        signature: String,
+    },
+    TestPass {
+        target: String,
+    },
+    ErrorSignal {
+        signature: String,
+        target: Option<ResourceKey>,
+    },
+    Command {
+        command: String,
+        read_only: bool,
+    },
+    NoOp,
+}
+
+/// Lifecycle state of an offloaded or killed payload stub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StubStatus {
+    Offloaded,
+    IngressSpilled,
+    SupersededBy {
+        resource: String,
+        version: SsaVersion,
+    },
+    Folded {
+        region_id: u64,
+    },
+}
+
+/// Deterministic structural metadata preserved inside a compact pointer stub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StubMeta {
+    pub kind: String,
+    pub resource: Option<String>,
+    pub ssa_version: Option<SsaVersion>,
+    pub raw_bytes: usize,
+    pub line_count: usize,
+    pub density_rho: f64,
+    pub extracted_symbols: Vec<String>,
+    pub extracted_errors: Vec<String>,
+    pub preview_head: String,
+    pub preview_tail: String,
+}
+
+impl StubMeta {
+    /// Renders a guaranteed non-empty, compact, canonical deterministic stub representation.
+    pub fn render(&self, hash: &ArtifactHash, status: &StubStatus) -> String {
+        let status_tag = match status {
+            StubStatus::Offloaded => "OFFLOADED".to_string(),
+            StubStatus::IngressSpilled => "INGRESS_SPILLED".to_string(),
+            StubStatus::SupersededBy { resource, version } => {
+                format!("SUPERSEDED({resource}@{version})")
+            }
+            StubStatus::Folded { region_id } => format!("FOLDED(region={region_id})"),
+        };
+        let mut out = format!(
+            "[LATTICE_STUB status={status_tag} ref={hash} kind={} bytes={} lines={} rho={:.2}",
+            self.kind, self.raw_bytes, self.line_count, self.density_rho
+        );
+        if let Some(res) = &self.resource {
+            out.push_str(&format!(" res={res}"));
+        }
+        if let Some(ver) = self.ssa_version {
+            out.push_str(&format!(" ssa={ver}"));
+        }
+        out.push(']');
+        if !self.extracted_errors.is_empty() {
+            out.push_str("\nErrors: ");
+            out.push_str(&self.extracted_errors.join(" | "));
+        }
+        if !self.extracted_symbols.is_empty() {
+            out.push_str("\nSymbols: ");
+            out.push_str(&self.extracted_symbols.join(", "));
+        }
+        if !self.preview_head.is_empty() {
+            out.push_str("\nHead: ");
+            out.push_str(&self.preview_head);
+        }
+        if !self.preview_tail.is_empty() {
+            out.push_str("\nTail: ");
+            out.push_str(&self.preview_tail);
+        }
+        out.push_str(&format!("\nRecover: fetch_artifact(\"{}\")", hash.0));
+        out
+    }
+}
+
+/// Materialized or stubbed outcome inside a session-typed `ToolSpan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    Full {
+        hash: ArtifactHash,
+        body: String,
+        ssa_version: Option<SsaVersion>,
+        raw_bytes: usize,
+        token_count: usize,
+    },
+    Stub {
+        hash: ArtifactHash,
+        meta: StubMeta,
+        status: StubStatus,
+        token_count: usize,
+    },
+}
+
+impl Outcome {
+    pub fn hash(&self) -> &ArtifactHash {
+        match self {
+            Self::Full { hash, .. } | Self::Stub { hash, .. } => hash,
+        }
+    }
+
+    pub fn token_count(&self) -> usize {
+        match self {
+            Self::Full { token_count, .. } | Self::Stub { token_count, .. } => *token_count,
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full { .. })
+    }
+
+    pub fn render_text(&self) -> String {
+        match self {
+            Self::Full { body, .. } => {
+                if body.is_empty() {
+                    "[empty tool output]".to_string()
+                } else {
+                    body.clone()
+                }
+            }
+            Self::Stub {
+                hash, meta, status, ..
+            } => meta.render(hash, status),
+        }
+    }
+}
+
+/// Provider-signed or turn-scoped reasoning block treated as an opaque immutable blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    pub content: String,
+    pub signature: Option<String>,
+    pub opaque_encrypted: bool,
+    pub user_turn_epoch: u64,
+    pub token_count: usize,
+}
+
+/// Session-typed atomic product node pairing `tool_use` and `tool_result` indivisibly.
+/// Guarantees `Call(id) in S <=> Result(id) in S` by Rust's type system.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpan {
+    pub call_id: String,
+    pub tool_name: String,
+    pub canonical_args_json: String,
+    pub args_hash: ArtifactHash,
+    pub args_spilled: bool,
+    pub args_token_count: usize,
+    pub outcome: Outcome,
+    pub effects: Vec<ToolEffect>,
+    pub is_error: bool,
+    pub error_signature: Option<String>,
+    pub reasoning: Option<ReasoningBlock>,
+}
+
+impl ToolSpan {
+    pub fn total_tokens(&self) -> usize {
+        self.args_token_count
+            + self.outcome.token_count()
+            + self.reasoning.as_ref().map_or(0, |r| r.token_count)
+            + 12
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.outcome.is_full()
+    }
+}
+
+/// Deterministic folded sub-task node created by SESE dominators or Leiden conductance folding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldNode {
+    pub region_id: u64,
+    pub entry_node: NodeId,
+    pub exit_node: NodeId,
+    pub folded_nodes: Vec<NodeId>,
+    pub merkle_refs: Vec<ArtifactHash>,
+    pub live_state_delta: BTreeMap<String, SsaVersion>,
+    pub resolved_targets: Vec<String>,
+    pub summary_line: String,
+    pub token_count: usize,
+}
+
+impl FoldNode {
+    pub fn render_text(&self) -> String {
+        let mut out = format!(
+            "[LATTICE_FOLD region={} nodes={} entry={} exit={}] {}",
+            self.region_id,
+            self.folded_nodes.len(),
+            self.entry_node,
+            self.exit_node,
+            self.summary_line
+        );
+        if !self.live_state_delta.is_empty() {
+            out.push_str("\nLiveDelta: ");
+            let parts: Vec<String> = self
+                .live_state_delta
+                .iter()
+                .map(|(k, v)| format!("{k}@{v}"))
+                .collect();
+            out.push_str(&parts.join(", "));
+        }
+        if !self.resolved_targets.is_empty() {
+            out.push_str("\nResolved: ");
+            out.push_str(&self.resolved_targets.join(", "));
+        }
+        if !self.merkle_refs.is_empty() {
+            let refs: Vec<&str> = self.merkle_refs.iter().take(6).map(|h| h.short()).collect();
+            out.push_str(&format!(
+                "\nMerkleRefs({}): {}",
+                self.merkle_refs.len(),
+                refs.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+/// Algebraic node variants in the trajectory DAG.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NodeKind {
+    System(String),
+    User {
+        text: String,
+        constraints: Vec<String>,
+        is_pinned_constraint: bool,
+    },
+    Assistant {
+        text: String,
+        reasoning: Option<ReasoningBlock>,
+        is_hypothesis: bool,
+    },
+    ToolSpan(ToolSpan),
+    Fold(FoldNode),
+}
+
+/// Stratified prefix stability zone (Zone 0 immutable -> Zone 2 volatile).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum StabilityZone {
+    Zone0Immutable = 0,
+    Zone1Stable = 1,
+    Zone2Volatile = 2,
+}
+
+/// Node stored inside the immutable trajectory DAG.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DagNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub branch_id: String,
+    pub turn_index: u64,
+    pub user_turn_epoch: u64,
+    pub kind: NodeKind,
+    pub token_count: usize,
+    pub raw_bytes: usize,
+    pub density_rho: f64,
+    pub causal_parents: Vec<NodeId>,
+    pub pinned_override: bool,
+    pub stability_zone: StabilityZone,
+    pub extracted_symbols: BTreeSet<String>,
+    pub referenced_resources: BTreeSet<ResourceKey>,
+    pub marked_dead: bool,
+}
+
+impl DagNode {
+    pub fn searchable_text(&self) -> String {
+        match &self.kind {
+            NodeKind::System(s) => s.clone(),
+            NodeKind::User {
+                text, constraints, ..
+            } => {
+                if constraints.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{text}\n{}", constraints.join("\n"))
+                }
+            }
+            NodeKind::Assistant { text, .. } => text.clone(),
+            NodeKind::ToolSpan(ts) => {
+                format!(
+                    "{} {} {}",
+                    ts.tool_name,
+                    ts.canonical_args_json,
+                    ts.outcome.render_text()
+                )
+            }
+            NodeKind::Fold(f) => f.render_text(),
+        }
+    }
+
+    pub fn active_token_count(&self) -> usize {
+        match &self.kind {
+            NodeKind::ToolSpan(ts) => ts.total_tokens(),
+            NodeKind::Fold(f) => f.token_count,
+            _ => self.token_count,
+        }
+    }
+
+    pub fn is_full_tool_span(&self) -> bool {
+        matches!(&self.kind, NodeKind::ToolSpan(ts) if ts.is_full())
+    }
+}
+
+/// Target LLM provider family for exact protocol adaptation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderKind {
+    Anthropic,
+    OpenAiResponses,
+    OpenAiChat,
+    DeepSeekV32,
+    PortalNative,
+    Generic,
+}
+
+/// Exact provider / serving-engine pricing and KV-cache physics (not heuristics).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ProviderPricing {
+    /// Cost per 1M uncached input tokens (USD or normalized FLOP units).
+    pub prefill_per_mtok: f64,
+    /// Cost per 1M cache-write input tokens.
+    pub cache_write_per_mtok: f64,
+    /// Cost per 1M cached prefix read tokens.
+    pub cache_read_per_mtok: f64,
+    /// Whether server-side prefix KV caching is active.
+    pub supports_prefix_cache: bool,
+    /// Whether engine supports PORTAL token-level visibility masks (P_buy -> 0).
+    pub supports_portal_visibility: bool,
+    /// Block granularity in tokens (e.g. 64 for DeepSeek disk cache, 16 for vLLM).
+    pub cache_block_tokens: usize,
+    /// Minimum prefix length before caching activates.
+    pub min_cache_prefix_tokens: usize,
+    /// Cache TTL in seconds (used for active cache-warming telemetry).
+    pub cache_ttl_secs: u64,
+}
+
+impl ProviderPricing {
+    pub fn anthropic_sonnet() -> Self {
+        Self {
+            prefill_per_mtok: 3.0,
+            cache_write_per_mtok: 3.75,
+            cache_read_per_mtok: 0.30,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            cache_block_tokens: 1,
+            min_cache_prefix_tokens: 1024,
+            cache_ttl_secs: 300,
+        }
+    }
+
+    pub fn openai_codex() -> Self {
+        Self {
+            prefill_per_mtok: 2.50,
+            cache_write_per_mtok: 2.50,
+            cache_read_per_mtok: 0.25,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            cache_block_tokens: 128,
+            min_cache_prefix_tokens: 1024,
+            cache_ttl_secs: 600,
+        }
+    }
+
+    pub fn deepseek_v32() -> Self {
+        Self {
+            prefill_per_mtok: 0.28,
+            cache_write_per_mtok: 0.28,
+            cache_read_per_mtok: 0.028,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+        }
+    }
+
+    pub fn uncached_api() -> Self {
+        Self {
+            prefill_per_mtok: 2.0,
+            cache_write_per_mtok: 2.0,
+            cache_read_per_mtok: 2.0,
+            supports_prefix_cache: false,
+            supports_portal_visibility: false,
+            cache_block_tokens: 1,
+            min_cache_prefix_tokens: 0,
+            cache_ttl_secs: 0,
+        }
+    }
+
+    pub fn portal_sglang() -> Self {
+        Self {
+            prefill_per_mtok: 1.0,
+            cache_write_per_mtok: 1.0,
+            cache_read_per_mtok: 0.05,
+            supports_prefix_cache: true,
+            supports_portal_visibility: true,
+            cache_block_tokens: 16,
+            min_cache_prefix_tokens: 16,
+            cache_ttl_secs: 3600,
+        }
+    }
+
+    /// Cost per single token for prefill, cache write, and cache read.
+    pub fn c_prefill(&self) -> f64 {
+        self.prefill_per_mtok / 1_000_000.0
+    }
+
+    pub fn c_write(&self) -> f64 {
+        self.cache_write_per_mtok / 1_000_000.0
+    }
+
+    pub fn c_cache(&self) -> f64 {
+        if self.supports_prefix_cache {
+            self.cache_read_per_mtok / 1_000_000.0
+        } else {
+            self.c_prefill()
+        }
+    }
+
+    /// Discount ratio rho = c_cache / c_prefill in (0, 1].
+    pub fn discount_ratio(&self) -> f64 {
+        if !self.supports_prefix_cache || self.prefill_per_mtok <= 0.0 {
+            1.0
+        } else {
+            (self.cache_read_per_mtok / self.prefill_per_mtok).clamp(0.001, 1.0)
+        }
+    }
+}
+
+/// Complete capability specification for the active primary model.
+/// Recomputed atomically on `/model` switch (eliminates Hermes #23767 and Codex #40095).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub model_id: String,
+    pub provider: ProviderKind,
+    pub nominal_window: usize,
+    pub max_output_tokens: usize,
+    /// Empirically calibrated effective attention envelope (L_eff << L_max, per RULER/NoLiMa).
+    pub effective_window: usize,
+    pub pricing: ProviderPricing,
+}
+
+impl ModelSpec {
+    pub fn anthropic_200k() -> Self {
+        Self {
+            model_id: "claude-sonnet-4".to_string(),
+            provider: ProviderKind::Anthropic,
+            nominal_window: 200_000,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::anthropic_sonnet(),
+        }
+    }
+
+    pub fn openai_200k() -> Self {
+        Self {
+            model_id: "gpt-5-codex".to_string(),
+            provider: ProviderKind::OpenAiResponses,
+            nominal_window: 200_000,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::openai_codex(),
+        }
+    }
+
+    pub fn deepseek_128k() -> Self {
+        Self {
+            model_id: "deepseek-v3.2".to_string(),
+            provider: ProviderKind::DeepSeekV32,
+            nominal_window: 128_000,
+            max_output_tokens: 8_192,
+            effective_window: 24_576,
+            pricing: ProviderPricing::deepseek_v32(),
+        }
+    }
+
+    pub fn tight_32k_uncached() -> Self {
+        Self {
+            model_id: "local-32k".to_string(),
+            provider: ProviderKind::Generic,
+            nominal_window: 32_768,
+            max_output_tokens: 4_096,
+            effective_window: 12_288,
+            pricing: ProviderPricing::uncached_api(),
+        }
+    }
+
+    pub fn portal_128k() -> Self {
+        Self {
+            model_id: "sglang-portal-128k".to_string(),
+            provider: ProviderKind::PortalNative,
+            nominal_window: 128_000,
+            max_output_tokens: 8_192,
+            effective_window: 24_576,
+            pricing: ProviderPricing::portal_sglang(),
+        }
+    }
+
+    /// Strict usable input token ceiling: W_model - R_output - R_safety(2% of usable).
+    /// Prevents raw-vs-usable deadlock (Codex #40095).
+    pub fn usable_window(&self) -> usize {
+        let base = self.nominal_window.saturating_sub(self.max_output_tokens);
+        let safety = (base / 50).max(256);
+        base.saturating_sub(safety).max(1024)
+    }
+}
+
+/// Authoritative provider token usage returned after an API call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiUsageReport {
+    pub input_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cache_creation_tokens: usize,
+    pub output_tokens: usize,
+}
+
+/// Input event stream fed by any host agent harness into `LatticeEngine`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TurnEvent {
+    UserMessage {
+        text: String,
+        constraints: Vec<String>,
+        pin: bool,
+    },
+    AssistantMessage {
+        text: String,
+        reasoning: Option<ReasoningBlock>,
+        is_hypothesis: bool,
+    },
+    ToolExecution {
+        call_id: String,
+        tool_name: String,
+        args_json: serde_json::Value,
+        raw_output: String,
+        effects: Vec<ToolEffect>,
+        is_error: bool,
+        error_signature: Option<String>,
+        reasoning: Option<ReasoningBlock>,
+    },
+    ExternalFileMutation {
+        key: ResourceKey,
+        new_content: String,
+    },
+    ModelSwitch {
+        new_spec: ModelSpec,
+    },
+    PinNode {
+        node_id: NodeId,
+    },
+    UnpinNode {
+        node_id: NodeId,
+    },
+}
+
+/// Controlled scientific ablation toggles for verifying each architectural layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AblationConfig {
+    pub enable_ingress_spill: bool,
+    pub enable_ssa_kill: bool,
+    pub enable_pdg_slice: bool,
+    pub enable_ppr_graph: bool,
+    pub enable_zstd_info: bool,
+    pub enable_submodular_goldilocks: bool,
+    pub enable_arc_s3fifo: bool,
+    pub enable_lazysweep: bool,
+    pub enable_leiden_fold: bool,
+    pub enable_online_control: bool,
+    pub randomized_ski_rental: bool,
+}
+
+impl Default for AblationConfig {
+    fn default() -> Self {
+        Self {
+            enable_ingress_spill: true,
+            enable_ssa_kill: true,
+            enable_pdg_slice: true,
+            enable_ppr_graph: true,
+            enable_zstd_info: true,
+            enable_submodular_goldilocks: true,
+            enable_arc_s3fifo: true,
+            enable_lazysweep: true,
+            enable_leiden_fold: true,
+            enable_online_control: true,
+            randomized_ski_rental: false,
+        }
+    }
+}
+
+/// Canonical deterministic JSON serialization with recursively sorted object keys.
+/// Structurally eliminates prefix cache misses caused by non-deterministic map order (Bug B3).
+pub fn canonical_json_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(canonical_json_string).collect();
+            format!("[{}]", items.join(","))
+        }
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), v);
+            }
+            let pairs: Vec<String> = sorted
+                .into_iter()
+                .map(|(k, v)| {
+                    let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
+                    format!("{ks}:{}", canonical_json_string(v))
+                })
+                .collect();
+            format!("{{{}}}", pairs.join(","))
+        }
+    }
+}

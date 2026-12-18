@@ -1,0 +1,67 @@
+{
+  "agent_instructions": {
+    "active_skills": [
+      "rust.md"
+    ],
+    "docs_directory": "onpkg_docs/"
+  },
+  "architecture": {
+    "entrypoint": "src/main.rs",
+    "library": "src/lib.rs"
+  },
+  "packages": {
+    "added_by_agent": [
+      "hex",
+      "ordered-float",
+      "petgraph",
+      "rand",
+      "rand_chacha",
+      "regex",
+      "rusqlite",
+      "serde",
+      "serde_json",
+      "sha2",
+      "tempfile",
+      "thiserror",
+      "unicode-segmentation",
+      "zstd"
+    ],
+    "core": [
+      "anyhow",
+      "clap"
+    ]
+  },
+  "project": {
+    "name": "lattice",
+    "version": "0.0.1",
+    "package_manager": "forge",
+    "runtime": "rust",
+    "stack": "rust-cli"
+  },
+  "scripts": {
+    "build": "just build",
+    "release": "just release",
+    "dev": "just demo",
+    "test": "just test",
+    "lint": "just lint",
+    "bench": "just bench",
+    "ablate": "just ablate"
+  },
+  "sources": {
+    "directories": [
+      "src",
+      "tests"
+    ],
+    "file_patterns": [
+      "*.md",
+      "*.rs",
+      "*.toml"
+    ],
+    "files": [
+      "Cargo.toml",
+      "README.md",
+      "src/lib.rs",
+      "src/main.rs"
+    ]
+  }
+}

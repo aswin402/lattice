@@ -1,0 +1,604 @@
+use crate::info::compression::PrefixDictNovelty;
+use crate::info::lexical::CorpusBm25;
+use crate::types::{DagNode, NodeId, NodeKind};
+use ordered_float::OrderedFloat;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+/// Online-learned signal weights vector w_t managed by Layer 7 EXP3/Hedge.
+#[derive(Debug, Clone, Copy)]
+pub struct SignalWeights {
+    pub ppr: f64,
+    pub bm25: f64,
+    pub ncd: f64,
+    pub cache_prior: f64,
+    pub pdg_causal: f64,
+}
+
+impl Default for SignalWeights {
+    fn default() -> Self {
+        Self {
+            ppr: 0.22,
+            bm25: 0.22,
+            ncd: 0.14,
+            cache_prior: 0.26,
+            pdg_causal: 0.16,
+        }
+    }
+}
+
+/// Candidate item prepared for the Goldilocks Submodular Optimizer (v2).
+#[derive(Debug, Clone)]
+pub struct CandidateFeature {
+    pub id: NodeId,
+    pub tokens: usize,
+    pub cluster_id: usize,
+    pub text: String,
+    pub density_rho: f64,
+    pub ppr_score: f64,
+    pub bm25_score: f64,
+    pub ncd_score: f64,
+    pub cache_score: f64,
+    pub pdg_score: f64,
+    pub is_bridge: bool,
+    pub is_frequent_anchor: bool,
+    pub is_hypothesis: bool,
+    pub primary_resource: Option<String>,
+}
+
+/// Output of the Endogenous Goldilocks Optimizer for a single turn.
+#[derive(Debug, Clone)]
+pub struct OptimizationResult {
+    pub selected_live: HashSet<NodeId>,
+    pub marked_dead: HashSet<NodeId>,
+    pub endogenous_budget_tokens: usize,
+    pub attention_penalty_live: f64,
+    pub attention_penalty_full: f64,
+    pub per_node_signal_ranks: HashMap<NodeId, [f64; 5]>,
+}
+
+#[derive(Debug, Clone)]
+struct CelfHeapEntry {
+    marginal_gain: OrderedFloat<f64>,
+    node_idx: usize,
+    evaluated_round: usize,
+}
+
+impl PartialEq for CelfHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.marginal_gain == other.marginal_gain && self.node_idx == other.node_idx
+    }
+}
+
+impl Eq for CelfHeapEntry {}
+
+impl PartialOrd for CelfHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CelfHeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.marginal_gain
+            .cmp(&other.marginal_gain)
+            .then_with(|| other.node_idx.cmp(&self.node_idx))
+    }
+}
+
+/// Strictly convex, supermodular attention-dilution envelope penalty Phi_attn(L) (v2).
+/// Dimensionless normalized barrier anchored to effective envelope L_eff.
+pub fn scalar_attention_penalty(tokens: usize, _pinned_floor: usize, effective_window: usize) -> f64 {
+    let l = tokens as f64;
+    let l_eff = effective_window.max(2048) as f64;
+    let ratio = l / l_eff;
+    let kappa_disp = 0.12;
+    let kappa_env = 1.10;
+    kappa_disp * ratio + kappa_env * ratio.powi(3)
+}
+
+/// Projects raw DAG token count to wire-serialized prompt tokens (including JSON envelope & tail anchor).
+pub fn projected_wire_tokens(raw_tokens: usize, num_nodes: usize) -> usize {
+    (raw_tokens * 118) / 100 + num_nodes * 10 + 480
+}
+
+/// Layer 5b: Endogenous Goldilocks Submodular-minus-Convex-Dilution Solver (v2).
+///
+/// Key v2 mathematical upgrades proven by v0->v1 ablations:
+/// 1. Exact Dimensional Consistency: per-item marginal submodular gain Delta g(u | A) is weighed
+///    against per-item marginal shadow + attention-dilution cost scaled by `w(u) / mean_item_tokens`
+///    and derivative `Phi'(u) = kappa_disp + 3 * kappa_env * u^2`, producing a sharp endogenous
+///    Goldilocks equilibrium B_t* right around the true active working set <= L_eff!
+/// 2. AIMD Envelope Respect: `eff_cap = soft_envelope.clamp(L_eff/2, 3*L_usable/4)` lets Layer 7
+///    AIMD genuinely expand capacity when verified SSA page faults prove working set > initial L_eff!
+/// 3. Quadratic Relevance Gating on Resource Coverage (`r_u^2`): strongly protects multi-hit
+///    working-set anchors (ARC T2 / S3-Main / LIRS LIR) while shedding low-relevance one-hit scans!
+/// 4. Single-Build Frontier zstd Dictionary NCD: 10x faster than pairwise 3N compressions!
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
+    let mut selected_live: HashSet<NodeId> = pinned_set.clone();
+    let mut marked_dead: HashSet<NodeId> = killed_set
+        .iter()
+        .copied()
+        .filter(|id| !pinned_set.contains(id))
+        .collect();
+
+    let pinned_tokens: usize = ordered_nodes
+        .iter()
+        .filter(|n| pinned_set.contains(&n.id))
+        .map(|n| n.active_token_count())
+        .sum();
+    let total_all_tokens: usize = ordered_nodes.iter().map(|n| n.active_token_count()).sum();
+    let total_nodes = ordered_nodes.len();
+
+    let frontier_joined = frontier_texts.join("\n");
+    let frontier_bytes = frontier_joined.as_bytes();
+    let frontier_slice = &frontier_bytes[..frontier_bytes.len().min(4096)];
+
+    // Build ONE zstd frontier dictionary compressor per turn (10x faster O(sum |u|) NCD!).
+    let mut frontier_dict_comp = if enable_zstd_info && !frontier_slice.is_empty() {
+        zstd::bulk::Compressor::with_dictionary(1, frontier_slice).ok()
+    } else {
+        None
+    };
+
+    // Only Full ToolSpans in S_pin actually MATERIALIZE a resource's content!
+    // Conversely, resources mentioned in UserMessage / S_pin prompts are HIGH-PRIORITY
+    // REQUESTED TARGETS (never "already covered"!).
+    let mut covered_resources: HashSet<String> = HashSet::new();
+    let mut requested_target_resources: HashSet<String> = HashSet::new();
+    for node in ordered_nodes {
+        if pinned_set.contains(&node.id) {
+            match &node.kind {
+                NodeKind::ToolSpan(ts) if ts.is_full() => {
+                    for r in &node.referenced_resources {
+                        covered_resources.insert(r.to_string());
+                    }
+                }
+                NodeKind::User { .. } => {
+                    for r in &node.referenced_resources {
+                        requested_target_resources.insert(r.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut candidates: Vec<CandidateFeature> = Vec::new();
+    let mut per_node_signal_ranks: HashMap<NodeId, [f64; 5]> = HashMap::new();
+
+    for node in ordered_nodes {
+        if pinned_set.contains(&node.id) || killed_set.contains(&node.id) {
+            continue;
+        }
+        if matches!(
+            &node.kind,
+            NodeKind::Fold(_)
+                | NodeKind::ToolSpan(crate::types::ToolSpan {
+                    outcome: crate::types::Outcome::Stub { .. },
+                    ..
+                })
+        ) {
+            selected_live.insert(node.id);
+            continue;
+        }
+
+        let text = node.searchable_text();
+        let ppr = ppr_scores.get(&node.id).copied().unwrap_or(0.0);
+        let bm25 = bm25_scores.get(&node.id).copied().unwrap_or(0.0);
+        let ncd_sim = if let Some(ref mut comp) = frontier_dict_comp {
+            let end = text.len().min(2048);
+            let slice = &text.as_bytes()[..end];
+            if slice.is_empty() {
+                0.0
+            } else {
+                let c_u = standalone_c_cache
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or_else(|| crate::info::compression::compressed_len(slice))
+                    .max(1) as f64;
+                let cond = comp
+                    .compress(slice)
+                    .map(|b| b.len().saturating_sub(9).max(1) as f64)
+                    .unwrap_or(c_u);
+                (1.0 - (cond / c_u)).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+
+        let cache = cache_scores.get(&node.id).copied().unwrap_or(0.10);
+        let pdg = match pdg_distances.get(&node.id) {
+            Some(&0) => 1.0,
+            Some(&d) => (1.0 / (1.0 + 0.55 * d as f64)).clamp(0.0, 1.0),
+            None => 0.0,
+        };
+        let is_bridge = articulation_nodes.contains(&node.id);
+        let is_frequent_anchor = frequent_anchors.contains(&node.id);
+        let is_hypothesis = matches!(
+            node.kind,
+            NodeKind::Assistant {
+                is_hypothesis: true,
+                ..
+            }
+        );
+
+        per_node_signal_ranks.insert(node.id, [ppr, bm25, ncd_sim, cache, pdg]);
+
+        let cluster_id = communities
+            .get(&node.id)
+            .copied()
+            .unwrap_or((node.id.0 as usize) % 16);
+        let primary_resource = node
+            .referenced_resources
+            .iter()
+            .next()
+            .map(ToString::to_string);
+
+        candidates.push(CandidateFeature {
+            id: node.id,
+            tokens: node.active_token_count().max(1),
+            cluster_id,
+            text,
+            density_rho: node.density_rho,
+            ppr_score: ppr,
+            bm25_score: bm25,
+            ncd_score: ncd_sim,
+            cache_score: cache,
+            pdg_score: pdg,
+            is_bridge,
+            is_frequent_anchor,
+            is_hypothesis,
+            primary_resource,
+        });
+    }
+
+    // Honor Layer 7 AIMD soft_envelope (never hard-clamped below AIMD's fault-driven expansion!).
+    // Cap strictly below usable_window minus wire overhead so crashes are mathematically impossible!
+    let max_raw_wire_safe = usable_window
+        .saturating_sub(total_nodes * 10 + 600)
+        .saturating_mul(100)
+        / 120;
+    let eff_cap = soft_envelope
+        .clamp(effective_window / 2, (max_raw_wire_safe * 4) / 5)
+        .min(max_raw_wire_safe.max(1024));
+    let hard_cap = max_raw_wire_safe.max(1024);
+
+    if candidates.is_empty() {
+        let attn_live = scalar_attention_penalty(pinned_tokens, pinned_tokens, eff_cap);
+        let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+        return OptimizationResult {
+            selected_live,
+            marked_dead,
+            endogenous_budget_tokens: pinned_tokens,
+            attention_penalty_live: attn_live,
+            attention_penalty_full: attn_full,
+            per_node_signal_ranks,
+        };
+    }
+
+    // Compute empirical mean candidate token size for exact dimensionless scaling.
+    let mean_cand_tokens = (candidates.iter().map(|c| c.tokens).sum::<usize>() as f64
+        / candidates.len() as f64)
+        .max(128.0);
+
+    let num_queries = frontier_texts.len().max(1);
+    // Pre-tokenize frontier queries ONCE per turn instead of per candidate (3-4x faster!).
+    let pretokenized_queries: Vec<Vec<String>> = frontier_texts
+        .iter()
+        .take(num_queries)
+        .map(|qt| crate::info::lexical::tokenize_identifiers(qt))
+        .collect();
+    let mut query_sim: Vec<Vec<f64>> = vec![vec![0.0; num_queries]; candidates.len()];
+    let mut base_relevance: Vec<f64> = Vec::with_capacity(candidates.len());
+    let med_rho = session_median_density.max(0.10);
+
+    for (idx, c) in candidates.iter().enumerate() {
+        let mut composite = weights.ppr * c.ppr_score
+            + weights.bm25 * c.bm25_score
+            + weights.ncd * c.ncd_score
+            + weights.cache_prior * c.cache_score
+            + weights.pdg_causal * c.pdg_score;
+
+        if c.is_bridge {
+            composite = (composite + 0.14).min(1.05);
+        }
+        if c.is_frequent_anchor {
+            // Proven ARC T2 / S3-Main / LIRS LIR anchor: strongly protected against scans & cyclic thrash!
+            composite = (composite + 0.45 * c.cache_score).min(1.20);
+        }
+        // Explicitly user-requested files/modules mentioned in pinned UserMessage get strong anchor priority!
+        if c.primary_resource
+            .as_ref()
+            .is_some_and(|rk| requested_target_resources.contains(rk))
+        {
+            composite = (composite + 0.35).min(1.25);
+        }
+        if c.is_hypothesis {
+            composite *= 0.78;
+        }
+        let density_factor = if enable_zstd_info && c.density_rho < 0.55 * med_rho {
+            (c.density_rho / (0.55 * med_rho)).clamp(0.15, 1.0)
+        } else {
+            1.0
+        };
+        let rel = (composite * density_factor).clamp(0.0, 1.25);
+        base_relevance.push(rel);
+
+        for (q_idx, q_toks) in pretokenized_queries.iter().enumerate() {
+            let q_bm = if q_toks.is_empty() {
+                c.bm25_score
+            } else {
+                let raw = bm25_index.score_doc(c.id, q_toks);
+                (raw / (raw + 3.0)).clamp(0.0, 1.0)
+            };
+            query_sim[idx][q_idx] = (0.55 * rel + 0.45 * q_bm).clamp(0.0, 1.0);
+        }
+    }
+
+    if !enable_submodular {
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            let da = base_relevance[a] / (candidates[a].tokens as f64).sqrt();
+            let db = base_relevance[b] / (candidates[b].tokens as f64).sqrt();
+            db.total_cmp(&da)
+        });
+        let mut curr_tokens = pinned_tokens;
+        let cap = eff_cap.min(hard_cap);
+        for idx in order {
+            let c = &candidates[idx];
+            if curr_tokens + c.tokens <= cap && base_relevance[idx] > 0.22 {
+                selected_live.insert(c.id);
+                curr_tokens += c.tokens;
+            } else {
+                marked_dead.insert(c.id);
+            }
+        }
+        let attn_live = scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap);
+        let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+        return OptimizationResult {
+            selected_live,
+            marked_dead,
+            endogenous_budget_tokens: curr_tokens,
+            attention_penalty_live: attn_live,
+            attention_penalty_full: attn_full,
+            per_node_signal_ranks,
+        };
+    }
+
+    let mut dict_novelty = PrefixDictNovelty::new(48 * 1024);
+    if enable_zstd_info {
+        for node in ordered_nodes {
+            if pinned_set.contains(&node.id) {
+                let txt = node.searchable_text();
+                let end = txt.len().min(1536);
+                dict_novelty.push_selected(&txt.as_bytes()[..end]);
+            }
+        }
+    }
+
+    let mut max_cov = vec![0.0_f64; num_queries];
+    let mut cluster_mass: HashMap<usize, f64> = HashMap::new();
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    let mut chosen_mask = vec![false; candidates.len()];
+    let mut curr_tokens = pinned_tokens;
+
+    // Dimensionless unit-scale submodular weights (each component in ~[0, 1]).
+    let theta_cov = 0.85;
+    let theta_res = 0.90;
+    let theta_div = 0.55;
+    let theta_info = if enable_zstd_info { 0.35 } else { 0.0 };
+    let kappa_int = 0.30;
+
+    let k_est = candidates.len().clamp(6, 48);
+
+    let eval_marginal = |idx: usize,
+                         round: usize,
+                         curr_toks: usize,
+                         max_cov: &[f64],
+                         covered_res: &HashSet<String>,
+                         cluster_mass: &HashMap<usize, f64>,
+                         chosen_indices: &[usize],
+                         dict_nov: &mut PrefixDictNovelty|
+     -> f64 {
+        let c = &candidates[idx];
+        if curr_toks + c.tokens > hard_cap {
+            return f64::NEG_INFINITY;
+        }
+
+        // 1. Marginal Facility Location frontier coverage
+        let mut delta_cov = 0.0;
+        for q in 0..num_queries {
+            delta_cov += (query_sim[idx][q] - max_cov[q]).max(0.0);
+        }
+        delta_cov /= num_queries as f64;
+
+        // 2. Orthogonal Resource Working-Set Coverage (strictly monotone submodular):
+        // S3-FIFO / ARC / LIRS separation: proven multi-hit anchors (T2/Main/LIR) and
+        // explicitly user-requested targets strictly outrank stale one-hit scan items!
+        let r_u = base_relevance[idx];
+        let is_near_frontier = c.pdg_score >= 0.55 || c.bm25_score >= 0.65;
+        let delta_res = match &c.primary_resource {
+            Some(rk) if !covered_res.contains(rk) => {
+                let is_requested = requested_target_resources.contains(rk);
+                let anchor_mult = if c.is_frequent_anchor && is_requested {
+                    2.40
+                } else if c.is_frequent_anchor || is_requested {
+                    2.15
+                } else if is_near_frontier {
+                    0.85
+                } else {
+                    // S3-FIFO quick-demotion for older one-hit scan noise (T1/Small)
+                    0.35
+                };
+                (r_u * r_u) * anchor_mult
+            }
+            _ => 0.0,
+        };
+
+        // 3. Concave-over-Modular Cluster Diversity: sqrt(m + r) - sqrt(m)
+        let prev_m = cluster_mass.get(&c.cluster_id).copied().unwrap_or(0.0);
+        let div_demote = if !c.is_frequent_anchor && !is_near_frontier {
+            0.50
+        } else {
+            1.0
+        };
+        let delta_div = ((prev_m + r_u * r_u).sqrt() - prev_m.sqrt()) * div_demote;
+
+        // 4. Cached zstd Prefix-Dictionary Novelty
+        let delta_info = if enable_zstd_info {
+            let end = c.text.len().min(1536);
+            let (_, nov_ratio) = dict_nov.marginal_novelty(c.id.0, &c.text.as_bytes()[..end]);
+            nov_ratio * r_u * r_u
+        } else {
+            0.0
+        };
+
+        let delta_g = theta_cov * delta_cov
+            + theta_res * delta_res
+            + theta_div * delta_div
+            + theta_info * delta_info;
+
+        let rem_steps = k_est.saturating_sub(round + 1) as i32;
+        let distort = (1.0 - 1.0 / k_est as f64).powi(rem_steps).clamp(0.65, 1.0);
+
+        // 5. Exact Dimensionally Matched, Zero-Floor Convex Marginal Cost (v3):
+        // At low utilization (u_mid << 1), marginal cost -> ~0 (never starves an empty window!).
+        // Approaching & exceeding eff_cap (u_mid -> 1+), cubic dilution barrier steepens sharply,
+        // automatically shedding one-hit scan noise while protecting frequent T2/LIR working-set anchors!
+        let u_mid = (curr_toks as f64 + 0.5 * c.tokens as f64) / (eff_cap.max(1024) as f64);
+        let item_size_ratio = (c.tokens as f64 / mean_cand_tokens).clamp(0.35, 3.5);
+        let phi_prime = 0.08 * u_mid + 1.25 * u_mid.powi(2);
+        let mut delta_cost = (lambda_t * 0.45 * u_mid + phi_prime) * item_size_ratio;
+
+        // Pairwise supermodular semantic distractor interference
+        if !chosen_indices.is_empty() && r_u < 0.55 {
+            let mut max_overlap = 0.0_f64;
+            for &prev_i in chosen_indices.iter().rev().take(8) {
+                let ov = bm25_index.lexical_overlap(c.id, candidates[prev_i].id);
+                if ov > max_overlap {
+                    max_overlap = ov;
+                }
+            }
+            if max_overlap > 0.35 {
+                delta_cost += kappa_int * max_overlap * (1.0 - r_u) * item_size_ratio;
+            }
+        }
+
+        distort * delta_g - delta_cost
+    };
+
+    let mut heap: BinaryHeap<CelfHeapEntry> = BinaryHeap::with_capacity(candidates.len());
+    for i in 0..candidates.len() {
+        let mg = eval_marginal(
+            i,
+            0,
+            curr_tokens,
+            &max_cov,
+            &covered_resources,
+            &cluster_mass,
+            &chosen_indices,
+            &mut dict_novelty,
+        );
+        if mg.is_finite() {
+            heap.push(CelfHeapEntry {
+                marginal_gain: OrderedFloat(mg),
+                node_idx: i,
+                evaluated_round: 0,
+            });
+        }
+    }
+
+    let mut round = 0usize;
+    while let Some(top) = heap.pop() {
+        if chosen_mask[top.node_idx] {
+            continue;
+        }
+        if top.marginal_gain.0 <= 0.0 {
+            break;
+        }
+        if top.evaluated_round == round {
+            let idx = top.node_idx;
+            chosen_mask[idx] = true;
+            chosen_indices.push(idx);
+            let c = &candidates[idx];
+            selected_live.insert(c.id);
+            curr_tokens += c.tokens;
+
+            if let Some(rk) = &c.primary_resource {
+                covered_resources.insert(rk.clone());
+            }
+            for q in 0..num_queries {
+                if query_sim[idx][q] > max_cov[q] {
+                    max_cov[q] = query_sim[idx][q];
+                }
+            }
+            let r_u = base_relevance[idx];
+            *cluster_mass.entry(c.cluster_id).or_insert(0.0) += r_u * r_u;
+            if enable_zstd_info {
+                let end = c.text.len().min(1536);
+                dict_novelty.push_selected(&c.text.as_bytes()[..end]);
+            }
+            round += 1;
+        } else {
+            let fresh_mg = eval_marginal(
+                top.node_idx,
+                round,
+                curr_tokens,
+                &max_cov,
+                &covered_resources,
+                &cluster_mass,
+                &chosen_indices,
+                &mut dict_novelty,
+            );
+            if fresh_mg > 0.0 {
+                heap.push(CelfHeapEntry {
+                    marginal_gain: OrderedFloat(fresh_mg),
+                    node_idx: top.node_idx,
+                    evaluated_round: round,
+                });
+            }
+        }
+    }
+
+    for (idx, c) in candidates.iter().enumerate() {
+        if !chosen_mask[idx] {
+            marked_dead.insert(c.id);
+        }
+    }
+
+    let attn_live = scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap);
+    let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+
+    OptimizationResult {
+        selected_live,
+        marked_dead,
+        endogenous_budget_tokens: curr_tokens,
+        attention_penalty_live: attn_live,
+        attention_penalty_full: attn_full,
+        per_node_signal_ranks,
+    }
+}

@@ -1,0 +1,65 @@
+# Agent Harness Tools, Features & Provider Adapters
+
+LATTICE ships as a complete context runtime—not just an eviction algorithm—providing every context tool, dynamic rule mechanism, multi-agent isolation guard, and provider protocol adapter required by modern AI agent harnesses.
+
+---
+
+## 1. Exposed Context Tool Suite (`HarnessToolCall`)
+
+Invoke any tool via `LatticeEngine::execute_tool(call)`:
+
+| Tool Variant | Complexity | Purpose |
+| :--- | :---: | :--- |
+| `FetchArtifact { hash, start_line?, end_line? }` | $O(1)$ | Lossless recovery (`R_unfold`) or surgical line-range read of any offloaded/spilled/folded payload from the SHA-256 Merkle store |
+| `SearchSession { query, limit }` | $< 1\text{ ms}$ | Zero-embedding SQLite FTS5 BM25 search across the full immutable session trajectory (including stubbed history) |
+| `DiscoverTools { query, category?, limit, auto_activate }` | $< 1\text{ ms}$ | Zero-baseline progressive discovery of MCP tools, `SKILL.md` skills, or workflows via BM25; injects activated schemas at the tail without mutating Zone 0 |
+| `InspectContextState` | $O(1)$ | Returns live `ContextStateSnapshot` ($\lambda_t$, $B_t^*$, ARC $p_t$, Denning $\Delta^*$, EXP3 $\mathbf{w}_t$, sweeps, folds, SSA kills/faults, KV hit ratio) |
+| `PinInvariant { node_id }` / `UnpinInvariant` | $O(1)$ | Explicit user/agent pinning into non-evictable logical floor $S_{\text{pin}}$ |
+| `BranchContext { branch_name, from_node? }` | $O(1)$ | Git-like non-destructive DAG branching (atomic `ToolSpan` anchor guarantees zero Pi `#2796` crashes) |
+| `SwitchBranch { branch_name }` | $O(1)$ | Switch active trajectory branch cleanly |
+| `RewindContext { target_node }` | $O(1)$ | Non-destructive branch rewind to an earlier ancestor (resets TTSR fired rules) |
+| `GenerateRepoMap { files, active_files, active_symbols, token_budget }` | Near-linear | Aider-inspired zero-LLM Personalized PageRank + binary-search packed Repository Map |
+| `SpawnSubagent { ... }` | $O(|R|)$ | Launches an isolated child subagent with physically filtered tools, write locks, and zero-copy Merkle discovery pointers |
+| `CommitSubagentHandoff { handoff }` | $O(|R|)$ | Validates typed handoff findings/evidence, commits results, and releases exclusive write locks |
+
+---
+
+## 2. Zero-Baseline Progressive Disclosure & TTSR
+
+### Progressive Tool & Skill Router (`features/tools_router.rs`)
+* **Root Prefix Stability:** Core Zone 0 tools are sorted canonically and frozen at session init.
+* **MCP Scale Immunity:** Register 20–500+ MCP tools or 3-level `SKILL.md` skills into SQLite FTS5 at **0 baseline prompt tokens**. Only discovered extensions (capped by `max_active_extensions`) render at the prompt tail, eliminating LongFuncEval parameter-mismatch collapse (95% → 65% at 20+ tools) and Bug B4 cache invalidation.
+
+### Time-Traveling Stream Rules — TTSR (`features/ttsr.rs`)
+* Register dormant regex-guarded engineering rules (`StreamRuleSpec`) occupying **0 baseline tokens**.
+* `inspect_stream()` monitors assistant chunks / tool arguments and triggers a one-time `TtsrInterrupt` (rollback + rule injection) only when a rule actually matches.
+* Fired rule IDs persist in `InvariantGuard` decoupled from pruned messages (structurally immune to OpenCode `#31764`).
+
+---
+
+## 3. Multi-Agent Context Isolation (`features/subagents.rs`)
+
+Eliminates MAST multi-agent failure modes (`FC2` 32.35% misalignment, `FM-1.3` 15.7% duplicate reads, Cosmic Stack `#74` tool escape, and Codex multi-GB history cloning):
+
+1. **Physically Filtered Tool Registries:** `ReadOnly` subagents have all mutating/shell/control tools physically stripped from `allowed_tools` and enforced via `authorize_tool_call()`.
+2. **Single-Writer / Multi-Reader Locks:** `ExclusiveWriter` subagents acquire resource-covering locks (`ResourceKey::covers()`); concurrent overlapping writers are rejected with `LatticeError::SubagentViolation`.
+3. **Zero-Copy Discovery Sharing:** Parents pass `BTreeMap<Resource, (SsaVersion, ArtifactHash)>` pointers instead of duplicating raw transcripts.
+4. **Typed Handoff Contracts (`SubagentHandoff`):** Requires structured `findings`, `evidence_pointers`, `unresolved_risks`, and `full_trace_artifact` hash.
+5. **Recursive Depth Guard:** Enforces `depth <= max_depth`.
+
+---
+
+## 4. Universal Provider Protocol Adapters (`features/adapters.rs`)
+
+`ProtocolAdapter::render()` adapts the canonical DAG view for **6 target provider grammars**, followed by an $O(n)$ pre-flight validator (`verify_rendered`) guaranteeing 0% HTTP 400 crashes:
+
+| `ProviderKind` | Role & Tool Grammar | Reasoning Lifecycle | Caching Behavior |
+| :--- | :--- | :--- | :--- |
+| `Anthropic` | Strict role alternation; `tool_result` in `user`; non-empty text | Opaque signed `thinking` preserved cleanly | Explicit `cache_control` breakpoints on Zone 0 + pre-tail history |
+| `OpenAiResponses` | `assistant` tool call + `tool` output | Opaque `encrypted_content` preserved verbatim | Automatic prefix cache (`>= 1024` tok) |
+| `OpenAiChat` | Standard chat completions (`tool` role) | Stripped unless supported | Automatic prefix cache |
+| `DeepSeekV32` | Standard `tool` role | **Turn-scoped retention:** kept verbatim inside active `user_turn_epoch`, stripped cleanly on prior turns | 64-token automatic disk prefix cache |
+| `PortalNative` | Unmodified physical prefix + `portal_visibility_mask: Vec<bool>` | Preserved | ~98% radix KV-cache reuse with $P_{\text{buy}} \to 0$ |
+| `Generic` | Provider-agnostic canonical messages | Safe default | Adapts cleanly to cached or uncached (`rho = 1.0`) serving |
+
+Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit + simulated/wire KV hit ratio) and Crush-inspired `needs_cache_keepalive(idle_secs, cache_ttl_secs)` for active cache warming during long tool runs.

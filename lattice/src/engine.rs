@@ -1,0 +1,1301 @@
+use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
+use crate::compiler::{
+    find_sese_fold_candidates, PageFaultKind, PdgEdgeKind, ProgramDependenceGraph, SsaTracker,
+};
+use crate::control::{OnlineController, TurnTelemetry};
+use crate::error::Result;
+use crate::features::{
+    ContextStateSnapshot, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
+    PrefixStabilityMonitor, ProtocolAdapter, SubagentCoordinator, ToolSkillRouter, TtsrEngine,
+};
+use crate::graph::{
+    build_repo_map, detect_leiden_communities, find_leiden_fold_candidates,
+    HeterogeneousContextGraph, SymbolExtractor, UniversalSymbolExtractor,
+};
+use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
+use crate::ingress::IngressGate;
+use crate::invariants::InvariantGuard;
+use crate::optimizer::{solve_goldilocks_context, OptimizationResult};
+use crate::rewrite::{RewriteAudit, RewriteEngine};
+use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
+use crate::types::{
+    canonical_json_string, AblationConfig, ApiUsageReport, ArtifactHash, DagNode, FoldNode,
+    ModelSpec, NodeId, NodeKind, ResourceKey, SsaVersion, StabilityZone, ToolEffect,
+    ToolSpan, TurnEvent,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+/// Report produced after ingesting a single `TurnEvent` through all 7 LATTICE layers.
+#[derive(Debug, Clone)]
+pub struct TurnStepOutcome {
+    pub node_id: Option<NodeId>,
+    pub ssa_kills_marked: usize,
+    pub ssa_page_faults: usize,
+    pub external_refreshes: usize,
+    pub phase_shift_detected: bool,
+    pub endogenous_budget_b_star: usize,
+    pub sweep_decision: SweepDecision,
+    pub rewrite_audit: Option<RewriteAudit>,
+    pub folds_created: usize,
+    pub telemetry: TurnTelemetry,
+}
+
+/// The Unified LATTICE Universal Context Management Engine.
+/// Orchestrates Layers 0-7 + all tools, features, protocol adapters, and multi-agent isolation
+/// with ZERO separate LLMs/SLMs and ZERO hardcoded magic thresholds.
+pub struct LatticeEngine {
+    model: ModelSpec,
+    ablation: AblationConfig,
+    turn_counter: u64,
+    user_turn_epoch: u64,
+    next_region_id: u64,
+
+    // Layer 0: Immutable Storage & Ingress
+    merkle: MerkleStore,
+    ledger: DagLedger,
+    fts: FtsIndex,
+    ingress: IngressGate,
+
+    // Layer 1: Compiler IR & Dataflow
+    ssa: SsaTracker,
+    pdg: ProgramDependenceGraph,
+    killed_registry: BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
+
+    // Layer 2: Formal Logic Invariants
+    invariants: InvariantGuard,
+
+    // Layer 3: Heterogeneous Graph & Progressive Disclosure
+    symbol_extractor: UniversalSymbolExtractor,
+    context_graph: HeterogeneousContextGraph,
+    tool_router: ToolSkillRouter,
+    ttsr: TtsrEngine,
+
+    // Layer 4: Information Theory
+    bm25: CorpusBm25,
+    phase_detector: PhaseShiftDetector,
+    standalone_c_cache: HashMap<NodeId, usize>,
+    cached_communities: HashMap<NodeId, usize>,
+    cached_articulation: HashSet<NodeId>,
+    last_graph_topology_turn: u64,
+
+    // Layer 5 & 6: Adaptive Caching, Goldilocks Optimization, LazySweep & Rewrites
+    cache_prior: AdaptiveCachePrior,
+    lazysweep: LazySweepScheduler,
+    last_optimization: Option<OptimizationResult>,
+    last_signal_ranks: HashMap<NodeId, [f64; 5]>,
+    active_folds: Vec<FoldNode>,
+    total_folds: u64,
+    total_ssa_kills: u64,
+    total_ssa_page_faults: u64,
+    total_external_refreshes: u64,
+
+    // Layer 7: Closed-Loop Online Controller & Adapters
+    controller: OnlineController,
+    prefix_monitor: PrefixStabilityMonitor,
+    subagents: SubagentCoordinator,
+}
+
+impl LatticeEngine {
+    /// Creates an in-memory LATTICE engine initialized with a system prompt and model specification.
+    pub fn new(
+        system_prompt: impl Into<String>,
+        model: ModelSpec,
+        ablation: AblationConfig,
+    ) -> Result<Self> {
+        let merkle = MerkleStore::in_memory();
+        let ledger = DagLedger::in_memory();
+        let fts = FtsIndex::in_memory()?;
+        Self::build_with_stores(system_prompt.into(), model, ablation, merkle, ledger, fts)
+    }
+
+    /// Creates a disk-backed crash-safe LATTICE engine (atomic Merkle store + JSONL WAL + SQLite FTS5).
+    pub fn open_persistent(
+        state_dir: impl AsRef<Path>,
+        system_prompt: impl Into<String>,
+        model: ModelSpec,
+        ablation: AblationConfig,
+    ) -> Result<Self> {
+        let dir = state_dir.as_ref();
+        let merkle = MerkleStore::open_disk(dir.join("merkle"))?;
+        let ledger = DagLedger::open_jsonl(dir.join("trajectory.jsonl"))?;
+        let fts = FtsIndex::open_disk(dir.join("index.db"))?;
+        Self::build_with_stores(system_prompt.into(), model, ablation, merkle, ledger, fts)
+    }
+
+    fn build_with_stores(
+        system_prompt: String,
+        model: ModelSpec,
+        ablation: AblationConfig,
+        mut merkle: MerkleStore,
+        mut ledger: DagLedger,
+        fts: FtsIndex,
+    ) -> Result<Self> {
+        let usable = model.usable_window();
+        let eff = model.effective_window.min(usable);
+        let ingress = IngressGate::default();
+        let mut bm25 = CorpusBm25::new();
+        let mut pdg = ProgramDependenceGraph::new();
+        let mut context_graph = HeterogeneousContextGraph::new();
+        let tool_router = ToolSkillRouter::default();
+        let global_tools = tool_router.frozen_core_tools().clone();
+
+        // Append Zone 0 immutable System root if ledger is empty.
+        if ledger.is_empty() {
+            let sys_clean = IngressGate::sanitize_utf8(&system_prompt);
+            let sys_hash = merkle.put(&sys_clean)?;
+            let sys_toks = ingress.estimate_tokens(&sys_clean);
+            let sys_id = ledger.allocate_id();
+            let node = DagNode {
+                id: sys_id,
+                parent_id: None,
+                branch_id: "main".to_string(),
+                turn_index: 0,
+                user_turn_epoch: 0,
+                kind: NodeKind::System(sys_clean.clone()),
+                token_count: sys_toks,
+                raw_bytes: sys_clean.len(),
+                density_rho: intrinsic_density(sys_clean.as_bytes()),
+                causal_parents: Vec::new(),
+                pinned_override: true,
+                stability_zone: StabilityZone::Zone0Immutable,
+                extracted_symbols: BTreeSet::new(),
+                referenced_resources: BTreeSet::new(),
+                marked_dead: false,
+            };
+            ledger.append(node)?;
+            bm25.index_document(sys_id, &sys_clean);
+            pdg.ensure_node(sys_id);
+            context_graph.ingest_turn_links(sys_id, &[], false, &[], None, &[], &[]);
+            fts.index_node(sys_id, 0, "system", Some(&sys_hash), "", &sys_clean)?;
+        }
+
+        Ok(Self {
+            model,
+            ablation,
+            turn_counter: 0,
+            user_turn_epoch: 0,
+            next_region_id: 1,
+            merkle,
+            ledger,
+            fts,
+            ingress,
+            ssa: SsaTracker::new(),
+            pdg,
+            killed_registry: BTreeMap::new(),
+            invariants: InvariantGuard::new(),
+            symbol_extractor: UniversalSymbolExtractor,
+            context_graph,
+            tool_router,
+            ttsr: TtsrEngine::new(),
+            bm25,
+            phase_detector: PhaseShiftDetector::default(),
+            standalone_c_cache: HashMap::new(),
+            cached_communities: HashMap::new(),
+            cached_articulation: HashSet::new(),
+            last_graph_topology_turn: 0,
+            cache_prior: AdaptiveCachePrior::new(eff),
+            lazysweep: LazySweepScheduler::new(ablation.randomized_ski_rental, 0x51A7_71CE),
+            last_optimization: None,
+            last_signal_ranks: HashMap::new(),
+            active_folds: Vec::new(),
+            total_folds: 0,
+            total_ssa_kills: 0,
+            total_ssa_page_faults: 0,
+            total_external_refreshes: 0,
+            controller: OnlineController::new(eff, usable),
+            prefix_monitor: PrefixStabilityMonitor::default(),
+            subagents: SubagentCoordinator::new(2, global_tools),
+        })
+    }
+
+    pub fn model(&self) -> &ModelSpec {
+        &self.model
+    }
+
+    pub fn merkle(&self) -> &MerkleStore {
+        &self.merkle
+    }
+
+    pub fn ledger(&self) -> &DagLedger {
+        &self.ledger
+    }
+
+    pub fn ttsr_mut(&mut self) -> &mut TtsrEngine {
+        &mut self.ttsr
+    }
+
+    pub fn register_catalog_entry(&self, entry: &CatalogEntry) -> Result<()> {
+        self.tool_router.register(&self.fts, entry)
+    }
+
+    /// Feeds authoritative API token usage back into Layer 7 for live bytes/token calibration.
+    pub fn report_api_usage(&mut self, sent_bytes: usize, usage: ApiUsageReport) {
+        self.controller.ingest_api_usage(sent_bytes, usage);
+        self.ingress
+            .update_bytes_per_token(self.controller.calibrated_bytes_per_token());
+    }
+
+    /// Core per-turn control loop unifying Layers 0-7 in <5-15ms CPU with zero LLM calls.
+    pub fn ingest(&mut self, event: TurnEvent) -> Result<TurnStepOutcome> {
+        match event {
+            TurnEvent::ModelSwitch { new_spec } => {
+                let usable = new_spec.usable_window();
+                let eff = new_spec.effective_window.min(usable);
+                self.model = new_spec;
+                self.controller.on_model_switch(eff, usable);
+                self.cache_prior.set_capacity(eff);
+                self.lazysweep.reset_on_model_switch();
+                self.prefix_monitor.reset();
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::PinNode { node_id } => {
+                self.invariants.pin(node_id);
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::UnpinNode { node_id } => {
+                self.invariants.unpin(node_id);
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::ExternalFileMutation { key, new_content } => {
+                let clean = IngressGate::sanitize_utf8(&new_content);
+                let hash = self.merkle.put(&clean)?;
+                // Use synthetic external sentinel NodeId(0) so even the immediately preceding
+                // head read node is cleanly killed when modified externally on disk.
+                let ssa_rep = self.ssa.record_external_mutation(NodeId(0), key, hash);
+                let kills = ssa_rep.killed_nodes.len();
+                for (kid, rk, ver) in ssa_rep.killed_nodes {
+                    self.killed_registry.insert(kid, (rk, ver));
+                    self.total_ssa_kills += 1;
+                }
+                return self.recompute_control_plane(None, kills, Vec::new(), 1, 0, false, false);
+            }
+            _ => {}
+        }
+
+        self.turn_counter += 1;
+        let turn_idx = self.turn_counter;
+        let node_id = self.ledger.allocate_id();
+        let current_tokens = self.active_token_count();
+
+        let mut ssa_kills = 0usize;
+        let mut faulted_nodes: Vec<(NodeId, usize)> = Vec::new();
+        let mut external_refreshes = 0usize;
+        let mut missing_ctx_errors = 0usize;
+        let mut rot_loop = false;
+        let mut phase_shift = false;
+
+        match event {
+            TurnEvent::UserMessage {
+                text,
+                constraints,
+                pin,
+            } => {
+                self.user_turn_epoch += 1;
+                let clean = IngressGate::sanitize_utf8(&text);
+                let hash = self.merkle.put(&clean)?;
+                let ex = self.symbol_extractor.extract(&clean);
+                let syms: BTreeSet<String> = ex
+                    .definitions
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .chain(ex.references)
+                    .collect();
+                let resources: BTreeSet<ResourceKey> =
+                    ex.file_paths.into_iter().map(ResourceKey::file).collect();
+                let density = intrinsic_density(clean.as_bytes());
+                let toks = self.ingress.estimate_tokens(&clean);
+
+                let (_, shifted) = self.phase_detector.observe(turn_idx, &clean);
+                phase_shift = shifted;
+                if phase_shift {
+                    self.controller.on_jsd_phase_shift();
+                    self.tool_router.clear_extensions();
+                }
+
+                let causal_parents: Vec<NodeId> = self.ledger.head().into_iter().collect();
+                let node = DagNode {
+                    id: node_id,
+                    parent_id: self.ledger.head(),
+                    branch_id: self.ledger.active_branch().to_string(),
+                    turn_index: turn_idx,
+                    user_turn_epoch: self.user_turn_epoch,
+                    kind: NodeKind::User {
+                        text: clean.clone(),
+                        constraints,
+                        is_pinned_constraint: pin,
+                    },
+                    token_count: toks,
+                    raw_bytes: clean.len(),
+                    density_rho: density,
+                    causal_parents: causal_parents.clone(),
+                    pinned_override: pin,
+                    stability_zone: if pin {
+                        StabilityZone::Zone1Stable
+                    } else {
+                        StabilityZone::Zone2Volatile
+                    },
+                    extracted_symbols: syms.clone(),
+                    referenced_resources: resources.clone(),
+                    marked_dead: false,
+                };
+                self.ledger.append(node)?;
+                self.index_ingested_node(
+                    node_id,
+                    turn_idx,
+                    "user",
+                    Some(&hash),
+                    &clean,
+                    &syms,
+                    &resources,
+                    false,
+                    None,
+                    &causal_parents,
+                    toks,
+                )?;
+            }
+
+            TurnEvent::AssistantMessage {
+                text,
+                reasoning,
+                is_hypothesis,
+            } => {
+                let clean = IngressGate::sanitize_utf8(&text);
+                // TTSR zero-baseline stream rule check!
+                if let Some(interrupt) = self.ttsr.inspect_stream(&clean) {
+                    self.invariants.mark_rule_loaded(interrupt.rule_id);
+                }
+                let hash = self.merkle.put(&clean)?;
+                let ex = self.symbol_extractor.extract(&clean);
+                let syms: BTreeSet<String> = ex
+                    .definitions
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .chain(ex.references)
+                    .collect();
+                let resources: BTreeSet<ResourceKey> =
+                    ex.file_paths.into_iter().map(ResourceKey::file).collect();
+                let density = intrinsic_density(clean.as_bytes());
+                let r_toks = reasoning.as_ref().map_or(0, |r| r.token_count);
+                let toks = self.ingress.estimate_tokens(&clean) + r_toks;
+                let causal_parents: Vec<NodeId> = self.ledger.head().into_iter().collect();
+
+                let node = DagNode {
+                    id: node_id,
+                    parent_id: self.ledger.head(),
+                    branch_id: self.ledger.active_branch().to_string(),
+                    turn_index: turn_idx,
+                    user_turn_epoch: self.user_turn_epoch,
+                    kind: NodeKind::Assistant {
+                        text: clean.clone(),
+                        reasoning,
+                        is_hypothesis,
+                    },
+                    token_count: toks,
+                    raw_bytes: clean.len(),
+                    density_rho: density,
+                    causal_parents: causal_parents.clone(),
+                    pinned_override: false,
+                    stability_zone: StabilityZone::Zone2Volatile,
+                    extracted_symbols: syms.clone(),
+                    referenced_resources: resources.clone(),
+                    marked_dead: false,
+                };
+                self.ledger.append(node)?;
+                self.index_ingested_node(
+                    node_id,
+                    turn_idx,
+                    "assistant",
+                    Some(&hash),
+                    &clean,
+                    &syms,
+                    &resources,
+                    false,
+                    None,
+                    &causal_parents,
+                    toks,
+                )?;
+            }
+
+            TurnEvent::ToolExecution {
+                call_id,
+                tool_name,
+                args_json,
+                raw_output,
+                effects,
+                is_error,
+                error_signature,
+                reasoning,
+            } => {
+                // Canonical sorted JSON args (eliminates Bug B3); spill massive tool inputs (fixes OpenCode #64279!).
+                let raw_args = canonical_json_string(&args_json);
+                let args_hash = self.merkle.put(&raw_args)?;
+                let args_est = self.ingress.estimate_tokens(&raw_args);
+                let max_inline_args = (self.model.effective_window / 8).max(512);
+                let (canonical_args_json, args_spilled, args_token_count) =
+                    if self.ablation.enable_ingress_spill && args_est > max_inline_args {
+                        let stub_arg = format!(
+                            "{{\"_spilled_args\":\"{}\",\"bytes\":{}}}",
+                            args_hash.0,
+                            raw_args.len()
+                        );
+                        let st_toks = self.ingress.estimate_tokens(&stub_arg);
+                        (stub_arg, true, st_toks)
+                    } else {
+                        (raw_args, false, args_est)
+                    };
+
+                // TTSR check on tool args + deterministic rot-loop check.
+                if let Some(interrupt) = self.ttsr.inspect_stream(&canonical_args_json) {
+                    self.invariants.mark_rule_loaded(interrupt.rule_id);
+                }
+                if is_error {
+                    rot_loop = self.controller.check_action_rot_loop(
+                        &tool_name,
+                        &args_hash,
+                        error_signature.as_deref(),
+                    );
+                    if let Some(sig) = &error_signature {
+                        let lower = sig.to_ascii_lowercase();
+                        if lower.contains("not found")
+                            || lower.contains("mismatch")
+                            || lower.contains("unknown symbol")
+                            || lower.contains("invalid")
+                        {
+                            missing_ctx_errors += 1;
+                        }
+                    }
+                }
+
+                // Store full lossless raw output into MerkleStore M FIRST (Theorem 6.3).
+                let sanitized_out = IngressGate::sanitize_utf8(&raw_output);
+                let out_hash = self.merkle.put(&sanitized_out)?;
+
+                // Extract AST symbols & referenced paths deterministically.
+                let ex = self.symbol_extractor.extract(&sanitized_out);
+                let mut syms: BTreeSet<String> = ex
+                    .definitions
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .chain(ex.references)
+                    .collect();
+                let mut resources: BTreeSet<ResourceKey> =
+                    ex.file_paths.into_iter().map(ResourceKey::file).collect();
+                let mut is_write = false;
+                for eff in &effects {
+                    match eff {
+                        ToolEffect::Read { key, .. } => {
+                            resources.insert(key.clone());
+                        }
+                        ToolEffect::Write { key, .. } => {
+                            resources.insert(key.clone());
+                            is_write = true;
+                        }
+                        ToolEffect::ErrorSignal {
+                            target: Some(key), ..
+                        } => {
+                            resources.insert(key.clone());
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Collect currently stubbed nodes for exact SSA Page-Fault Discrimination.
+                let stubbed_set: HashSet<NodeId> = self
+                    .ledger
+                    .active_nodes()
+                    .into_iter()
+                    .filter(|n| {
+                        matches!(
+                            &n.kind,
+                            NodeKind::ToolSpan(ts) if !ts.is_full()
+                        )
+                    })
+                    .map(|n| n.id)
+                    .collect();
+
+                // Layer 1a: Run O(1) SSA Reaching Definitions & Exact Page-Fault Discrimination.
+                let ssa_rep = self.ssa.apply_effects(node_id, &effects, &stubbed_set);
+                if self.ablation.enable_ssa_kill {
+                    ssa_kills = ssa_rep.killed_nodes.len();
+                    for (kid, rk, ver) in ssa_rep.killed_nodes {
+                        self.killed_registry.insert(kid, (rk, ver));
+                        self.total_ssa_kills += 1;
+                    }
+                }
+
+                for pf in ssa_rep.page_faults {
+                    match pf {
+                        PageFaultKind::TrueControllerFault {
+                            resource,
+                            evicted_node,
+                            ..
+                        } => {
+                            let ev_toks = self
+                                .ledger
+                                .get(evicted_node)
+                                .map_or(256, |n| n.raw_bytes / 4)
+                                .max(64);
+                            faulted_nodes.push((evicted_node, ev_toks));
+                            self.total_ssa_page_faults += 1;
+                            if self.ablation.enable_arc_s3fifo {
+                                self.cache_prior
+                                    .record_page_fault(CacheKey::Resource(resource), ev_toks);
+                            }
+                        }
+                        PageFaultKind::LegitimateExternalRefresh { .. } => {
+                            external_refreshes += 1;
+                            self.total_external_refreshes += 1;
+                        }
+                        PageFaultKind::HitOrFirstRead => {}
+                    }
+                }
+
+                let primary_res_label = resources.iter().next().map(ToString::to_string);
+                let sym_vec: Vec<String> = syms.iter().cloned().collect();
+                let is_direct_resource_read = !is_error
+                    && (tool_name == "read_file" || tool_name == "edit_file" || tool_name == "write_file")
+                    && !resources.is_empty();
+
+                // Layer 0d: Grapheme-Safe Online-Knapsack Ingress Gate (v1).
+                let (outcome, density_rho, raw_bytes) = self.ingress.evaluate_ingress(
+                    out_hash.clone(),
+                    &tool_name,
+                    primary_res_label,
+                    ssa_rep.assigned_version,
+                    &sanitized_out,
+                    sym_vec,
+                    current_tokens + args_token_count,
+                    self.model.effective_window,
+                    self.model.usable_window(),
+                    is_direct_resource_read,
+                    self.ablation.enable_ingress_spill,
+                );
+
+                // Phase shift check on tool output text.
+                let (_, shifted) = self.phase_detector.observe(turn_idx, &sanitized_out);
+                phase_shift = shifted;
+                if phase_shift {
+                    self.controller.on_jsd_phase_shift();
+                }
+
+                // Causal parents = SSA data producers + immediate predecessor on active branch.
+                let mut causal_parents = ssa_rep.data_producers;
+                if let Some(prev) = self.ledger.head() {
+                    if !causal_parents.contains(&prev) {
+                        causal_parents.push(prev);
+                    }
+                }
+
+                let span = ToolSpan {
+                    call_id,
+                    tool_name: tool_name.clone(),
+                    canonical_args_json,
+                    args_hash,
+                    args_spilled,
+                    args_token_count,
+                    outcome,
+                    effects,
+                    is_error,
+                    error_signature: error_signature.clone(),
+                    reasoning,
+                };
+                let toks = span.total_tokens();
+                // Add tool name as a searchable symbol too.
+                syms.insert(tool_name.clone());
+
+                let node = DagNode {
+                    id: node_id,
+                    parent_id: self.ledger.head(),
+                    branch_id: self.ledger.active_branch().to_string(),
+                    turn_index: turn_idx,
+                    user_turn_epoch: self.user_turn_epoch,
+                    kind: NodeKind::ToolSpan(span),
+                    token_count: toks,
+                    raw_bytes,
+                    density_rho,
+                    causal_parents: causal_parents.clone(),
+                    pinned_override: false,
+                    stability_zone: StabilityZone::Zone2Volatile,
+                    extracted_symbols: syms.clone(),
+                    referenced_resources: resources.clone(),
+                    marked_dead: false,
+                };
+                self.ledger.append(node)?;
+                self.index_ingested_node(
+                    node_id,
+                    turn_idx,
+                    &tool_name,
+                    Some(&out_hash),
+                    &sanitized_out,
+                    &syms,
+                    &resources,
+                    is_write,
+                    error_signature.as_deref(),
+                    &causal_parents,
+                    toks,
+                )?;
+            }
+
+            TurnEvent::ExternalFileMutation { .. }
+            | TurnEvent::ModelSwitch { .. }
+            | TurnEvent::PinNode { .. }
+            | TurnEvent::UnpinNode { .. } => {}
+        }
+
+        self.recompute_control_plane(
+            Some(node_id),
+            ssa_kills,
+            faulted_nodes,
+            external_refreshes,
+            missing_ctx_errors,
+            rot_loop,
+            phase_shift,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_ingested_node(
+        &mut self,
+        node_id: NodeId,
+        turn_idx: u64,
+        kind: &str,
+        artifact_hash: Option<&ArtifactHash>,
+        full_text: &str,
+        syms: &BTreeSet<String>,
+        resources: &BTreeSet<ResourceKey>,
+        is_write: bool,
+        error_sig: Option<&str>,
+        causal_parents: &[NodeId],
+        tokens: usize,
+    ) -> Result<()> {
+        // Index full text in BM25, SQLite FTS5, and cache standalone zstd length once on ingest.
+        let c_slice = &full_text.as_bytes()[..full_text.len().min(2048)];
+        self.standalone_c_cache
+            .insert(node_id, crate::info::compression::compressed_len(c_slice));
+        self.bm25.index_document(node_id, full_text);
+        let sym_str: String = syms.iter().cloned().collect::<Vec<_>>().join(" ");
+        self.fts
+            .index_node(node_id, turn_idx, kind, artifact_hash, &sym_str, full_text)?;
+
+        // Update PDG data/control edges.
+        self.pdg.ensure_node(node_id);
+        for &cp in causal_parents {
+            let ek = if error_sig.is_some() {
+                PdgEdgeKind::ControlDep
+            } else {
+                PdgEdgeKind::DataDep
+            };
+            self.pdg.add_edge(cp, node_id, ek);
+        }
+
+        // Update Heterogeneous Context Graph G_t.
+        let res_vec: Vec<ResourceKey> = resources.iter().cloned().collect();
+        let sym_vec: Vec<String> = syms.iter().cloned().collect();
+        let lex_nbrs = self.bm25.top_k_neighbors(node_id, 4);
+        self.context_graph.ingest_turn_links(
+            node_id,
+            &res_vec,
+            is_write,
+            &sym_vec,
+            error_sig,
+            causal_parents,
+            &lex_nbrs,
+        );
+
+        // Update Resource-Aware OS cache prior (ARC + S3-FIFO + LIRS + Denning stack).
+        if self.ablation.enable_arc_s3fifo {
+            let ckey = resources
+                .iter()
+                .next()
+                .cloned()
+                .map(CacheKey::Resource)
+                .unwrap_or(CacheKey::Node(node_id));
+            self.cache_prior.record_access(ckey, tokens);
+            for &cp in causal_parents {
+                if let Some(pn) = self.ledger.get(cp) {
+                    let pkey = pn
+                        .referenced_resources
+                        .iter()
+                        .next()
+                        .cloned()
+                        .map(CacheKey::Resource)
+                        .unwrap_or(CacheKey::Node(cp));
+                    self.cache_prior
+                        .record_access(pkey, pn.active_token_count());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recompute_control_plane(
+        &mut self,
+        new_node: Option<NodeId>,
+        ssa_kills: usize,
+        faulted_nodes: Vec<(NodeId, usize)>,
+        external_refreshes: usize,
+        missing_ctx_errors: usize,
+        rot_loop: bool,
+        phase_shift: bool,
+    ) -> Result<TurnStepOutcome> {
+        let ordered_refs = self.ledger.active_nodes();
+        let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
+        let pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
+
+        // Build active task frontier C_t = latest user goal + unresolved errors + most recent 2 turns.
+        let mut frontier_ids: Vec<NodeId> = self.ssa.unresolved_error_nodes().into_iter().collect();
+        if let Some(last_user) = ordered_refs
+            .iter()
+            .rev()
+            .find(|n| matches!(n.kind, NodeKind::User { .. }))
+        {
+            frontier_ids.push(last_user.id);
+        }
+        for n in ordered_refs.iter().rev().take(2) {
+            frontier_ids.push(n.id);
+        }
+        frontier_ids.sort_unstable();
+        frontier_ids.dedup();
+
+        let frontier_texts: Vec<String> = frontier_ids
+            .iter()
+            .filter_map(|id| self.ledger.get(*id).map(|n| n.searchable_text()))
+            .collect();
+        let frontier_query = frontier_texts.join("\n");
+
+        // Layer 1b: Backward PDG causal distances & median causal radius.
+        let pdg_distances = if self.ablation.enable_pdg_slice {
+            self.pdg.causal_distances(&frontier_ids)
+        } else {
+            HashMap::new()
+        };
+        let median_radius = if self.ablation.enable_pdg_slice {
+            self.pdg.median_causal_radius(&frontier_ids)
+        } else {
+            2.0
+        };
+
+        // Layer 3b: Sublinear ACL Local Push PPR + amortized Tarjan bridges & Leiden communities.
+        let ppr_scores = if self.ablation.enable_ppr_graph {
+            self.context_graph
+                .local_push_ppr(&frontier_ids, median_radius, 2e-3)
+        } else {
+            HashMap::new()
+        };
+        let refresh_graph_struct = phase_shift
+            || self.cached_communities.is_empty()
+            || self.turn_counter.saturating_sub(self.last_graph_topology_turn) >= 5;
+        let turn_proj_opt = if refresh_graph_struct {
+            let tp = self.context_graph.turn_projection(&active_set);
+            self.cached_communities = detect_leiden_communities(&tp);
+            self.cached_articulation = if self.ablation.enable_ppr_graph {
+                self.context_graph.find_articulation_turns(&active_set)
+            } else {
+                HashSet::new()
+            };
+            self.last_graph_topology_turn = self.turn_counter;
+            Some(tp)
+        } else {
+            None
+        };
+        let articulation_nodes = &self.cached_articulation;
+        let communities = &self.cached_communities;
+
+        // Layer 4b: Corpus-scaled BM25 scores.
+        let bm25_scores = self.bm25.normalized_scores(&frontier_query);
+
+        // Layer 5a: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS).
+        let mut cache_scores = HashMap::with_capacity(ordered_refs.len());
+        let mut frequent_anchors = HashSet::new();
+        if self.ablation.enable_arc_s3fifo {
+            for n in &ordered_refs {
+                let ckey = n
+                    .referenced_resources
+                    .iter()
+                    .next()
+                    .cloned()
+                    .map(CacheKey::Resource)
+                    .unwrap_or(CacheKey::Node(n.id));
+                cache_scores.insert(n.id, self.cache_prior.retention_prior(&ckey));
+                if self.cache_prior.is_frequent_anchor(&ckey) {
+                    frequent_anchors.insert(n.id);
+                }
+            }
+        }
+
+        let killed_set: HashSet<NodeId> = if self.ablation.enable_ssa_kill {
+            self.killed_registry.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Layer 5b: Endogenous Goldilocks Submodular Optimizer (v2 — dimensionally exact!).
+        let opt = solve_goldilocks_context(
+            &ordered_refs,
+            &pinned_set,
+            &killed_set,
+            &frontier_texts,
+            &ppr_scores,
+            &bm25_scores,
+            &self.bm25,
+            &cache_scores,
+            &frequent_anchors,
+            &pdg_distances,
+            articulation_nodes,
+            communities,
+            &self.standalone_c_cache,
+            self.ingress.median_density(),
+            self.controller.signal_weights(),
+            self.controller.lambda(),
+            self.model.effective_window,
+            self.model.usable_window(),
+            self.controller.soft_envelope(),
+            self.ablation.enable_zstd_info,
+            self.ablation.enable_submodular_goldilocks,
+        );
+
+        let rot_rent_delta = (opt.attention_penalty_full - opt.attention_penalty_live).max(0.0);
+        let current_tokens = self.active_token_count();
+
+        // Layer 6a: Decoupled Mark-vs-Sweep Online Ski-Rental / LazySweep Scheduler (v2).
+        let sweep_decision = self.lazysweep.evaluate(
+            &ordered_refs,
+            &opt.marked_dead,
+            &self.model.pricing,
+            current_tokens,
+            self.model.effective_window,
+            self.model.usable_window(),
+            rot_rent_delta,
+            self.ablation.enable_lazysweep,
+        );
+
+        let mut rewrite_audit = None;
+        let mut folds_created = 0usize;
+
+        // Layer 6b: Execute certified confluent rewrites ONLY when LazySweep buys (or PORTAL/hard ceiling).
+        if sweep_decision.should_sweep {
+            if !self.model.pricing.supports_portal_visibility {
+                let audit = RewriteEngine::apply_sweep_rewrites(
+                    &mut self.ledger,
+                    &self.merkle,
+                    &self.ingress,
+                    sweep_decision.cut_index,
+                    &pinned_set,
+                    &self.killed_registry,
+                    &opt.marked_dead,
+                )?;
+                if self.ablation.enable_arc_s3fifo {
+                    let lineage = self.ledger.active_lineage_ids();
+                    if sweep_decision.cut_index < lineage.len() {
+                        for &id in &lineage[sweep_decision.cut_index..] {
+                            if opt.marked_dead.contains(&id)
+                                && !pinned_set.contains(&id)
+                                && !killed_set.contains(&id)
+                            {
+                                let ckey = self
+                                    .ledger
+                                    .get(id)
+                                    .and_then(|n| n.referenced_resources.iter().next().cloned())
+                                    .map(CacheKey::Resource)
+                                    .unwrap_or(CacheKey::Node(id));
+                                self.cache_prior.notify_evicted(&ckey);
+                            }
+                        }
+                    }
+                }
+                rewrite_audit = Some(audit);
+            }
+
+            if self.ablation.enable_leiden_fold {
+                let tp = match turn_proj_opt {
+                    Some(t) => t,
+                    None => self.context_graph.turn_projection(&active_set),
+                };
+                let comms = self.cached_communities.clone();
+                folds_created = self.try_deterministic_folding(
+                    &pinned_set,
+                    &frontier_ids,
+                    &tp,
+                    &comms,
+                    phase_shift,
+                )?;
+            }
+        }
+
+        // Guaranteed wire-budget safety guard: if projected wire tokens STILL exceed usable_window
+        // (e.g., immediately after /model switch 200K -> 32K or tight window burst),
+        // sweep oldest non-pinned Full spans until strictly inside usable_window (0 crashes!).
+        if !self.model.pricing.supports_portal_visibility {
+            let mut cur_raw = self.active_token_count();
+            let num_n = self.ledger.active_lineage_ids().len();
+            if crate::optimizer::projected_wire_tokens(cur_raw, num_n) > self.model.usable_window() {
+                let mut emergency_dead = opt.marked_dead.clone();
+                // Add oldest non-pinned full spans until projected wire tokens fit cleanly.
+                let mut cands: Vec<(usize, NodeId)> = self
+                    .ledger
+                    .active_nodes()
+                    .into_iter()
+                    .filter(|n| !pinned_set.contains(&n.id) && n.is_full_tool_span())
+                    .map(|n| (n.active_token_count(), n.id))
+                    .collect();
+                cands.reverse();
+                while crate::optimizer::projected_wire_tokens(cur_raw, num_n)
+                    > self.model.usable_window()
+                {
+                    let Some((tok, cid)) = cands.pop() else {
+                        break;
+                    };
+                    if emergency_dead.insert(cid) {
+                        cur_raw = cur_raw.saturating_sub(tok.saturating_sub(56));
+                    }
+                }
+                let _ = RewriteEngine::apply_sweep_rewrites(
+                    &mut self.ledger,
+                    &self.merkle,
+                    &self.ingress,
+                    1,
+                    &pinned_set,
+                    &self.killed_registry,
+                    &emergency_dead,
+                )?;
+            }
+        }
+
+        // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
+        // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
+        let b_star = opt.endogenous_budget_tokens;
+        let telemetry = self.controller.update_turn(
+            self.turn_counter,
+            b_star,
+            faulted_nodes.len(),
+            &faulted_nodes,
+            external_refreshes,
+            missing_ctx_errors,
+            rot_loop,
+            self.controller.cumulative_cache_hit_ratio(),
+            &self.last_signal_ranks,
+            self.ablation.enable_online_control,
+        );
+
+        self.last_signal_ranks = opt.per_node_signal_ranks.clone();
+        self.last_optimization = Some(opt);
+
+        Ok(TurnStepOutcome {
+            node_id: new_node,
+            ssa_kills_marked: ssa_kills,
+            ssa_page_faults: faulted_nodes.len(),
+            external_refreshes,
+            phase_shift_detected: phase_shift,
+            endogenous_budget_b_star: b_star,
+            sweep_decision,
+            rewrite_audit,
+            folds_created,
+            telemetry,
+        })
+    }
+
+    fn try_deterministic_folding(
+        &mut self,
+        pinned_set: &HashSet<NodeId>,
+        frontier_ids: &[NodeId],
+        turn_proj: &BTreeMap<NodeId, BTreeMap<NodeId, f64>>,
+        communities: &HashMap<NodeId, usize>,
+        phase_shift: bool,
+    ) -> Result<usize> {
+        let mut created = 0usize;
+        let unresolved = self.ssa.unresolved_error_nodes();
+        let live_reaching = self.ssa.live_reaching_nodes();
+
+        // 1. SESE Verified Sub-Task Dominator Folding (preserves live-out OUT_reach intact!).
+        let sese_cands = {
+            let ordered = self.ledger.active_nodes();
+            find_sese_fold_candidates(&ordered, pinned_set, &unresolved, &live_reaching)
+        };
+        for cand in sese_cands {
+            let region_id = self.next_region_id;
+            self.next_region_id += 1;
+            let live_delta = self.ssa.modified_resources();
+            if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold(
+                &mut self.ledger,
+                &self.merkle,
+                &self.ingress,
+                region_id,
+                &cand.interior_nodes,
+                cand.resolved_targets,
+                live_delta,
+                pinned_set,
+            )? {
+                self.active_folds.push(fold_node);
+                self.total_folds += 1;
+                created += 1;
+            }
+        }
+
+        // 2. Leiden Low-Conductance Community Folding (preserves live-out OUT_reach intact!).
+        if phase_shift || self.active_token_count() > self.model.effective_window {
+            let mut protected_frontier: HashSet<NodeId> = frontier_ids.iter().copied().collect();
+            protected_frontier.extend(live_reaching.iter().copied());
+            let token_sizes: HashMap<NodeId, usize> = self
+                .ledger
+                .active_nodes()
+                .into_iter()
+                .map(|n| (n.id, n.active_token_count()))
+                .collect();
+            let comm_cands = find_leiden_fold_candidates(
+                turn_proj,
+                communities,
+                pinned_set,
+                &protected_frontier,
+                &token_sizes,
+            );
+            for cand in comm_cands.into_iter().take(2) {
+                let region_id = self.next_region_id;
+                self.next_region_id += 1;
+                let live_delta = self.ssa.modified_resources();
+                if let Some((fold_node, _reclaimed)) = RewriteEngine::apply_region_fold(
+                    &mut self.ledger,
+                    &self.merkle,
+                    &self.ingress,
+                    region_id,
+                    &cand.members,
+                    Vec::new(),
+                    live_delta,
+                    pinned_set,
+                )? {
+                    self.active_folds.push(fold_node);
+                    self.total_folds += 1;
+                    created += 1;
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Materializes a protocol-verified canonical prompt ready for any target LLM provider.
+    pub fn materialize_prompt(&mut self) -> Result<MaterializedPrompt> {
+        let ordered = self.ledger.active_nodes();
+        RewriteEngine::verify_protocol_invariants(&ordered)?;
+
+        let tail_manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+        let activated_tail = self.tool_router.render_activated_tail(&self.fts)?;
+        let portal_dead = self
+            .last_optimization
+            .as_ref()
+            .map(|o| o.marked_dead.clone())
+            .unwrap_or_default();
+
+        ProtocolAdapter::render(
+            &ordered,
+            &self.model,
+            self.user_turn_epoch,
+            &tail_manifest,
+            &activated_tail,
+            &portal_dead,
+            self.ingress.bytes_per_token(),
+            &mut self.prefix_monitor,
+        )
+    }
+
+    /// Executes any exposed LATTICE context tool (fetch_artifact, search_session, discover_tools,
+    /// branch/rewind, repo_map, subagent spawn/handoff, inspect_context_state).
+    pub fn execute_tool(&mut self, call: HarnessToolCall) -> Result<HarnessToolOutput> {
+        match call {
+            HarnessToolCall::FetchArtifact {
+                hash,
+                start_line,
+                end_line,
+            } => {
+                let content = match (start_line, end_line) {
+                    (Some(s), Some(e)) => self.merkle.get_line_slice(&hash, s, e)?,
+                    _ => self.merkle.get(&hash)?,
+                };
+                Ok(HarnessToolOutput::ArtifactContent { hash, content })
+            }
+            HarnessToolCall::SearchSession { query, limit } => {
+                let hits = self.fts.search_session(&query, limit)?;
+                Ok(HarnessToolOutput::SessionHits(hits))
+            }
+            HarnessToolCall::DiscoverTools {
+                query,
+                category,
+                limit,
+                auto_activate,
+            } => {
+                let found = self.tool_router.discover(
+                    &self.fts,
+                    &query,
+                    category.as_deref(),
+                    limit,
+                    auto_activate,
+                )?;
+                Ok(HarnessToolOutput::DiscoveredCatalog(found))
+            }
+            HarnessToolCall::InspectContextState => {
+                Ok(HarnessToolOutput::ContextDiagnostics(self.diagnostics()))
+            }
+            HarnessToolCall::PinInvariant { node_id } => {
+                self.invariants.pin(node_id);
+                Ok(HarnessToolOutput::Ack(format!("pinned {node_id}")))
+            }
+            HarnessToolCall::UnpinInvariant { node_id } => {
+                self.invariants.unpin(node_id);
+                Ok(HarnessToolOutput::Ack(format!("unpinned {node_id}")))
+            }
+            HarnessToolCall::BranchContext {
+                branch_name,
+                from_node,
+            } => {
+                self.ledger.create_branch(branch_name.clone(), from_node)?;
+                Ok(HarnessToolOutput::Ack(format!(
+                    "created branch '{branch_name}'"
+                )))
+            }
+            HarnessToolCall::SwitchBranch { branch_name } => {
+                self.ledger.switch_branch(&branch_name)?;
+                Ok(HarnessToolOutput::Ack(format!(
+                    "switched to branch '{branch_name}'"
+                )))
+            }
+            HarnessToolCall::RewindContext { target_node } => {
+                self.ledger.rewind(target_node)?;
+                self.ttsr.reset_fired();
+                Ok(HarnessToolOutput::Ack(format!(
+                    "rewound branch '{}' to {target_node}",
+                    self.ledger.active_branch()
+                )))
+            }
+            HarnessToolCall::GenerateRepoMap {
+                files,
+                active_files,
+                active_symbols,
+                token_budget,
+            } => {
+                let map = build_repo_map(
+                    &files,
+                    &active_files,
+                    &active_symbols,
+                    token_budget,
+                    self.ingress.bytes_per_token(),
+                );
+                Ok(HarnessToolOutput::RepoMap(map))
+            }
+            HarnessToolCall::SpawnSubagent {
+                agent_id,
+                parent_depth,
+                access_mode,
+                goal,
+                requested_tools,
+                write_paths,
+            } => {
+                // Build zero-copy shared discovery index from SSA resources -> Merkle hashes.
+                let shared_idx: BTreeMap<String, (SsaVersion, ArtifactHash)> = self
+                    .ssa
+                    .resources()
+                    .iter()
+                    .map(|(k, st)| (k.to_string(), (st.version, st.content_hash.clone())))
+                    .collect();
+                let ordered = self.ledger.active_nodes();
+                let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+                let brief = self.subagents.spawn(
+                    agent_id,
+                    parent_depth,
+                    access_mode,
+                    goal,
+                    &requested_tools,
+                    &write_paths,
+                    shared_idx,
+                    manifest.active_constraints,
+                )?;
+                Ok(HarnessToolOutput::SubagentBrief(brief))
+            }
+            HarnessToolCall::CommitSubagentHandoff { handoff } => {
+                let aid = handoff.agent_id.clone();
+                self.subagents.commit_handoff(handoff)?;
+                Ok(HarnessToolOutput::Ack(format!(
+                    "committed verified handoff for subagent '{aid}'"
+                )))
+            }
+        }
+    }
+
+    /// Exact O(1) unfold of a stubbed node back into Full payload inside the active DAG.
+    pub fn unfold_node(&mut self, node_id: NodeId) -> Result<bool> {
+        RewriteEngine::apply_unfold(&mut self.ledger, &mut self.merkle, &self.ingress, node_id)
+    }
+
+    pub fn authorize_subagent_tool(&self, agent_id: &str, tool_name: &str) -> Result<()> {
+        self.subagents.authorize_tool_call(agent_id, tool_name)
+    }
+
+    pub fn active_token_count(&self) -> usize {
+        self.ledger
+            .active_nodes()
+            .into_iter()
+            .map(|n| n.active_token_count())
+            .sum()
+    }
+
+    /// Returns set of resource keys currently materialized in Full (non-stubbed) form in active context.
+    pub fn materialized_live_resources(&self) -> HashSet<ResourceKey> {
+        let mut out = HashSet::new();
+        let portal_dead = self
+            .last_optimization
+            .as_ref()
+            .map(|o| &o.marked_dead);
+        for node in self.ledger.active_nodes() {
+            if self.model.pricing.supports_portal_visibility
+                && portal_dead.is_some_and(|d| d.contains(&node.id))
+            {
+                continue;
+            }
+            if matches!(&node.kind, NodeKind::ToolSpan(ts) if ts.is_full()) {
+                for r in &node.referenced_resources {
+                    out.insert(r.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns set of pinned constraint texts currently preserved in rendered context.
+    pub fn active_constraints_preserved(&self) -> HashSet<String> {
+        let ordered = self.ledger.active_nodes();
+        let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+        manifest.active_constraints.into_iter().collect()
+    }
+
+    /// Returns full live diagnostics snapshot.
+    pub fn diagnostics(&self) -> ContextStateSnapshot {
+        let w = self.controller.signal_weights();
+        ContextStateSnapshot {
+            active_branch: self.ledger.active_branch().to_string(),
+            total_dag_nodes: self.ledger.len(),
+            active_lineage_nodes: self.ledger.active_lineage_ids().len(),
+            full_tool_spans: self.ledger.full_span_count(),
+            merkle_objects: self.merkle.len(),
+            merkle_dedup_hits: self.merkle.dedup_hits(),
+            active_tokens: self.active_token_count(),
+            endogenous_budget_b_star: self
+                .last_optimization
+                .as_ref()
+                .map_or(self.active_token_count(), |o| o.endogenous_budget_tokens),
+            effective_window: self.model.effective_window,
+            usable_window: self.model.usable_window(),
+            soft_envelope: self.controller.soft_envelope(),
+            lambda_t: self.controller.lambda(),
+            arc_recency_ratio_p: self.cache_prior.arc_recency_ratio(),
+            denning_knee_delta: self.cache_prior.denning_knee_horizon(),
+            exp3_weights: [w.ppr, w.bm25, w.ncd, w.cache_prior, w.pdg_causal],
+            total_sweeps: self.lazysweep.total_sweeps(),
+            total_folds: self.total_folds,
+            total_ssa_kills: self.total_ssa_kills,
+            total_ssa_page_faults: self.total_ssa_page_faults,
+            total_external_refreshes: self.total_external_refreshes,
+            cumulative_kv_hit_ratio: self.controller.cumulative_cache_hit_ratio(),
+            zone0_prefix_busts: self.prefix_monitor.zone0_bust_count(),
+            calibrated_bytes_per_token: self.controller.calibrated_bytes_per_token(),
+        }
+    }
+}

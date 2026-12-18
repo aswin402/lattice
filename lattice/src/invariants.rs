@@ -1,0 +1,226 @@
+use crate::compiler::SsaTracker;
+use crate::types::{DagNode, NodeId, NodeKind, SsaVersion};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Structured record of a grounded environment/tool failure preserved in the Failed-Attempts Ledger.
+/// Separates verified negative evidence (retained) from unverified agent hypotheses (evictable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedAttemptRecord {
+    pub node_id: NodeId,
+    pub tool_name: String,
+    pub target: String,
+    pub error_signature: String,
+}
+
+/// Deterministic programmatic tail manifest decoupled from pruned message text.
+/// Eliminates Factory.ai's weakest compression axis (Artifact Trail 2.19/5),
+/// OpenCode #31764 (forgetting loaded rules), and JetBrains +15% optimistic elongation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TailArtifactManifest {
+    pub active_constraints: Vec<String>,
+    pub loaded_rules: BTreeSet<String>,
+    pub read_files: BTreeMap<String, SsaVersion>,
+    pub modified_files: BTreeMap<String, SsaVersion>,
+    pub unresolved_errors: Vec<FailedAttemptRecord>,
+    pub active_subtask_goal: Option<String>,
+}
+
+impl TailArtifactManifest {
+    /// Renders a compact, deterministic, canonical tail anchor string (Manus recitation pattern).
+    pub fn render(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push("[LATTICE_STATE_ANCHOR]".to_string());
+        if let Some(goal) = &self.active_subtask_goal {
+            lines.push(format!("Goal: {goal}"));
+        }
+        if !self.active_constraints.is_empty() {
+            lines.push(format!(
+                "PinnedConstraints({}): {}",
+                self.active_constraints.len(),
+                self.active_constraints.join(" ; ")
+            ));
+        }
+        if !self.loaded_rules.is_empty() {
+            let rules: Vec<&str> = self.loaded_rules.iter().map(String::as_str).collect();
+            lines.push(format!("ActiveRules: {}", rules.join(", ")));
+        }
+        if !self.modified_files.is_empty() {
+            let mods: Vec<String> = self
+                .modified_files
+                .iter()
+                .map(|(k, v)| format!("{k}@{v}"))
+                .collect();
+            lines.push(format!("ModifiedArtifacts: {}", mods.join(", ")));
+        }
+        if !self.read_files.is_empty() {
+            let reads: Vec<String> = self
+                .read_files
+                .iter()
+                .take(16)
+                .map(|(k, v)| format!("{k}@{v}"))
+                .collect();
+            lines.push(format!(
+                "InspectedArtifacts({}): {}",
+                self.read_files.len(),
+                reads.join(", ")
+            ));
+        }
+        if !self.unresolved_errors.is_empty() {
+            let errs: Vec<String> = self
+                .unresolved_errors
+                .iter()
+                .take(6)
+                .map(|e| format!("{}[{}]: {}", e.tool_name, e.target, e.error_signature))
+                .collect();
+            lines.push(format!("FailedAttemptsLedger: {}", errs.join(" | ")));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Layer 2: Formal Logic Invariant Guard.
+/// Computes the non-evictable logical floor S_pin(t) via first-order predicates over execution state
+/// rather than brittle "keep last K turns" rules.
+#[derive(Debug, Default)]
+pub struct InvariantGuard {
+    manual_pins: HashSet<NodeId>,
+    loaded_rules: BTreeSet<String>,
+    in_flight_tools: HashSet<NodeId>,
+}
+
+impl InvariantGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pin(&mut self, id: NodeId) {
+        self.manual_pins.insert(id);
+    }
+
+    pub fn unpin(&mut self, id: NodeId) {
+        self.manual_pins.remove(&id);
+    }
+
+    pub fn mark_rule_loaded(&mut self, rule_id: impl Into<String>) {
+        self.loaded_rules.insert(rule_id.into());
+    }
+
+    pub fn is_rule_loaded(&self, rule_id: &str) -> bool {
+        self.loaded_rules.contains(rule_id)
+    }
+
+    pub fn mark_in_flight(&mut self, id: NodeId) {
+        self.in_flight_tools.insert(id);
+    }
+
+    pub fn clear_in_flight(&mut self, id: NodeId) {
+        self.in_flight_tools.remove(&id);
+    }
+
+    /// Computes exact non-evictable floor S_pin(t):
+    /// SystemRoot U ActiveUserConstraint U UnresolvedError U InFlightTool U LatestUserTurn U ManualPin.
+    /// Note: Unverified agent hypotheses (`is_hypothesis == true`) are explicitly NOT pinned (Error Duality Guard).
+    pub fn compute_pinned_set(
+        &self,
+        ordered_nodes: &[&DagNode],
+        ssa: &SsaTracker,
+    ) -> HashSet<NodeId> {
+        let mut pinned = HashSet::new();
+        let unresolved = ssa.unresolved_error_nodes();
+
+        // Find the most recent user message and the most recent node so the immediate conversational frontier stays pinned.
+        let latest_user_id = ordered_nodes
+            .iter()
+            .rev()
+            .find(|n| matches!(n.kind, NodeKind::User { .. }))
+            .map(|n| n.id);
+        let latest_node_id = ordered_nodes.last().map(|n| n.id);
+
+        for node in ordered_nodes {
+            let is_system = matches!(node.kind, NodeKind::System(_));
+            let is_pinned_constraint = matches!(
+                node.kind,
+                NodeKind::User {
+                    is_pinned_constraint: true,
+                    ..
+                }
+            ) || matches!(
+                &node.kind,
+                NodeKind::User { constraints, .. } if !constraints.is_empty()
+            );
+            let is_unresolved_err = unresolved.contains(&node.id);
+            let is_in_flight = self.in_flight_tools.contains(&node.id);
+            let is_manual = self.manual_pins.contains(&node.id) || node.pinned_override;
+            let is_latest_user = latest_user_id == Some(node.id);
+            let is_latest_node = latest_node_id == Some(node.id);
+
+            // Uncommitted session write nodes stay pinned ONLY while they remain the latest live version (not killed!).
+            let is_live_write = matches!(&node.kind, NodeKind::ToolSpan(ts) if !ssa.is_killed(node.id)
+                && ts.effects.iter().any(|e| matches!(e, crate::types::ToolEffect::Write { .. })));
+
+            if is_system
+                || is_pinned_constraint
+                || is_unresolved_err
+                || is_in_flight
+                || is_manual
+                || is_latest_user
+                || is_latest_node
+                || is_live_write
+            {
+                pinned.insert(node.id);
+            }
+        }
+        pinned
+    }
+
+    /// Builds the deterministic Tail Artifact & Failed-Attempts Manifest from live state.
+    pub fn build_tail_manifest(
+        &self,
+        ordered_nodes: &[&DagNode],
+        ssa: &SsaTracker,
+    ) -> TailArtifactManifest {
+        let mut manifest = TailArtifactManifest {
+            loaded_rules: self.loaded_rules.clone(),
+            read_files: ssa.read_resources(),
+            modified_files: ssa.modified_resources(),
+            ..Default::default()
+        };
+
+        for node in ordered_nodes {
+            if let NodeKind::User {
+                text, constraints, ..
+            } = &node.kind
+            {
+                manifest.active_subtask_goal =
+                    Some(text.lines().next().unwrap_or("").chars().take(120).collect());
+                for c in constraints {
+                    if !manifest.active_constraints.contains(c) {
+                        manifest.active_constraints.push(c.clone());
+                    }
+                }
+            }
+        }
+
+        // Populate Failed-Attempts Ledger strictly from unresolved environment/tool errors.
+        for (target, entries) in ssa.unresolved_test_failures() {
+            for (nid, sig) in entries {
+                let tool_name = ordered_nodes
+                    .iter()
+                    .find(|n| n.id == *nid)
+                    .and_then(|n| match &n.kind {
+                        NodeKind::ToolSpan(ts) => Some(ts.tool_name.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                manifest.unresolved_errors.push(FailedAttemptRecord {
+                    node_id: *nid,
+                    tool_name,
+                    target: target.clone(),
+                    error_signature: sig.clone(),
+                });
+            }
+        }
+        manifest
+    }
+}

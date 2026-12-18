@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LATTICE Logo">
+  <defs>
+    <linearGradient id="lattice-grad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="core-fill" x1="48" y1="48" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.12"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Minimal dark squircle container (high contrast on both light & dark GitHub themes) -->
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#0B1120" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Outer algebraic lattice diamond (Top supremum -> Working set -> Bottom infimum) -->
+  <polygon points="64,22 102,64 64,106 26,64" fill="none" stroke="url(#lattice-grad)" stroke-width="3.5" stroke-linejoin="round"/>
+
+  <!-- Inner Goldilocks equilibrium diamond (optimal bounded context S_t*) -->
+  <polygon points="64,42 84,64 64,86 44,64" fill="url(#core-fill)" stroke="#E2E8F0" stroke-width="2.2" stroke-linejoin="round"/>
+
+  <!-- Directed lattice cross-struts (DAG partial order & SSA dataflow links) -->
+  <line x1="64" y1="22" x2="64" y2="42" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="64" y1="86" x2="64" y2="106" stroke="#A855F7" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="26" y1="64" x2="44" y2="64" stroke="#6366F1" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="84" y1="64" x2="102" y2="64" stroke="#6366F1" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Lattice vertices: immutable root, active working frontier, Merkle anchor, equilibrium center -->
+  <circle cx="64" cy="22" r="4.5" fill="#38BDF8"/>
+  <circle cx="102" cy="64" r="4.5" fill="#818CF8"/>
+  <circle cx="26" cy="64" r="4.5" fill="#38BDF8"/>
+  <circle cx="64" cy="106" r="4.5" fill="#A855F7"/>
+  <circle cx="64" cy="64" r="5" fill="#F8FAFC"/>
+</svg>

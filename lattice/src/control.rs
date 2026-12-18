@@ -1,0 +1,252 @@
+use crate::optimizer::SignalWeights;
+use crate::types::{ApiUsageReport, ArtifactHash, NodeId};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+
+/// Strictly deterministic zero-LLM telemetry vector y_t observed on every turn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnTelemetry {
+    pub turn_index: u64,
+    /// True SSA controller page faults on this turn (0 or count).
+    pub ssa_page_faults: usize,
+    /// Legitimate external refreshes (distinguished from controller faults!).
+    pub external_refreshes: usize,
+    /// Missing-context tool error count on this turn.
+    pub missing_context_errors: usize,
+    /// Deterministic state-hash rot-loop indicator (0 or 1).
+    pub rot_loop_detected: bool,
+    /// Effective attention envelope utilization u_t = L(S_t) / L_eff.
+    pub effective_utilization: f64,
+    /// Live KV-cache prefix hit ratio h_t in [0, 1].
+    pub kv_cache_hit_ratio: f64,
+    /// Current dual shadow price lambda_t.
+    pub lambda_t: f64,
+    /// Current AIMD soft working-set envelope (tokens).
+    pub soft_envelope_tokens: usize,
+    /// Current calibrated bytes/token ratio.
+    pub calibrated_bytes_per_token: f64,
+}
+
+/// Layer 7: Closed-Loop Zero-LLM Online Control Engine.
+///
+/// Unifies:
+/// 1. Primal-Dual Online Mirror Descent on shadow price lambda_t (O(sqrt(T)) regret, AdaGrad eta_t=1/sqrt(t))
+/// 2. TCP-style AIMD soft working-set envelope regulation (Chiu & Jain 1989)
+/// 3. EXP3 / Hedge online learning over signal weights w_t (O(sqrt(T M ln M)) regret, Auer et al. 2002)
+/// 4. Deterministic state-hash rot-loop detector (zero LLM needed to catch retry/edit cycles!)
+/// 5. Live provider `usage.input_tokens` ratio calibrator (eliminates 10-20% client token drift)
+#[derive(Debug, Clone)]
+pub struct OnlineController {
+    step: u64,
+    /// Dual token shadow price lambda_t > 0.
+    lambda: f64,
+    /// AIMD soft envelope target in tokens (anchored around L_eff).
+    soft_envelope: usize,
+    effective_window: usize,
+    usable_window: usize,
+    /// EXP3 / Hedge raw weights over 5 signals: [PPR, BM25, NCD, ARC/S3/LIRS, PDG].
+    exp3_weights: [f64; 5],
+    /// Recent tool/error signatures for deterministic rot-loop detection.
+    recent_action_hashes: VecDeque<(String, ArtifactHash, Option<String>)>,
+    /// Live calibrated bytes/token ratio anchored to real API `usage.input_tokens`.
+    calibrated_bpt: f64,
+    /// Running cache hit/total counters for live prefix-stability telemetry.
+    total_prompt_tokens_sent: u64,
+    total_cache_read_tokens: u64,
+    /// Historical telemetry log.
+    history: Vec<TurnTelemetry>,
+}
+
+impl OnlineController {
+    pub fn new(effective_window: usize, usable_window: usize) -> Self {
+        Self {
+            step: 0,
+            lambda: 0.45,
+            soft_envelope: effective_window,
+            effective_window: effective_window.max(2048),
+            usable_window: usable_window.max(4096),
+            exp3_weights: [0.25, 0.25, 0.15, 0.20, 0.15],
+            recent_action_hashes: VecDeque::with_capacity(24),
+            calibrated_bpt: 3.6,
+            total_prompt_tokens_sent: 0,
+            total_cache_read_tokens: 0,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn lambda(&self) -> f64 {
+        self.lambda
+    }
+
+    pub fn soft_envelope(&self) -> usize {
+        self.soft_envelope
+    }
+
+    pub fn calibrated_bytes_per_token(&self) -> f64 {
+        self.calibrated_bpt
+    }
+
+    pub fn signal_weights(&self) -> SignalWeights {
+        let sum: f64 = self.exp3_weights.iter().sum::<f64>().max(1e-9);
+        SignalWeights {
+            ppr: self.exp3_weights[0] / sum,
+            bm25: self.exp3_weights[1] / sum,
+            ncd: self.exp3_weights[2] / sum,
+            cache_prior: self.exp3_weights[3] / sum,
+            pdg_causal: self.exp3_weights[4] / sum,
+        }
+    }
+
+    pub fn history(&self) -> &[TurnTelemetry] {
+        &self.history
+    }
+
+    pub fn cumulative_cache_hit_ratio(&self) -> f64 {
+        if self.total_prompt_tokens_sent == 0 {
+            1.0
+        } else {
+            (self.total_cache_read_tokens as f64 / self.total_prompt_tokens_sent as f64)
+                .clamp(0.0, 1.0)
+        }
+    }
+
+    /// Re-anchors limits atomically on `/model` switch (eliminates Hermes #23767 & #17013).
+    pub fn on_model_switch(&mut self, new_effective_window: usize, new_usable_window: usize) {
+        self.effective_window = new_effective_window.max(2048);
+        self.usable_window = new_usable_window.max(4096);
+        self.soft_envelope = self.effective_window.min(self.usable_window);
+        // Gently re-center shadow price without forgetting learned signal weights.
+        self.lambda = 0.45;
+    }
+
+    /// Calibrates client bytes/token estimator against authoritative API `usage` feedback.
+    pub fn ingest_api_usage(&mut self, sent_bytes: usize, usage: ApiUsageReport) {
+        let total_in = usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens;
+        if total_in > 0 {
+            self.total_prompt_tokens_sent += total_in as u64;
+            self.total_cache_read_tokens += usage.cache_read_tokens as u64;
+            if sent_bytes > 200 {
+                let observed_bpt = (sent_bytes as f64 / total_in as f64).clamp(1.5, 8.0);
+                // Unbiased EMA anchor against authoritative provider usage (safety margin lives once in usable_window!).
+                self.calibrated_bpt =
+                    (0.80 * self.calibrated_bpt + 0.20 * observed_bpt).clamp(1.8, 6.5);
+            }
+        }
+    }
+
+    /// Deterministic rot-loop check: detects if agent repeats identical failed tool call/args
+    /// within the recent action window (zero LLM required!).
+    pub fn check_action_rot_loop(
+        &mut self,
+        tool_name: &str,
+        args_hash: &ArtifactHash,
+        error_sig: Option<&str>,
+    ) -> bool {
+        let sig_owned = error_sig.map(str::to_string);
+        let repeat_count = self
+            .recent_action_hashes
+            .iter()
+            .filter(|(t, h, e)| t == tool_name && h == args_hash && (e.is_some() || *e == sig_owned))
+            .count();
+        self.recent_action_hashes
+            .push_back((tool_name.to_string(), args_hash.clone(), sig_owned));
+        if self.recent_action_hashes.len() > 20 {
+            self.recent_action_hashes.pop_front();
+        }
+        repeat_count >= 1
+    }
+
+    /// Resets/discounts EXP3 weights partially toward uniform upon a verified JSD task phase shift,
+    /// handling piecewise-stationary multi-task sessions cleanly.
+    pub fn on_jsd_phase_shift(&mut self) {
+        let uniform = 0.20;
+        for w in &mut self.exp3_weights {
+            *w = 0.65 * (*w) + 0.35 * uniform;
+        }
+    }
+
+    /// Executes one full closed-loop online update step from deterministic turn telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_turn(
+        &mut self,
+        turn_index: u64,
+        active_tokens: usize,
+        ssa_page_faults: usize,
+        faulted_nodes: &[(NodeId, usize)],
+        external_refreshes: usize,
+        missing_context_errors: usize,
+        rot_loop_detected: bool,
+        kv_cache_hit_ratio: f64,
+        last_signal_ranks: &HashMap<NodeId, [f64; 5]>,
+        enable_online_control: bool,
+    ) -> TurnTelemetry {
+        self.step += 1;
+        let utilization = active_tokens as f64 / self.effective_window.max(1) as f64;
+
+        if enable_online_control {
+            // 1. Primal-Dual Online Mirror Descent on lambda_t (eta_t = 1 / sqrt(t)).
+            let eta_t = 0.35 / (self.step as f64).sqrt();
+            let psi_rot = (utilization - 0.85).max(0.0) * 1.4
+                + if rot_loop_detected { 0.85 } else { 0.0 };
+            let psi_fault = (ssa_page_faults as f64) * 0.90 + (missing_context_errors as f64) * 0.65;
+            let exponent = (eta_t * (psi_rot - psi_fault)).clamp(-0.6, 0.6);
+            self.lambda = (self.lambda * exponent.exp()).clamp(0.04, 6.0);
+
+            // 2. TCP-style AIMD Soft Envelope Control (Chiu & Jain 1989).
+            if !faulted_nodes.is_empty() {
+                let add_toks: usize = faulted_nodes.iter().map(|(_, w)| *w).sum();
+                self.soft_envelope = (self.soft_envelope + add_toks.max(1024))
+                    .min((self.usable_window * 4) / 5)
+                    .max(self.effective_window / 2);
+            } else if rot_loop_detected {
+                // Multiplicative contraction clears distracting bloat rapidly back to high-SNR band!
+                self.soft_envelope = (self.soft_envelope / 2).max(self.effective_window / 2);
+            } else if utilization < 0.65 && self.soft_envelope > self.effective_window {
+                // Gentle mean reversion back toward calibrated effective window when faults cease.
+                self.soft_envelope = self
+                    .soft_envelope
+                    .saturating_sub((self.soft_envelope - self.effective_window) / 16)
+                    .max(self.effective_window);
+            }
+
+            // 3. EXP3 / Hedge online learning on signal weights w_t when page faults occur.
+            if !faulted_nodes.is_empty() {
+                let m = 5.0_f64;
+                let gamma_t = ((m * m.ln()) / ((std::f64::consts::E - 1.0) * self.step as f64))
+                    .sqrt()
+                    .clamp(0.02, 0.25);
+                let eta_w = gamma_t / m;
+
+                for (fault_id, _) in faulted_nodes {
+                    if let Some(ranks) = last_signal_ranks.get(fault_id) {
+                        for (w_slot, &rank_val) in self.exp3_weights.iter_mut().zip(ranks.iter()) {
+                            // Loss = 1 - rank_norm_m(u): signals that scored the needed node poorly incur higher loss!
+                            let loss = (1.0 - rank_val).clamp(0.0, 1.0);
+                            *w_slot *= (-eta_w * loss).exp();
+                        }
+                    }
+                }
+                // Mix exploration floor and renormalize.
+                let sum: f64 = self.exp3_weights.iter().sum::<f64>().max(1e-9);
+                for w in &mut self.exp3_weights {
+                    *w = ((1.0 - gamma_t) * (*w / sum) + gamma_t / m).max(0.02);
+                }
+            }
+        }
+
+        let telem = TurnTelemetry {
+            turn_index,
+            ssa_page_faults,
+            external_refreshes,
+            missing_context_errors,
+            rot_loop_detected,
+            effective_utilization: utilization,
+            kv_cache_hit_ratio,
+            lambda_t: self.lambda,
+            soft_envelope_tokens: self.soft_envelope,
+            calibrated_bytes_per_token: self.calibrated_bpt,
+        };
+        self.history.push(telem.clone());
+        telem
+    }
+}

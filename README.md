@@ -1,0 +1,342 @@
+<!-- Improved compatibility of back to top link: See: https://github.com/othneildrew/Best-README-Template/pull/73 -->
+<a id="readme-top"></a>
+
+<!-- PROJECT SHIELDS -->
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![MIT License][license-shield]][license-url]
+[![Version][version-shield]][changelog-url]
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <a href="https://github.com/aswin402/lattice">
+    <img src="assets/logo.svg" alt="LATTICE Logo" width="96" height="96">
+  </a>
+
+  <h3 align="center">LATTICE</h3>
+
+  <p align="center">
+    <strong>Liveness-Aware, Theory-Tuned, Invariant-Certified Context Engine</strong><br />
+    A universal, zero-separate-LLM, non-hardcoded mathematical context management architecture, tool suite, and benchmark arena for AI agent harnesses — built in Rust.
+    <br />
+    <a href="docs/README.md"><strong>Explore the docs »</strong></a>
+    <br />
+    <br />
+    <a href="docs/benchmarks.md">View Benchmarks</a>
+    &middot;
+    <a href="https://github.com/aswin402/lattice/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/aswin402/lattice/issues/new?labels=enhancement">Request Feature</a>
+    &middot;
+    <a href="CHANGELOG.md">Changelog (v0.0.1)</a>
+  </p>
+</div>
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#why-lattice">Why LATTICE?</a></li>
+        <li><a href="#architecture-at-a-glance">Architecture at a Glance</a></li>
+        <li><a href="#benchmark-highlights">Benchmark Highlights</a></li>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#cli--justfile-workflows">CLI &amp; Justfile Workflows</a></li>
+        <li><a href="#rust-sdk-example">Rust SDK Example</a></li>
+      </ul>
+    </li>
+    <li><a href="#documentation--research-library">Documentation &amp; Research Library</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
+
+<!-- ABOUT THE PROJECT -->
+## About The Project
+
+<div align="center">
+  <img src="assets/banner.svg" alt="LATTICE Banner" width="720" />
+</div>
+
+<br />
+
+Modern AI coding and research agent harnesses suffer from an inverted-U failure curve:
+* **Too much context (Context Rot):** Empirical studies (*NoLiMa*, *RULER*, *Chroma Context Rot*, *Du et al. EMNLP 2025*) prove that effective reasoning degrades sharply far below advertised 128K–2M windows, while uncached history bloat explodes API spend (~100:1 input:output token ratios).
+* **Too little context (Information Starvation & The Complexity Trap):** Naive sliding windows and lossy auxiliary LLM summarization erase file paths/line numbers, trigger redundant tool re-reads, break KV prefix caches, and elongate agent trajectories by ~15% (*JetBrains Research, NeurIPS 2025*).
+
+### Why LATTICE?
+
+Synthesized from a deep verified audit of **9 agent harnesses** (Claude Code, OpenAI Codex, DeepSeek Harness, OpenCode, Charmbracelet Crush, Pi & Oh My Pi, Nous Hermes Agent, Prime Intellect Prime Agent/RLM, and the Mercury ecosystem) and **41 academic papers**, **LATTICE** solves context management from first principles:
+
+* **Zero Separate LLM / SLM:** No summarizer LLM, judge SLM, or mandatory neural reranker in the control loop — runs in **~6–11 ms on CPU** with **zero `.unwrap()` / `.expect()`** in production code.
+* **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"truncate at 2,000 chars"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, recency/frequency mix $p_t$, graph restart $\alpha_t$, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, provider pricing, and closed-loop telemetry.
+* **Prefix-Cache Optimal:** Decouples logical marking from physical prefix sweeping using **Online Ski-Rental (`LazySweep`)** + native **PORTAL** visibility-mask pass-through.
+* **Formally Lossless & Crash-Proof:** Content-addressed SHA-256 Merkle storage ($H(\mathcal{H}_t \mid \mathcal{D}_t, \mathcal{M}) = 0$), session-typed atomic `ToolSpan` nodes, and confluent algebraic rewrites eliminate HTTP 400 crashes, compaction loops, and irreversible amnesia by construction.
+* **Batteries-Included Harness Suite:** 12 exposed agent context tools, SQLite FTS5 zero-embedding cold recall, zero-baseline progressive BM25 tool/skill routing, TTSR stream rules, Aider-style PageRank Repo Map, git-like immutable DAG branching, physically isolated subagents, and 6 provider protocol adapters (Anthropic, OpenAI Responses/Chat, DeepSeek-V3.2, PORTAL, Generic).
+
+### Architecture at a Glance
+
+```mermaid
+flowchart LR
+    E["Turn / Tool Event"] --> L0["L0: Merkle Store + DAG + Grapheme Ingress"]
+    L0 --> L1["L1: Compiler SSA / PDG / Dominators"]
+    L0 --> L4["L4: zstd Density & Prefix-Dict + BM25 + JSD"]
+    L1 --> L2["L2: Logical Pinning S_pin + Tail Manifest"]
+    L1 --> L3["L3: Heterogeneous Graph + ACL PPR + Leiden"]
+    L2 --> L5["L5: Goldilocks Submodular Solver + ARC/S3-FIFO/LIRS"]
+    L3 --> L5
+    L4 --> L5
+    L5 --> L6["L6: LazySweep Ski-Rental + Certified Rewrites"]
+    L6 --> A["Provider Adapters + Prefix SHA-256 Telemetry"]
+    A --> L7["L7: Mirror Descent + AIMD + EXP3 Online Control"]
+    L7 --> L5
+```
+
+### Benchmark Highlights
+
+Evaluated across **7 multi-turn & adversarial workloads (`W1`–`W7`)** against **6 reference baselines** (`just bench`):
+
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | Total Cost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **LATTICE v0.0.1 (Full)** | **87.4** | **96.4%** | **3.1%** | **0.95** | **$8.98** | **58.1%** | **27,184** | **100%** | **0** |
+| `B4:PureLRU` | 78.1 | 80.2% | 25.7% | 0.52 | $13.90 | 28.5% | 19,116 | 100% | 0 |
+| `B2:Fixed80%` | 74.8 | 96.7% | 1.4% | 2.18 | $9.46 | 64.4% | 49,554 | 63% | 1 |
+| `B3:ObsMask(M=10)` | 71.4 | 88.8% | 1.4% | 1.33 | $24.79 | 13.9% | 41,920 | 100% | 8 |
+| `B5:LossyLLMSum` | 63.8 | 82.5% | 15.4% | 0.70 | $20.26 | 48.5% | 25,619 | 36% | 2 |
+| `B1:SlidingWin(10)` | 57.1 | 88.8% | 1.4% | 1.32 | $25.10 | 10.3% | 41,462 | 23% | 8 |
+| `B0:KeepAll` | 43.0 | 97.3% | 0.0% | 3.12 | $18.42 | 67.4% | 97,257 | 100% | 89 |
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Built With
+
+* [![Rust][Rust-badge]][Rust-url]
+* [![Forge][Forge-badge]][Forge-url]
+* [![Just][Just-badge]][Just-url]
+* [![SQLite FTS5][SQLite-badge]][SQLite-url]
+* [![Zstandard][Zstd-badge]][Zstd-url]
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- GETTING STARTED -->
+## Getting Started
+
+All workspace builds, tests, lints, and benchmarks use **`forge`** and **`just`**.
+
+### Prerequisites
+
+* **Rust** (`rustc` 1.75+, tested on 1.99)
+* **Forge** (`forge` build tool)
+* **Just** (`just` command runner)
+* A C compiler (`cc` / `gcc` / `clang`) for bundled `zstd` and `SQLite + FTS5`
+
+```sh
+forge --version && just --version
+```
+
+### Installation
+
+1. Clone the repository
+   ```sh
+   git clone https://github.com/aswin402/lattice.git
+   cd lattice
+   ```
+2. Build the optimized release binary via `just` + `forge`
+   ```sh
+   just release
+   ```
+3. Run the full verification gate (zero-unwrap check, strict Clippy `-D warnings`, integration tests, release build)
+   ```sh
+   just ci
+   ```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE EXAMPLES -->
+## Usage
+
+### CLI & Justfile Workflows
+
+```sh
+# List every available recipe
+just
+
+# Run the 7-workload x 7-strategy benchmark arena (LATTICE vs 6 baselines)
+just bench
+
+# Run the 10-variant controlled scientific ablation study
+just ablate
+
+# Run the W6 adversarial bug & protocol torture suite (A1-E3)
+just stress
+
+# Exercise all 12 context tools, TTSR, RepoMap, DAG branching & subagent isolation
+just demo
+
+# Run parallel isolated tests with Forge fast runner
+just test-fast
+```
+
+### Rust SDK Example
+
+```rust
+use lattice::{AblationConfig, HarnessToolCall, LatticeEngine, ModelSpec, ResourceKey, ToolEffect, TurnEvent};
+use lattice::store::MerkleStore;
+use serde_json::json;
+
+let mut engine = LatticeEngine::new(
+    "You are an autonomous systems engineer.",
+    ModelSpec::anthropic_200k(),
+    AblationConfig::default(),
+)?;
+
+engine.ingest(TurnEvent::UserMessage {
+    text: "Refactor src/auth.rs without breaking TokenV2.".into(),
+    constraints: vec!["Preserve TokenV2 wire compatibility".into()],
+    pin: true,
+})?;
+
+let code = "pub fn verify(raw: &[u8]) -> bool { !raw.is_empty() }";
+let hash = MerkleStore::hash_bytes(code.as_bytes());
+engine.ingest(TurnEvent::ToolExecution {
+    call_id: "call_1".into(),
+    tool_name: "read_file".into(),
+    args_json: json!({ "path": "src/auth.rs" }),
+    raw_output: code.into(),
+    effects: vec![ToolEffect::Read {
+        key: ResourceKey::file("src/auth.rs"),
+        content_hash: hash.clone(),
+    }],
+    is_error: false,
+    error_signature: None,
+    reasoning: None,
+})?;
+
+// Emit a protocol-verified, KV-cache-friendly prompt
+let prompt = engine.materialize_prompt()?;
+
+// Lossless O(1) Merkle artifact recovery on demand
+let _artifact = engine.execute_tool(HarnessToolCall::FetchArtifact {
+    hash,
+    start_line: Some(1),
+    end_line: Some(10),
+})?;
+```
+
+_For complete SDK guides, provider adapter details, and mathematical proofs, see the [Documentation](docs/README.md)._
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- DOCUMENTATION & RESEARCH LIBRARY -->
+## Documentation & Research Library
+
+* **Documentation Hub:** [`docs/README.md`](docs/README.md)
+  * [Getting Started](docs/getting-started.md) · [Architecture](docs/architecture.md) · [Math Foundations](docs/math-foundations.md) · [Tools & Adapters](docs/tools-and-adapters.md) · [Benchmarks](docs/benchmarks.md)
+* **Architecture & Empirical Reports:** [`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md) · [`ITERATION_REPORT.md`](ITERATION_REPORT.md) · [`CHANGELOG.md`](CHANGELOG.md)
+* **Verified Research Dossiers (`research/`):**
+  * [Master Synthesis & Bug Matrix](research/00_MASTER_SYNTHESIS_AND_BUG_MATRIX.md)
+  * [Claude Code, Codex & DeepSeek](research/01_frontier_cli_harnesses.md) · [OpenCode, Crush & Oh My Pi](research/02_oss_agents_opencode_crush_ohmypi.md) · [Hermes, Prime Agent & Mercury](research/03_hermes_prime_mercury.md)
+  * [Ecosystem & Blogs](research/04_ecosystem_and_blogs.md) · [Papers, Benchmarks & Bugs](research/05_papers_benchmarks_bugs.md) · [Math & Algorithms Theory](research/06_math_algorithms_universal_theory.md)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ROADMAP -->
+## Roadmap
+
+- [x] Deep cross-harness technical research across 9 agent harnesses & 41 papers (`research/`)
+- [x] Core 7-layer zero-LLM mathematical engine in Rust (`v0.0.1`)
+- [x] 12 exposed agent context tools, progressive BM25 tool/skill router, TTSR, RepoMap & subagent isolation
+- [x] Universal provider protocol adapters (Anthropic, OpenAI, DeepSeek-V3.2, PORTAL, Generic)
+- [x] 7-workload × 6-baseline × 9-metric benchmark arena & controlled `v0 → v5` iterations
+- [ ] Drop-in MCP server & HTTP reverse-proxy sidecar for existing coding agents
+- [ ] Optional `PyO3` Python bindings & C-ABI FFI bindings
+- [ ] Optional `tree-sitter` feature flag for full AST-node SSA intervals
+- [ ] Live SWE-bench / Terminal-Bench end-to-end harness evaluation suite
+
+See the [open issues](https://github.com/aswin402/lattice/issues) for proposed features and known issues.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+Contributions are warmly welcomed! If you have an algorithmic improvement, new benchmark workload, or provider adapter:
+
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feature/amazing-improvement`)
+3. Run the verification gate (`just ci && just bench`)
+4. Commit your Changes (`git commit -m 'feat: add amazing improvement'`)
+5. Push to the Branch (`git push origin feature/amazing-improvement`)
+6. Open a Pull Request
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LICENSE -->
+## License
+
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTACT -->
+## Contact
+
+**aswin402** — [GitHub Profile](https://github.com/aswin402) — `aswinvishal402@gmail.com`
+
+Project Link: [https://github.com/aswin402/lattice](https://github.com/aswin402/lattice)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ACKNOWLEDGMENTS -->
+## Acknowledgments
+
+LATTICE builds on foundational ideas from open-source harnesses and research literature:
+
+* **Agent Harnesses & Engineering:** Anthropic Claude Code, OpenAI Codex, DeepSeek-V3.2, OpenCode (`opencode-dcp`/Sleev), Charmbracelet Crush, Pi & Oh My Pi (`oh-my-pi`), Nous Research Hermes Agent, Prime Intellect Prime Agent (RLM), Manus, Aider, OpenHands, Letta/MemGPT, Factory.ai, and Sourcegraph Amp.
+* **Algorithms & Theory:** Kildall (1973), Weiser (1981), Cytron et al. (1991), Cooper–Harvey–Kennedy (2001), Andersen–Chung–Lang (FOCS 2006), Traag et al. Leiden (2019), Cilibrasi & Vitányi NCD (2005), Megiddo & Modha ARC (FAST 2003), Jiang & Zhang LIRS (2002), Yang et al. S3-FIFO (SOSP 2023), Leskovec et al. CELF (KDD 2007), Harshaw et al. Distorted Greedy (ICML 2019), Karlin et al. Ski-Rental (1994), Lindenbauer et al. *The Complexity Trap* (NeurIPS 2025), Santoni *CMV* (2026), Jia et al. *LazySweep* (2026), and Qi et al. *PORTAL* (2026).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[contributors-shield]: https://img.shields.io/github/contributors/aswin402/lattice.svg?style=for-the-badge
+[contributors-url]: https://github.com/aswin402/lattice/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/aswin402/lattice.svg?style=for-the-badge
+[forks-url]: https://github.com/aswin402/lattice/network/members
+[stars-shield]: https://img.shields.io/github/stars/aswin402/lattice.svg?style=for-the-badge
+[stars-url]: https://github.com/aswin402/lattice/stargazers
+[issues-shield]: https://img.shields.io/github/issues/aswin402/lattice.svg?style=for-the-badge
+[issues-url]: https://github.com/aswin402/lattice/issues
+[license-shield]: https://img.shields.io/github/license/aswin402/lattice.svg?style=for-the-badge
+[license-url]: https://github.com/aswin402/lattice/blob/main/LICENSE
+[version-shield]: https://img.shields.io/badge/version-0.0.1-38BDF8.svg?style=for-the-badge
+[changelog-url]: https://github.com/aswin402/lattice/blob/main/CHANGELOG.md
+[Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
+[Rust-url]: https://www.rust-lang.org/
+[Forge-badge]: https://img.shields.io/badge/Forge-Build%20System-6366F1?style=for-the-badge
+[Forge-url]: https://github.com/aswin402/lattice/blob/main/justfile
+[Just-badge]: https://img.shields.io/badge/Just-Task%20Runner-0EA5E9?style=for-the-badge
+[Just-url]: https://just.systems/
+[SQLite-badge]: https://img.shields.io/badge/SQLite%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white
+[SQLite-url]: https://www.sqlite.org/fts5.html
+[Zstd-badge]: https://img.shields.io/badge/Zstandard-RFC%208878-A855F7?style=for-the-badge
+[Zstd-url]: https://facebook.github.io/zstd/

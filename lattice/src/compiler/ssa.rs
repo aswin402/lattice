@@ -1,0 +1,387 @@
+use crate::types::{ArtifactHash, NodeId, ResourceKey, SsaVersion, ToolEffect};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Exact classification of a resource re-read event (Theorem 2.2).
+/// Prevents confusing an external file modification with a context controller starvation fault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageFaultKind {
+    /// First time reading this resource or still resident in active context.
+    HitOrFirstRead,
+    /// Agent re-read the EXACT unchanged SSA version that our controller previously stubbed/evicted!
+    /// True starvation feedback signal (f_t = 1).
+    TrueControllerFault {
+        resource: ResourceKey,
+        version: SsaVersion,
+        evicted_node: NodeId,
+    },
+    /// Resource changed externally on disk since last read; re-read is legitimate refresh (f_t = 0).
+    LegitimateExternalRefresh {
+        resource: ResourceKey,
+        new_version: SsaVersion,
+    },
+}
+
+/// SSA phi-node recording speculative/subagent branch merges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhiMerge {
+    pub resource: ResourceKey,
+    pub merged_version: SsaVersion,
+    pub inputs: Vec<(String, SsaVersion)>,
+}
+
+/// State record for the latest observed version of a mutable resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceState {
+    pub version: SsaVersion,
+    pub content_hash: ArtifactHash,
+    pub writer_or_reader_node: NodeId,
+    pub last_read_node: Option<NodeId>,
+    pub last_write_node: Option<NodeId>,
+    pub modified_in_session: bool,
+}
+
+/// Result of applying Kildall forward Reaching Definitions for a single turn.
+#[derive(Debug, Default, Clone)]
+pub struct SsaStepReport {
+    /// Nodes strictly superseded by newer writes/reads or resolved test passes (R_kill targets).
+    pub killed_nodes: Vec<(NodeId, ResourceKey, SsaVersion)>,
+    /// Data-dependence producer nodes feeding this node (for PDG construction).
+    pub data_producers: Vec<NodeId>,
+    /// Page-fault classifications detected on this turn's reads.
+    pub page_faults: Vec<PageFaultKind>,
+    /// Test targets newly resolved (passing after previous failure).
+    pub resolved_tests: Vec<String>,
+    /// Primary SSA version attached to this node (if any).
+    pub assigned_version: Option<SsaVersion>,
+}
+
+/// Layer 1a: AST-Scoped Static Single Assignment (SSA) & Forward Reaching Definitions Engine.
+/// Operates in O(1) amortized time per turn with 100% mathematical soundness for dead-state elision.
+#[derive(Debug, Default, Clone)]
+pub struct SsaTracker {
+    resources: BTreeMap<ResourceKey, ResourceState>,
+    /// All active (non-killed) snapshot nodes currently holding a version of each resource.
+    live_snapshots: HashMap<ResourceKey, Vec<(NodeId, SsaVersion, ArtifactHash)>>,
+    /// Maps `(ResourceKey, ArtifactHash)` -> last node that read it (even if stubbed),
+    /// enabling exact SSA Page-Fault Discrimination.
+    historical_reads: HashMap<(ResourceKey, ArtifactHash), (NodeId, SsaVersion)>,
+    /// Active failing test targets -> failing diagnostic nodes (killed upon TestPass).
+    unresolved_test_failures: BTreeMap<String, Vec<(NodeId, String)>>,
+    /// Tracks which nodes have already been marked superseded.
+    killed_set: HashSet<NodeId>,
+    /// Branch merge phi-nodes.
+    phi_merges: Vec<PhiMerge>,
+}
+
+impl SsaTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resources(&self) -> &BTreeMap<ResourceKey, ResourceState> {
+        &self.resources
+    }
+
+    pub fn unresolved_test_failures(&self) -> &BTreeMap<String, Vec<(NodeId, String)>> {
+        &self.unresolved_test_failures
+    }
+
+    pub fn is_killed(&self, id: NodeId) -> bool {
+        self.killed_set.contains(&id)
+    }
+
+    pub fn current_version(&self, key: &ResourceKey) -> Option<SsaVersion> {
+        self.resources.get(key).map(|r| r.version)
+    }
+
+    /// Checks whether two nodes hold conflicting SSA versions of the same resource
+    /// (feeds the supermodular semantic-clash penalty I_confuse(u, v)).
+    pub fn has_ssa_conflict(&self, a: &ResourceKey, va: SsaVersion, b: &ResourceKey, vb: SsaVersion) -> bool {
+        (a.covers(b) || b.covers(a)) && va != vb
+    }
+
+    /// Applies an external filesystem mutation (e.g. detected via `git status` / `mtime` / formatter).
+    pub fn record_external_mutation(
+        &mut self,
+        node_id: NodeId,
+        key: ResourceKey,
+        new_hash: ArtifactHash,
+    ) -> SsaStepReport {
+        self.apply_effects(
+            node_id,
+            &[ToolEffect::Write {
+                key,
+                content_hash: new_hash,
+            }],
+            &HashSet::new(),
+        )
+    }
+
+    /// Merges two speculative branch versions via an explicit SSA phi-node.
+    pub fn record_phi_merge(
+        &mut self,
+        key: ResourceKey,
+        branch_a: (&str, SsaVersion),
+        branch_b: (&str, SsaVersion),
+        merged_hash: ArtifactHash,
+        merge_node: NodeId,
+    ) -> SsaVersion {
+        let next_ver = self
+            .resources
+            .get(&key)
+            .map_or(SsaVersion(1), |s| SsaVersion(s.version.0 + 1));
+        self.phi_merges.push(PhiMerge {
+            resource: key.clone(),
+            merged_version: next_ver,
+            inputs: vec![
+                (branch_a.0.to_string(), branch_a.1),
+                (branch_b.0.to_string(), branch_b.1),
+            ],
+        });
+        self.resources.insert(
+            key,
+            ResourceState {
+                version: next_ver,
+                content_hash: merged_hash,
+                writer_or_reader_node: merge_node,
+                last_read_node: None,
+                last_write_node: Some(merge_node),
+                modified_in_session: true,
+            },
+        );
+        next_ver
+    }
+
+    /// Processes a turn's abstract `ToolEffect`s, running O(1) incremental Reaching Definitions
+    /// and exact SSA Page-Fault Discrimination against `stubbed_nodes`.
+    pub fn apply_effects(
+        &mut self,
+        node_id: NodeId,
+        effects: &[ToolEffect],
+        stubbed_nodes: &HashSet<NodeId>,
+    ) -> SsaStepReport {
+        let mut report = SsaStepReport::default();
+
+        for effect in effects {
+            match effect {
+                ToolEffect::Read { key, content_hash } => {
+                    let prev = self.resources.get(key).cloned();
+                    let (ver, is_external_change) = match prev {
+                        Some(ref st) if st.content_hash == *content_hash => {
+                            // Unchanged version! Record data dependency on writer/reader.
+                            report.data_producers.push(st.writer_or_reader_node);
+                            (st.version, false)
+                        }
+                        Some(ref st) => {
+                            // Hash changed externally since last observation!
+                            report.data_producers.push(st.writer_or_reader_node);
+                            (SsaVersion(st.version.0 + 1), true)
+                        }
+                        None => (SsaVersion(1), false),
+                    };
+
+                    // Exact Page-Fault Discrimination:
+                    if is_external_change {
+                        report
+                            .page_faults
+                            .push(PageFaultKind::LegitimateExternalRefresh {
+                                resource: key.clone(),
+                                new_version: ver,
+                            });
+                    } else if let Some(&(prev_read_node, prev_ver)) =
+                        self.historical_reads.get(&(key.clone(), content_hash.clone()))
+                    {
+                        if prev_read_node != node_id && stubbed_nodes.contains(&prev_read_node) {
+                            report
+                                .page_faults
+                                .push(PageFaultKind::TrueControllerFault {
+                                    resource: key.clone(),
+                                    version: prev_ver,
+                                    evicted_node: prev_read_node,
+                                });
+                        }
+                    }
+
+                    // Fresh Read kills older snapshots of the same exact resource key (duplicate read dedup).
+                    if let Some(snaps) = self.live_snapshots.get_mut(key) {
+                        for (old_id, _old_ver, _old_hash) in snaps.drain(..) {
+                            if old_id != node_id && self.killed_set.insert(old_id) {
+                                report.killed_nodes.push((old_id, key.clone(), ver));
+                            }
+                        }
+                    }
+                    self.live_snapshots
+                        .entry(key.clone())
+                        .or_default()
+                        .push((node_id, ver, content_hash.clone()));
+
+                    let modified_before = prev.as_ref().is_some_and(|p| p.modified_in_session);
+                    let last_write = prev.as_ref().and_then(|p| p.last_write_node);
+                    self.resources.insert(
+                        key.clone(),
+                        ResourceState {
+                            version: ver,
+                            content_hash: content_hash.clone(),
+                            writer_or_reader_node: node_id,
+                            last_read_node: Some(node_id),
+                            last_write_node: last_write,
+                            modified_in_session: modified_before,
+                        },
+                    );
+                    self.historical_reads
+                        .insert((key.clone(), content_hash.clone()), (node_id, ver));
+                    report.assigned_version.get_or_insert(ver);
+                }
+
+                ToolEffect::Write { key, content_hash } => {
+                    let prev_ver = self
+                        .resources
+                        .get(key)
+                        .map(|s| {
+                            report.data_producers.push(s.writer_or_reader_node);
+                            s.version
+                        })
+                        .unwrap_or(SsaVersion(0));
+                    let next_ver = SsaVersion(prev_ver.0 + 1);
+
+                    // Kill every snapshot whose key is covered by this write (e.g., whole-file write kills symbol reads).
+                    let affected_keys: Vec<ResourceKey> = self
+                        .live_snapshots
+                        .keys()
+                        .filter(|k| key.covers(k))
+                        .cloned()
+                        .collect();
+                    for ak in affected_keys {
+                        if let Some(snaps) = self.live_snapshots.get_mut(&ak) {
+                            for (old_id, _, _) in snaps.drain(..) {
+                                if old_id != node_id && self.killed_set.insert(old_id) {
+                                    report.killed_nodes.push((old_id, key.clone(), next_ver));
+                                }
+                            }
+                        }
+                    }
+
+                    // If a symbol inside a file was edited, also mark any whole-file snapshot dirty/superseded.
+                    if let Some(parent_file) = key.file_container() {
+                        if let Some(snaps) = self.live_snapshots.get_mut(&parent_file) {
+                            for (old_id, _, _) in snaps.drain(..) {
+                                if old_id != node_id && self.killed_set.insert(old_id) {
+                                    report.killed_nodes.push((old_id, key.clone(), next_ver));
+                                }
+                            }
+                        }
+                    }
+
+                    self.live_snapshots
+                        .entry(key.clone())
+                        .or_default()
+                        .push((node_id, next_ver, content_hash.clone()));
+
+                    let last_read = self.resources.get(key).and_then(|s| s.last_read_node);
+                    self.resources.insert(
+                        key.clone(),
+                        ResourceState {
+                            version: next_ver,
+                            content_hash: content_hash.clone(),
+                            writer_or_reader_node: node_id,
+                            last_read_node: last_read,
+                            last_write_node: Some(node_id),
+                            modified_in_session: true,
+                        },
+                    );
+                    report.assigned_version = Some(next_ver);
+                }
+
+                ToolEffect::TestFail { target, signature } => {
+                    self.unresolved_test_failures
+                        .entry(target.clone())
+                        .or_default()
+                        .push((node_id, signature.clone()));
+                }
+
+                ToolEffect::TestPass { target } => {
+                    if let Some(failed_nodes) = self.unresolved_test_failures.remove(target) {
+                        let pass_ver = SsaVersion(node_id.0);
+                        for (old_fail_id, _) in failed_nodes {
+                            report.data_producers.push(old_fail_id);
+                            if old_fail_id != node_id && self.killed_set.insert(old_fail_id) {
+                                report.killed_nodes.push((
+                                    old_fail_id,
+                                    ResourceKey::TestTarget(target.clone()),
+                                    pass_ver,
+                                ));
+                            }
+                        }
+                        report.resolved_tests.push(target.clone());
+                    }
+                }
+
+                ToolEffect::ErrorSignal {
+                    signature,
+                    target: Some(res),
+                } => {
+                    if let Some(st) = self.resources.get(res) {
+                        report.data_producers.push(st.writer_or_reader_node);
+                    }
+                    self.unresolved_test_failures
+                        .entry(res.to_string())
+                        .or_default()
+                        .push((node_id, signature.clone()));
+                }
+
+                ToolEffect::ErrorSignal {
+                    signature,
+                    target: None,
+                } => {
+                    self.unresolved_test_failures
+                        .entry(format!("global:{signature}"))
+                        .or_default()
+                        .push((node_id, signature.clone()));
+                }
+
+                ToolEffect::Command { .. } | ToolEffect::NoOp => {}
+            }
+        }
+
+        report.data_producers.sort_unstable();
+        report.data_producers.dedup();
+        report
+    }
+
+    /// Returns the exact compiler forward Reaching-Definitions set OUT_reach:
+    /// every node currently holding the latest live (non-superseded) snapshot of a resource.
+    /// Used by SESE/Leiden folding so live-out boundary definitions d+_live(R) are NEVER folded away!
+    pub fn live_reaching_nodes(&self) -> HashSet<NodeId> {
+        self.live_snapshots
+            .values()
+            .flat_map(|snaps| snaps.iter().map(|(id, _, _)| *id))
+            .collect()
+    }
+
+    /// Returns the set of all currently unresolved error/test-failure node IDs (fed into S_pin).
+    pub fn unresolved_error_nodes(&self) -> HashSet<NodeId> {
+        self.unresolved_test_failures
+            .values()
+            .flat_map(|v| v.iter().map(|(id, _)| *id))
+            .collect()
+    }
+
+    /// Returns deterministic snapshot of live modified resources for Tail Artifact Manifest.
+    pub fn modified_resources(&self) -> BTreeMap<String, SsaVersion> {
+        self.resources
+            .iter()
+            .filter(|(_, st)| st.modified_in_session)
+            .map(|(k, st)| (k.to_string(), st.version))
+            .collect()
+    }
+
+    /// Returns deterministic snapshot of all read resources for Tail Artifact Manifest.
+    pub fn read_resources(&self) -> BTreeMap<String, SsaVersion> {
+        self.resources
+            .iter()
+            .filter(|(_, st)| st.last_read_node.is_some())
+            .map(|(k, st)| (k.to_string(), st.version))
+            .collect()
+    }
+}

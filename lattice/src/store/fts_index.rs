@@ -1,0 +1,291 @@
+use crate::error::Result;
+use crate::types::{ArtifactHash, NodeId};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Result returned by zero-embedding SQLite FTS5 BM25 session search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub node_id: NodeId,
+    pub turn_index: u64,
+    pub kind: String,
+    pub artifact_hash: Option<ArtifactHash>,
+    pub bm25_score: f64,
+    pub snippet: String,
+}
+
+/// Result returned by zero-baseline progressive tool/skill/rule discovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub schema_json: String,
+    pub tags: Vec<String>,
+    pub token_cost: usize,
+}
+
+/// Layer 0c: Bundled SQLite + FTS5 BM25 Cold Recall & Progressive Disclosure Index.
+/// Zero neural embeddings, <1ms lookup, WAL serialized (eliminates Crush #2682 concurrency bugs).
+pub struct FtsIndex {
+    conn: Connection,
+}
+
+impl FtsIndex {
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let idx = Self { conn };
+        idx.init_schema()?;
+        Ok(idx)
+    }
+
+    pub fn open_disk(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let idx = Self { conn };
+        idx.init_schema()?;
+        Ok(idx)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS session_meta (
+                node_id INTEGER PRIMARY KEY,
+                turn_index INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                artifact_hash TEXT
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
+                node_id UNINDEXED,
+                symbols,
+                body,
+                tokenize = 'porter unicode61 tokenchars ''_-:/.'''
+            );
+
+            CREATE TABLE IF NOT EXISTS catalog_items (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                token_cost INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
+                id UNINDEXED,
+                category,
+                name,
+                description,
+                tags,
+                tokenize = 'porter unicode61 tokenchars ''_-'''
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Indexes a trajectory node for zero-LLM cold recall.
+    pub fn index_node(
+        &self,
+        node_id: NodeId,
+        turn_index: u64,
+        kind: &str,
+        artifact_hash: Option<&ArtifactHash>,
+        symbols: &str,
+        body: &str,
+    ) -> Result<()> {
+        let nid = node_id.0 as i64;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO session_meta (node_id, turn_index, kind, artifact_hash)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                nid,
+                turn_index as i64,
+                kind,
+                artifact_hash.map(|h| h.0.as_str())
+            ],
+        )?;
+        self.conn.execute("DELETE FROM session_fts WHERE node_id = ?1", params![nid])?;
+        self.conn.execute(
+            "INSERT INTO session_fts (node_id, symbols, body) VALUES (?1, ?2, ?3)",
+            params![nid, symbols, body],
+        )?;
+        Ok(())
+    }
+
+    /// Searches historical trajectory nodes using SQLite FTS5 BM25 ranking.
+    pub fn search_session(&self, raw_query: &str, limit: usize) -> Result<Vec<SessionSearchHit>> {
+        let query = sanitize_fts_query(raw_query);
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT m.node_id, m.turn_index, m.kind, m.artifact_hash,
+                    bm25(session_fts, 0.0, 2.0, 1.0) AS score,
+                    snippet(session_fts, 2, '[', ']', '...', 18) AS snip
+             FROM session_fts f
+             JOIN session_meta m ON m.node_id = f.node_id
+             WHERE session_fts MATCH ?1
+             ORDER BY score ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![query, limit as i64], |row| {
+            let nid: i64 = row.get(0)?;
+            let turn: i64 = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let hash: Option<String> = row.get(3)?;
+            let score: f64 = row.get(4)?;
+            let snippet: String = row.get(5)?;
+            Ok(SessionSearchHit {
+                node_id: NodeId(nid as u64),
+                turn_index: turn as u64,
+                kind,
+                artifact_hash: hash.map(ArtifactHash),
+                bm25_score: -score, // FTS5 bm25() is lower-is-better; invert to higher-is-better
+                snippet,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Registers a tool, skill, or rule into the zero-baseline-token progressive disclosure catalog.
+    pub fn register_catalog_entry(&self, entry: &CatalogEntry) -> Result<()> {
+        let tags_joined = entry.tags.join(" ");
+        self.conn.execute(
+            "INSERT OR REPLACE INTO catalog_items
+             (id, category, name, description, schema_json, tags, token_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.id,
+                entry.category,
+                entry.name,
+                entry.description,
+                entry.schema_json,
+                tags_joined,
+                entry.token_cost as i64
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM catalog_fts WHERE id = ?1",
+            params![entry.id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO catalog_fts (id, category, name, description, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.id,
+                entry.category,
+                entry.name,
+                entry.description,
+                tags_joined
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Discovers top-k matching tools/skills/rules via BM25 (<1ms, zero LLM cost).
+    pub fn discover_catalog(
+        &self,
+        raw_query: &str,
+        category_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(CatalogEntry, f64)>> {
+        let query = sanitize_fts_query(raw_query);
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = if category_filter.is_some() {
+            "SELECT c.id, c.category, c.name, c.description, c.schema_json, c.tags, c.token_cost,
+                    bm25(catalog_fts, 0.0, 0.5, 3.0, 1.5, 2.0) AS score
+             FROM catalog_fts f
+             JOIN catalog_items c ON c.id = f.id
+             WHERE catalog_fts MATCH ?1 AND c.category = ?2
+             ORDER BY score ASC
+             LIMIT ?3"
+        } else {
+            "SELECT c.id, c.category, c.name, c.description, c.schema_json, c.tags, c.token_cost,
+                    bm25(catalog_fts, 0.0, 0.5, 3.0, 1.5, 2.0) AS score
+             FROM catalog_fts f
+             JOIN catalog_items c ON c.id = f.id
+             WHERE catalog_fts MATCH ?1
+             ORDER BY score ASC
+             LIMIT ?2"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut results = Vec::new();
+        if let Some(cat) = category_filter {
+            let rows = stmt.query_map(params![query, cat, limit as i64], map_catalog_row)?;
+            for r in rows {
+                results.push(r?);
+            }
+        } else {
+            let rows = stmt.query_map(params![query, limit as i64], map_catalog_row)?;
+            for r in rows {
+                results.push(r?);
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn get_catalog_entry(&self, id: &str) -> Result<Option<CatalogEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, category, name, description, schema_json, tags, token_cost
+             FROM catalog_items WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            let tags_raw: String = row.get(5)?;
+            Ok(CatalogEntry {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                name: row.get(2)?,
+                description: row.get(3)?,
+                schema_json: row.get(4)?,
+                tags: tags_raw.split_whitespace().map(str::to_string).collect(),
+                token_cost: row.get::<_, i64>(6)? as usize,
+            })
+        })?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn map_catalog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(CatalogEntry, f64)> {
+    let tags_raw: String = row.get(5)?;
+    let score: f64 = row.get(7)?;
+    Ok((
+        CatalogEntry {
+            id: row.get(0)?,
+            category: row.get(1)?,
+            name: row.get(2)?,
+            description: row.get(3)?,
+            schema_json: row.get(4)?,
+            tags: tags_raw.split_whitespace().map(str::to_string).collect(),
+            token_cost: row.get::<_, i64>(6)? as usize,
+        },
+        -score,
+    ))
+}
+
+/// Converts arbitrary user/agent queries into safe FTS5 OR-queries without syntax injection.
+pub fn sanitize_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 2)
+        .take(12)
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    tokens.join(" OR ")
+}

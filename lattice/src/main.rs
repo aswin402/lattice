@@ -1,0 +1,221 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use lattice::bench::{
+    format_results_table, generate_all_workloads, run_ablation_suite, run_full_benchmark_suite,
+    run_lattice_on_workload,
+};
+use lattice::features::{StreamRuleSpec, SubagentAccessMode, SubagentHandoff};
+use lattice::store::{CatalogEntry, MerkleStore};
+use lattice::{
+    AblationConfig, HarnessToolCall, HarnessToolOutput, LatticeEngine, ModelSpec, ResourceKey,
+    ToolEffect, TurnEvent,
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+#[derive(Parser)]
+#[command(
+    name = "lattice",
+    version = "0.0.1",
+    about = "LATTICE: Universal Zero-LLM Mathematical Context Management Engine & Benchmark Arena"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run full 7-workload x 7-strategy benchmark arena (LATTICE vs 6 baselines)
+    Bench {
+        /// Emit raw JSON report in addition to summary table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run controlled scientific ablation study removing each mathematical layer
+    Ablate {
+        /// Emit raw JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run adversarial stress test suite (W6) and inspect live mathematical telemetry
+    Stress,
+    /// Exercise every LATTICE context tool (Merkle fetch, FTS5 search, BM25 tool router, TTSR, RepoMap, DAG branch/rewind, Subagent isolation)
+    DemoTools,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Bench { json: as_json } => {
+            let results = run_full_benchmark_suite()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                println!("{}", format_results_table(&results));
+            }
+        }
+        Command::Ablate { json: as_json } => {
+            let results = run_ablation_suite()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                println!("{}", format_results_table(&results));
+            }
+        }
+        Command::Stress => {
+            let workloads = generate_all_workloads();
+            if let Some(w6) = workloads.iter().find(|w| w.id == "W6_Adversarial") {
+                let metrics = run_lattice_on_workload(
+                    "LATTICE(Full)",
+                    AblationConfig::default(),
+                    w6,
+                )?;
+                println!("{}", format_results_table(&[metrics]));
+            }
+        }
+        Command::DemoTools => {
+            run_tools_demo()?;
+        }
+    }
+    Ok(())
+}
+
+fn run_tools_demo() -> Result<()> {
+    let mut engine = LatticeEngine::new(
+        "You are a universal agent powered by LATTICE.",
+        ModelSpec::anthropic_200k(),
+        AblationConfig::default(),
+    )?;
+
+    // 1. Register dormant tools/skills (0 baseline tokens) & TTSR rules (0 baseline tokens).
+    engine.register_catalog_entry(&CatalogEntry {
+        id: "mcp.postgres.explain".to_string(),
+        category: "mcp_tool".to_string(),
+        name: "postgres_explain".to_string(),
+        description: "Runs EXPLAIN ANALYZE on PostgreSQL queries to inspect index scans".to_string(),
+        schema_json: r#"{"query":"string"}"#.to_string(),
+        tags: vec!["sql".into(), "postgres".into(), "index".into(), "perf".into()],
+        token_cost: 95,
+    })?;
+    engine.ttsr_mut().register_rule(StreamRuleSpec {
+        id: "no_unsafe_rust".to_string(),
+        pattern: r"\bunsafe\s*\{".to_string(),
+        instruction: "STOP: Unsafe Rust blocks are forbidden in this workspace; use safe slice APIs.".to_string(),
+        priority: 10,
+    })?;
+
+    // 2. Ingest turns + verify TTSR zero-baseline rule firing.
+    engine.ingest(TurnEvent::UserMessage {
+        text: "Investigate slow PostgreSQL index query in src/db.rs".to_string(),
+        constraints: vec!["No unsafe Rust".to_string()],
+        pin: true,
+    })?;
+    let db_code = "pub struct DbPool {}\npub fn run_slow_query(pool: &DbPool) -> usize { 42 }\n";
+    let db_hash = MerkleStore::hash_bytes(db_code.as_bytes());
+    let step = engine.ingest(TurnEvent::ToolExecution {
+        call_id: "demo_1".to_string(),
+        tool_name: "read_file".to_string(),
+        args_json: json!({"path": "src/db.rs"}),
+        raw_output: db_code.to_string(),
+        effects: vec![ToolEffect::Read {
+            key: ResourceKey::file("src/db.rs"),
+            content_hash: db_hash.clone(),
+        }],
+        is_error: false,
+        error_signature: None,
+        reasoning: None,
+    })?;
+
+    // 3. Progressive BM25 tool discovery
+    let discovered = engine.execute_tool(HarnessToolCall::DiscoverTools {
+        query: "postgres index explain".to_string(),
+        category: Some("mcp_tool".to_string()),
+        limit: 3,
+        auto_activate: true,
+    })?;
+    println!("DiscoverTools => {discovered:?}");
+
+    // 4. Zero-embedding FTS5 cold session search
+    let hits = engine.execute_tool(HarnessToolCall::SearchSession {
+        query: "run_slow_query".to_string(),
+        limit: 3,
+    })?;
+    println!("SearchSession => {hits:?}");
+
+    // 5. Lossless O(1) Merkle artifact fetch
+    let fetched = engine.execute_tool(HarnessToolCall::FetchArtifact {
+        hash: db_hash.clone(),
+        start_line: Some(1),
+        end_line: Some(2),
+    })?;
+    println!("FetchArtifact => {fetched:?}");
+
+    // 6. Zero-LLM Personalized PageRank Repo Map
+    let mut files = BTreeMap::new();
+    files.insert("src/db.rs".to_string(), db_code.to_string());
+    files.insert(
+        "src/api.rs".to_string(),
+        "pub fn handle_req(pool: &DbPool) { let _ = run_slow_query(pool); }\n".to_string(),
+    );
+    let rmap = engine.execute_tool(HarnessToolCall::GenerateRepoMap {
+        files,
+        active_files: HashSet::from(["src/db.rs".to_string()]),
+        active_symbols: HashSet::from(["run_slow_query".to_string()]),
+        token_budget: 200,
+    })?;
+    println!("RepoMap => {rmap:?}");
+
+    // 7. Git-like immutable DAG branch + rewind
+    let anchor = step.node_id;
+    engine.execute_tool(HarnessToolCall::BranchContext {
+        branch_name: "experiment-idx".to_string(),
+        from_node: anchor,
+    })?;
+    engine.execute_tool(HarnessToolCall::SwitchBranch {
+        branch_name: "experiment-idx".to_string(),
+    })?;
+
+    // 8. Isolated Read-Only Subagent spawn + physical tool guard + typed handoff
+    let brief_out = engine.execute_tool(HarnessToolCall::SpawnSubagent {
+        agent_id: "reader_1".to_string(),
+        parent_depth: 0,
+        access_mode: SubagentAccessMode::ReadOnly,
+        goal: "Inspect query plan".to_string(),
+        requested_tools: BTreeSet::from(["read_file".to_string(), "edit_file".to_string()]),
+        write_paths: BTreeSet::new(),
+    })?;
+    if let HarnessToolOutput::SubagentBrief(brief) = brief_out {
+        println!(
+            "Subagent spawned (physically filtered tools): {:?}",
+            brief.allowed_tools
+        );
+        // edit_file must be DENIED!
+        assert!(engine.authorize_subagent_tool("reader_1", "edit_file").is_err());
+        assert!(engine.authorize_subagent_tool("reader_1", "read_file").is_ok());
+        engine.execute_tool(HarnessToolCall::CommitSubagentHandoff {
+            handoff: SubagentHandoff {
+                agent_id: "reader_1".to_string(),
+                status_verified: true,
+                findings: vec!["Seq Scan found on events table".to_string()],
+                evidence_pointers: vec!["src/db.rs:2".to_string()],
+                unresolved_risks: Vec::new(),
+                full_trace_artifact: db_hash,
+                touched_resources: BTreeSet::new(),
+            },
+        })?;
+    }
+
+    // 9. Inspect live controller diagnostics & materialize verified prompt
+    let diag = engine.execute_tool(HarnessToolCall::InspectContextState)?;
+    println!("Diagnostics => {diag:?}");
+    let prompt = engine.materialize_prompt()?;
+    println!(
+        "Materialized prompt: {} msgs, ~{} tokens, Zone0={}, KV hit={:.1}%",
+        prompt.messages.len(),
+        prompt.total_tokens_est,
+        prompt.zone0_prefix_hash.short(),
+        prompt.simulated_kv_hit_ratio * 100.0
+    );
+    Ok(())
+}

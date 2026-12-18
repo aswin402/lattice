@@ -1,0 +1,328 @@
+use crate::bench::baselines::{run_baseline, BaselineKind};
+use crate::bench::metrics::{StrategyMetrics, TurnSample};
+use crate::bench::workloads::{generate_all_workloads, BenchmarkWorkload};
+use crate::engine::LatticeEngine;
+use crate::error::Result;
+use crate::types::{AblationConfig, ApiUsageReport, NodeKind, ToolEffect, TurnEvent};
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// Runs `LatticeEngine` with a given `AblationConfig` across a benchmark workload and computes all 9 metrics.
+pub fn run_lattice_on_workload(
+    label: &str,
+    ablation: AblationConfig,
+    workload: &BenchmarkWorkload,
+) -> Result<StrategyMetrics> {
+    let mut engine = LatticeEngine::new(
+        workload.system_prompt.clone(),
+        workload.model.clone(),
+        ablation,
+    )?;
+
+    let mut samples: Vec<TurnSample> = Vec::with_capacity(workload.steps.len());
+    let mut crashes = 0usize;
+
+    for step in &workload.steps {
+        let t0 = Instant::now();
+        let is_read = matches!(
+            &step.event,
+            TurnEvent::ToolExecution { effects, .. }
+                if effects.iter().any(|e| matches!(e, ToolEffect::Read { .. }))
+        );
+
+        let step_out = match engine.ingest(step.event.clone()) {
+            Ok(out) => out,
+            Err(_) => {
+                crashes += 1;
+                continue;
+            }
+        };
+
+        let prompt = match engine.materialize_prompt() {
+            Ok(p) => p,
+            Err(_) => {
+                crashes += 1;
+                continue;
+            }
+        };
+
+        let model = engine.model().clone();
+        let active_tokens = prompt.total_tokens_est;
+        if active_tokens > model.usable_window() {
+            crashes += 1;
+        }
+
+        // Compute exact wire-level billing from actual shared prefix ratio.
+        let shared_toks = ((active_tokens as f64) * prompt.simulated_kv_hit_ratio).round() as usize;
+        let uncached_toks = active_tokens.saturating_sub(shared_toks);
+        let turn_cost = if model.pricing.supports_prefix_cache {
+            (shared_toks as f64) * model.pricing.c_cache()
+                + (uncached_toks as f64) * model.pricing.c_write()
+        } else {
+            (active_tokens as f64) * model.pricing.c_prefill()
+        };
+
+        // Feed authoritative simulated API usage back into Layer 7 calibrator.
+        engine.report_api_usage(
+            prompt.canonical_wire_bytes_len,
+            ApiUsageReport {
+                input_tokens: uncached_toks,
+                cache_read_tokens: shared_toks,
+                cache_creation_tokens: if model.pricing.supports_prefix_cache {
+                    uncached_toks
+                } else {
+                    0
+                },
+                output_tokens: 180,
+            },
+        );
+
+        // Ground-truth oracle recall: check live materialized resources (non-stubbed Full spans).
+        let live_resources = engine.materialized_live_resources();
+        let recall = if step.oracle_needed_resources.is_empty() {
+            1.0
+        } else {
+            let hits = step
+                .oracle_needed_resources
+                .iter()
+                .filter(|r| live_resources.contains(*r))
+                .count();
+            hits as f64 / step.oracle_needed_resources.len() as f64
+        };
+
+        // Ground-truth constraint retention.
+        let preserved_constraints = engine.active_constraints_preserved();
+        let constraint_ret = if step.oracle_required_constraints.is_empty() {
+            1.0
+        } else {
+            let hits = step
+                .oracle_required_constraints
+                .iter()
+                .filter(|c| preserved_constraints.contains(*c))
+                .count();
+            hits as f64 / step.oracle_required_constraints.len() as f64
+        };
+
+        // Count genuinely stale Full snapshots remaining visible to the model.
+        // Note: on PORTAL engines, dead spans are masked out at attention time -> 0 stale distraction!
+        let mut stale_tokens = 0usize;
+        let mut seen_res: HashSet<String> = HashSet::new();
+        for node in engine.ledger().active_nodes().into_iter().rev() {
+            if matches!(&node.kind, NodeKind::ToolSpan(ts) if ts.is_full()) {
+                let mut is_older_dup = false;
+                for r in &node.referenced_resources {
+                    let rs = r.to_string();
+                    if !seen_res.insert(rs) {
+                        is_older_dup = true;
+                    }
+                }
+                if is_older_dup && !model.pricing.supports_portal_visibility {
+                    stale_tokens += node.active_token_count();
+                }
+            }
+        }
+
+        // For PORTAL, effective attention tokens exclude visibility-masked dead spans.
+        let attention_tokens = if let Some(mask) = &prompt.portal_visibility_mask {
+            let vis_frac =
+                mask.iter().filter(|&&v| v).count() as f64 / mask.len().max(1) as f64;
+            ((active_tokens as f64) * vis_frac) as usize
+        } else {
+            active_tokens
+        };
+
+        let util_eff = attention_tokens as f64 / model.effective_window.max(1) as f64;
+        let stale_ratio = stale_tokens as f64 / attention_tokens.max(1) as f64;
+        let rot_exposure = (util_eff.powi(2) * 0.5 + stale_ratio * 2.5).min(5.0);
+
+        samples.push(TurnSample {
+            active_tokens: attention_tokens,
+            billed_cost_usd: turn_cost,
+            kv_hit_ratio: prompt.simulated_kv_hit_ratio,
+            live_recall: recall,
+            constraint_retention: constraint_ret,
+            rot_exposure,
+            page_faults: step_out.ssa_page_faults,
+            is_read_turn: is_read,
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let diag = engine.diagnostics();
+    Ok(StrategyMetrics::aggregate(
+        label,
+        &workload.id,
+        &samples,
+        0.0,
+        crashes,
+        diag.total_sweeps,
+    ))
+}
+
+/// Runs the complete 7-workload x 7-strategy benchmark arena (LATTICE vs 6 baselines).
+pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
+    let workloads = generate_all_workloads();
+    let mut all_results = Vec::new();
+    for wl in &workloads {
+        for base in BaselineKind::all() {
+            all_results.push(run_baseline(base, wl));
+        }
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(Full)",
+            AblationConfig::default(),
+            wl,
+        )?);
+    }
+    Ok(all_results)
+}
+
+/// Runs controlled scientific ablations removing each mathematical layer one at a time.
+pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
+    let workloads = generate_all_workloads();
+    let variants: Vec<(&str, AblationConfig)> = vec![
+        ("LATTICE:Full", AblationConfig::default()),
+        (
+            "LATTICE:RandSki",
+            AblationConfig {
+                randomized_ski_rental: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-LazySweep",
+            AblationConfig {
+                enable_lazysweep: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-SSAKill",
+            AblationConfig {
+                enable_ssa_kill: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-Submodular",
+            AblationConfig {
+                enable_submodular_goldilocks: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-ARC/S3FIFO",
+            AblationConfig {
+                enable_arc_s3fifo: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-ZstdInfo",
+            AblationConfig {
+                enable_zstd_info: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-IngressSpill",
+            AblationConfig {
+                enable_ingress_spill: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-OnlineCtrl",
+            AblationConfig {
+                enable_online_control: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-PPRGraph",
+            AblationConfig {
+                enable_ppr_graph: false,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for wl in &workloads {
+        for (name, cfg) in &variants {
+            out.push(run_lattice_on_workload(name, *cfg, wl)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Formats a crisp Markdown/terminal comparison table grouped by workload + grand mean summary.
+pub fn format_results_table(results: &[StrategyMetrics]) -> String {
+    use std::collections::BTreeMap;
+
+    let mut out = String::new();
+    let mut by_wl: BTreeMap<&str, Vec<&StrategyMetrics>> = BTreeMap::new();
+    let mut by_strat: BTreeMap<&str, Vec<&StrategyMetrics>> = BTreeMap::new();
+    for r in results {
+        by_wl.entry(&r.workload_id).or_default().push(r);
+        by_strat.entry(&r.strategy).or_default().push(r);
+    }
+
+    for (wl, rows) in &by_wl {
+        out.push_str(&format!("\n### Workload: {wl}\n"));
+        out.push_str(
+            "| Strategy           | Goldi | Recall% | Fault% |  Rot  |  Cost($) | KVHit% | PeakTok | MeanTok | Inv%  | p95ms | Crash |\n",
+        );
+        out.push_str(
+            "|--------------------|------:|--------:|-------:|------:|---------:|-------:|--------:|--------:|------:|------:|------:|\n",
+        );
+        for r in rows {
+            out.push_str(&format!(
+                "| {:<18} | {:5.1} | {:6.1}% | {:5.1}% | {:5.2} | {:8.4} | {:5.1}% | {:7} | {:7} | {:4.0}% | {:5.2} | {:5} |\n",
+                r.strategy,
+                r.goldilocks_score,
+                r.live_recall_pct,
+                r.page_fault_rate_pct,
+                r.mean_rot_exposure,
+                r.total_billed_cost_usd,
+                r.kv_cache_hit_pct,
+                r.peak_tokens,
+                r.mean_tokens,
+                r.invariant_retention_pct,
+                r.p95_latency_ms,
+                r.crashes
+            ));
+        }
+    }
+
+    out.push_str("\n### GRAND SUMMARY (Mean Across All Workloads)\n");
+    out.push_str(
+        "| Strategy           | Goldi | Recall% | Fault% |  Rot  | TotCost$ | KVHit% | MeanTok | Inv%  | p95ms | Crash |\n",
+    );
+    out.push_str(
+        "|--------------------|------:|--------:|-------:|------:|---------:|-------:|--------:|------:|------:|------:|\n",
+    );
+    let mut summary_rows: Vec<(f64, String)> = Vec::new();
+    for (strat, rows) in by_strat {
+        let n = rows.len().max(1) as f64;
+        let goldi = rows.iter().map(|r| r.goldilocks_score).sum::<f64>() / n;
+        let recall = rows.iter().map(|r| r.live_recall_pct).sum::<f64>() / n;
+        let fault = rows.iter().map(|r| r.page_fault_rate_pct).sum::<f64>() / n;
+        let rot = rows.iter().map(|r| r.mean_rot_exposure).sum::<f64>() / n;
+        let cost = rows.iter().map(|r| r.total_billed_cost_usd).sum::<f64>();
+        let kv = rows.iter().map(|r| r.kv_cache_hit_pct).sum::<f64>() / n;
+        let mean_tok = (rows.iter().map(|r| r.mean_tokens).sum::<usize>() as f64 / n) as usize;
+        let inv = rows.iter().map(|r| r.invariant_retention_pct).sum::<f64>() / n;
+        let p95 = rows.iter().map(|r| r.p95_latency_ms).sum::<f64>() / n;
+        let crashes: usize = rows.iter().map(|r| r.crashes).sum();
+        let line = format!(
+            "| {:<18} | {:5.1} | {:6.1}% | {:5.1}% | {:5.2} | {:8.4} | {:5.1}% | {:7} | {:4.0}% | {:5.2} | {:5} |\n",
+            strat, goldi, recall, fault, rot, cost, kv, mean_tok, inv, p95, crashes
+        );
+        summary_rows.push((goldi, line));
+    }
+    summary_rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, line) in summary_rows {
+        out.push_str(&line);
+    }
+    out
+}

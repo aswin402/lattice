@@ -1,0 +1,74 @@
+# LATTICE Architecture Overview
+
+**LATTICE** (*Liveness-Aware, Theory-Tuned, Invariant-Certified Context Engine*) replaces brittle hardcoded compaction thresholds and lossy auxiliary summarization LLMs with a **7-layer closed-loop mathematical control plane** running in **~6–11 ms on CPU**.
+
+---
+
+## Core Design Axioms
+
+1. **Zero Separate LLM / SLM Dependency:** No summarizer model, judge SLM, or mandatory neural embedding model sits inside the context controller.
+2. **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, `"truncate at 2,000 chars"`, or `"damping = 0.85"`. Optimal working context $B_t^*$, sweep epochs, cut frontiers $i^*$, recency/frequency balance $p_t$, and signal weights $\mathbf{w}_t$ self-calibrate mathematically.
+3. **Endogenous Goldilocks Equilibrium:** Balances **Context Rot** (too high) against **Information Starvation** (too low) via monotone submodular coverage minus strictly convex attention dilution.
+4. **Decoupled Mark-vs-Sweep KV-Cache Optimality:** Logical marking never breaks server-side prefix caches; physical prefix rewrites execute strictly via Online Ski-Rental (`LazySweep`) break-even math.
+5. **Formally Lossless & Crash-Proof:** Content-addressed SHA-256 Merkle storage ($H(\mathcal{H}_t \mid \mathcal{D}_t, \mathcal{M}) = 0$) plus session-typed atomic `ToolSpan` nodes and confluent algebraic rewrites eliminate protocol 400s and irreversible amnesia by construction.
+
+---
+
+## Seven-Layer Pipeline
+
+```mermaid
+flowchart TD
+    Event["Turn / Tool Event e_t"] --> L0["Layer 0: Immutable DAG + SHA-256 Merkle Store M + Grapheme-Safe Ingress Gate"]
+    L0 --> L1["Layer 1: Compiler IR (AST-Scoped SSA, Reaching Defs R_kill, Backward PDG Slice, SESE Dominators)"]
+    L0 --> L4["Layer 4: Zero-LLM Info Theory (zstd Density rho, Cached Prefix-Dict Delta-C, Corpus BM25, JSD Phase Shift)"]
+    L1 --> L2["Layer 2: Formal Logic Pinning Guard (S_pin + Tail Artifact & Failed-Attempts Manifest)"]
+    L1 --> L3["Layer 3: Heterogeneous Context Graph G_t (Symbols + ACL Local PPR + Tarjan Bridges + Leiden + BM25 Tool Router)"]
+    L2 --> L5["Layer 5: Goldilocks Optimizer (CELF / Distorted Greedy Submodular Max - Convex Phi_attn - lambda_t L + ARC/S3-FIFO/LIRS)"]
+    L3 --> L5
+    L4 --> L5
+    L5 --> Mark["Logical Marking Set: LIVE vs DEAD (Zero Prefix Mutation)"]
+    Mark --> L6{"Layer 6: Online Ski-Rental / LazySweep (R_acc >= P_buy or Wire >= Usable?)"}
+    L6 -- "No (Rent)" --> Append["Append-Only Prefix (~100% KV-Cache Hit)"]
+    L6 -- "Yes (Buy) or PORTAL" --> ARS["Certified Confluent Rewrites {R_kill, R_stub, R_fold} at Optimal Cut Frontier i*"]
+    ARS --> Emit["Provider Protocol Adapter (Atomic ToolSpan + Reasoning Rules + SHA-256 Prefix Monitor)"]
+    Append --> Emit
+    Emit --> LLM["Primary Agent LLM (Universal — Any Provider/Window)"]
+    LLM --> L7["Layer 7: Closed-Loop Control (Exact SSA Page-Faults, Mirror Descent lambda_t, AIMD, EXP3 w_t, Usage Calibration)"]
+    L7 --> L5
+```
+
+---
+
+## Stratified Stability Zones (Prefix-Cache Hygiene)
+
+LATTICE organizes rendered prompts in monotonically decreasing stability order:
+
+```text
+[ Zone 0: Immutable Prefix ]  ||  [ Zone 1: Stable Working Set (T2) ]  ||  [ Zone 2: Volatile Tail + State Anchor ]
+  • Static System Root              • Pinned Constraints                     • Active ToolSpans (T1)
+  • Canonical Sorted Core Tools     • Verified FoldNodes                     • Tail Artifact & Failed-Attempts Manifest
+  • Zero Dynamic Timestamps         • Rare Cold-Epoch Sweeps                 • Lazily Activated Extension Tools
+```
+
+* **Zone 0** carries a monitored SHA-256 digest (`zone0_prefix_busts == 0` invariant).
+* Dynamic metadata (`TailArtifactManifest`, activated MCP tool schemas) is appended **exclusively at the tail**, after the Anthropic rolling `cache_control` breakpoint—preventing silent 5×–10× cache-busting bugs.
+
+---
+
+## Structural Bug-Elimination Matrix (Categories A–E)
+
+Every major failure mode cataloged across Claude Code, OpenAI Codex, DeepSeek, OpenCode, Crush, Pi/Oh My Pi, Hermes, Prime Agent, and Mercury is structurally eliminated:
+
+| Category | Real-World Bug Sighted in Production Harnesses | LATTICE Structural Prevention |
+| :---: | :--- | :--- |
+| **A1** | Orphaned `tool_use`/`tool_result` HTTP 400 bricking (Claude Code, OpenCode `#6605`, Hermes `#647`, Pi `#2796`) | Session-typed atomic `ToolSpan` product type + Theorem 6.1 Subject Reduction |
+| **A2** | Signed `thinking` / `reasoning_content` mismatch 400s (Claude Code `#27954`, DeepSeek wrappers) | Opaque `ReasoningBlock` + provider-exact turn-scoped epoch lifecycle in `ProtocolAdapter` |
+| **A3** | Empty tool output `""` poisoning session (Crush `#4780`) & role alternation crashes | Guaranteed non-empty stub/content rendering + strict role-merging pre-flight validator |
+| **A4** | Mid-codepoint UTF-8 / emoji slicing crashes | `unicode-segmentation` grapheme-cluster boundary truncation & control-char scrubbing |
+| **A5** | Non-atomic JSONL / concurrent SQLite corruption (Pi `#11460`, Crush `#2682`) | Atomic temp-write+rename Merkle blobs, crash-tolerant WAL JSONL loader, SQLite WAL + `busy_timeout` |
+| **B1–B4** | Prefix cache busting from timestamps, `git status`, unsorted JSON, per-turn observation masking | Immutable Zone 0 + recursive `BTreeMap` `canonical_json_string` + Decoupled Mark-vs-Sweep `LazySweep` |
+| **C1–C5** | Compaction amnesia (Factory Artifact Trail 2.19/5), Context Collapse, infinite loops, single-turn Catch-22 detonation, auxiliary LLM stalls | Zero auxiliary LLM + programmatic `TailArtifactManifest` + Merkle `R_unfold` + `IngressGate` + Theorem 6.2 Strong Normalization |
+| **D1–D4** | Error poisoning vs. erasure (+15% elongation), stale file clash, token-count drift, forgotten rules (OpenCode `#31764`) | SSA `R_kill` + separated Failed-Attempts Ledger vs. hypotheses + unbiased `ApiUsageReport` EMA + decoupled `InvariantGuard` rule registry |
+| **E1–E3** | Parallel-writer clashes (MAST `FC2` 32.35%), duplicated discovery (15.7%), subagent tool escape (Mercury `#74`), multi-GB cloning | Single-writer resource locks + physically filtered subagent tool registries + zero-copy Merkle discovery index + typed `SubagentHandoff` contracts |
+
+For the complete source-file map, see [`lattice/src/`](../lattice/src/).

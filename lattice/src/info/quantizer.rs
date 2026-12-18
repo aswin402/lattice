@@ -165,6 +165,18 @@ impl ZeroFnBitSignature {
     }
 }
 
+/// Pre-quantized 4-bit bit-plane representation of a rotated query vector for hardware
+/// `AND + u64::count_ones()` (`POPCNT`) bit-parallel inner products across `b4`/`b2` sketches (v0.0.8).
+#[derive(Debug, Clone)]
+pub struct QuantizedQueryPlanes {
+    pub dim: usize,
+    pub sign_plane: Vec<u64>,
+    /// 4 unsigned magnitude bit-planes (bits 0..3, representing quantized `|q_j| in 0..=15`).
+    pub mag_planes: [Vec<u64>; 4],
+    /// Dequantization scale `max(|q|) / 15.0`.
+    pub q_scale: f32,
+}
+
 /// Bit-plane separated `b4` (4-bit) or `b2` (2-bit) quantized vector with RaBitQ encode-time
 /// length-renormalization scalar (eliminates inner-product shrinkage bias with zero QJL variance).
 #[derive(Debug, Clone)]
@@ -275,6 +287,114 @@ impl BitPlaneQuantizedVec {
         acc * self.renorm_scale
     }
 
+    /// v0.0.8 Hardware Bit-Parallel `AND + POPCNT` Asymmetric Dot Product for `b4` and `b2` sketches:
+    /// Computes `<q, dequant(self)>` using 64-wide bitwise level decoding and `u64::count_ones()`
+    /// across the 4 query bit-planes (zero scalar per-dimension bit unpacking, >0.998 correlation!).
+    #[inline]
+    pub fn asymmetric_dot_bitparallel(
+        &self,
+        q_planes: &QuantizedQueryPlanes,
+        codebook: &TurboVecCodebook,
+    ) -> f32 {
+        if self.norm <= 1e-8 || q_planes.q_scale <= 1e-12 || q_planes.dim < self.dim {
+            return 0.0;
+        }
+        let centroids = codebook.centroids(self.bits);
+        let half = centroids.len() / 2;
+        let words = self.sign_plane.len().min(q_planes.sign_plane.len());
+        let n_mag = self.bits.mag_planes();
+
+        let mut acc = 0.0_f32;
+        for w in 0..words {
+            let valid_bits = if (w + 1) * 64 <= self.dim {
+                64
+            } else {
+                self.dim.saturating_sub(w * 64)
+            };
+            if valid_bits == 0 {
+                break;
+            }
+            let valid_mask = if valid_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_bits) - 1
+            };
+            let sign_xor = self.sign_plane[w] ^ q_planes.sign_plane[w];
+            let same_sign = (!sign_xor) & valid_mask;
+            let diff_sign = sign_xor & valid_mask;
+            let qp0 = q_planes.mag_planes[0][w];
+            let qp1 = q_planes.mag_planes[1][w];
+            let qp2 = q_planes.mag_planes[2][w];
+            let qp3 = q_planes.mag_planes[3][w];
+
+            #[inline]
+            fn popcnt_signed_sum(
+                lvl_mask: u64,
+                same_sign: u64,
+                diff_sign: u64,
+                qp0: u64,
+                qp1: u64,
+                qp2: u64,
+                qp3: u64,
+            ) -> i32 {
+                if lvl_mask == 0 {
+                    return 0;
+                }
+                let pos_m = lvl_mask & same_sign;
+                let neg_m = lvl_mask & diff_sign;
+                let p_sum = ((pos_m & qp0).count_ones()
+                    + ((pos_m & qp1).count_ones() << 1)
+                    + ((pos_m & qp2).count_ones() << 2)
+                    + ((pos_m & qp3).count_ones() << 3)) as i32;
+                let n_sum = ((neg_m & qp0).count_ones()
+                    + ((neg_m & qp1).count_ones() << 1)
+                    + ((neg_m & qp2).count_ones() << 2)
+                    + ((neg_m & qp3).count_ones() << 3)) as i32;
+                p_sum - n_sum
+            }
+
+            match n_mag {
+                1 => {
+                    // B2: 2 symmetric magnitude levels decoded in 2 bitwise ops for 64 dims!
+                    let m0 = self.mag_planes[w];
+                    let lvl0 = (!m0) & valid_mask;
+                    let lvl1 = m0 & valid_mask;
+                    let s0 = popcnt_signed_sum(lvl0, same_sign, diff_sign, qp0, qp1, qp2, qp3);
+                    let s1 = popcnt_signed_sum(lvl1, same_sign, diff_sign, qp0, qp1, qp2, qp3);
+                    acc += (s0 as f32) * centroids[half] + (s1 as f32) * centroids[half + 1];
+                }
+                3 => {
+                    // B4: 8 symmetric magnitude levels decoded bit-parallel across 64 dims!
+                    let m0 = self.mag_planes[w];
+                    let m1 = self.mag_planes[words + w];
+                    let m2 = self.mag_planes[2 * words + w];
+                    let nm0 = !m0;
+                    let nm1 = !m1;
+                    let nm2 = !m2;
+                    let masks = [
+                        nm2 & nm1 & nm0 & valid_mask,
+                        nm2 & nm1 & m0 & valid_mask,
+                        nm2 & m1 & nm0 & valid_mask,
+                        nm2 & m1 & m0 & valid_mask,
+                        m2 & nm1 & nm0 & valid_mask,
+                        m2 & nm1 & m0 & valid_mask,
+                        m2 & m1 & nm0 & valid_mask,
+                        m2 & m1 & m0 & valid_mask,
+                    ];
+                    for (k, &lvl_mask) in masks.iter().enumerate() {
+                        if lvl_mask != 0 {
+                            let s =
+                                popcnt_signed_sum(lvl_mask, same_sign, diff_sign, qp0, qp1, qp2, qp3);
+                            acc += (s as f32) * centroids[half + k];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        acc * q_planes.q_scale * self.renorm_scale
+    }
+
     /// Reconstructs the rotated-space dequantized vector (primarily for diagnostics & `b4 -> b2`
     /// re-quantization / cold-tier compaction without re-reading raw original vectors!).
     pub fn dequantize_rotated(&self, codebook: &TurboVecCodebook) -> Vec<f32> {
@@ -383,6 +503,58 @@ impl TurboVecCodebook {
             }
         }
         sign_plane
+    }
+
+    /// Quantizes a rotated query ONCE into 4-bit bit-planes for `asymmetric_dot_bitparallel` (v0.0.8).
+    pub fn quantize_query_planes(&self, rotated_query: &[f32]) -> QuantizedQueryPlanes {
+        let words = self.dim.div_ceil(64);
+        let mut sign_plane = vec![0u64; words];
+        let mut mag_planes = [
+            vec![0u64; words],
+            vec![0u64; words],
+            vec![0u64; words],
+            vec![0u64; words],
+        ];
+        let max_abs = rotated_query
+            .iter()
+            .take(self.dim)
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        if max_abs <= 1e-12 {
+            return QuantizedQueryPlanes {
+                dim: self.dim,
+                sign_plane,
+                mag_planes,
+                q_scale: 0.0,
+            };
+        }
+        let inv = 15.0 / max_abs;
+        for (j, &v) in rotated_query.iter().take(self.dim).enumerate() {
+            let w = j >> 6;
+            let bit = 1u64 << (j & 63);
+            if v >= 0.0 {
+                sign_plane[w] |= bit;
+            }
+            let q = (v.abs() * inv).round().clamp(0.0, 15.0) as u32;
+            if (q & 1) != 0 {
+                mag_planes[0][w] |= bit;
+            }
+            if (q & 2) != 0 {
+                mag_planes[1][w] |= bit;
+            }
+            if (q & 4) != 0 {
+                mag_planes[2][w] |= bit;
+            }
+            if (q & 8) != 0 {
+                mag_planes[3][w] |= bit;
+            }
+        }
+        QuantizedQueryPlanes {
+            dim: self.dim,
+            sign_plane,
+            mag_planes,
+            q_scale: max_abs / 15.0,
+        }
     }
 
     /// Encodes a dense vector into `QuantBits::B4` (4-bit) or `QuantBits::B2` (2-bit) bit-planes

@@ -110,6 +110,7 @@ impl LazySweepScheduler {
             enable_lazysweep,
             true,
             None,
+            false,
         )
     }
 
@@ -129,6 +130,7 @@ impl LazySweepScheduler {
         enable_lazysweep: bool,
         enable_chunk_alignment: bool,
         blendable_per_pos: Option<&[bool]>,
+        enable_stale_clash_floor: bool,
     ) -> SweepDecision {
         self.turns_since_sweep += 1;
 
@@ -258,10 +260,20 @@ impl LazySweepScheduler {
             (stale_killed_tokens as f64 / current_tokens.max(1) as f64).clamp(0.0, 1.0);
         let u_eff = (current_tokens as f64 / effective_window.max(2048) as f64).clamp(0.0, 4.0);
         let rot_economic_weight = pricing.c_prefill() * (effective_window.max(2048) as f64) * 0.24;
+        let blend_r = if pricing.supports_cache_blend && enable_chunk_alignment {
+            pricing.blend_recompute_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let clash_util = if enable_stale_clash_floor {
+            (u_eff * u_eff).max(1.0 - blend_r)
+        } else {
+            u_eff * u_eff
+        };
         let clash_rent = pricing.c_prefill()
             * (stale_killed_tokens as f64)
             * stale_clash_ratio
-            * (u_eff * u_eff)
+            * clash_util
             * 0.50;
         let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot + clash_rent;
         self.accumulated_rent += r_t;
@@ -285,11 +297,6 @@ impl LazySweepScheduler {
             pricing.cache_block_tokens.max(1)
         } else {
             1
-        };
-        let blend_r = if pricing.supports_cache_blend && enable_chunk_alignment {
-            pricing.blend_recompute_ratio.clamp(0.0, 1.0)
-        } else {
-            1.0
         };
 
         // Horizon estimate H_hat derived from break-even ratio (write - cache) / cache (no magic constant!).

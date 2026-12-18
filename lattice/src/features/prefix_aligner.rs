@@ -89,9 +89,10 @@ pub fn compute_rolling_chunk_chain(
         let mut remaining = *toks;
         let mut slice_idx = 0usize;
         while remaining > 0 {
+            use std::fmt::Write as _;
             let need = chunk_size - chunk_fill;
             let take = remaining.min(need);
-            chunk_buf.push_str(&format!("{msg_idx}:{slice_idx}:{take}:{mhash};"));
+            let _ = write!(chunk_buf, "{msg_idx}:{slice_idx}:{take}:{mhash};");
             chunk_fill += take;
             remaining -= take;
             slice_idx += 1;

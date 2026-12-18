@@ -1,10 +1,49 @@
 use crate::error::{LatticeError, Result};
-use crate::features::prefix_aligner::{compute_rolling_chunk_chain, diff_rolling_chunk_chains};
 use crate::invariants::TailArtifactManifest;
 use crate::store::MerkleStore;
 use crate::types::{ArtifactHash, DagNode, ModelSpec, NodeId, NodeKind, ProviderKind, ProviderPricing};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+
+/// Collision-free memoization key for immutable rendered `ToolSpan` result messages
+/// (`NodeId` + outcome variant + BLAKE3 hash + exact content byte len + blend + role + breakpoint).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ToolResultCacheKey {
+    node_id: NodeId,
+    outcome_tag: u8,
+    outcome_hash: ArtifactHash,
+    content_len: usize,
+    blend_framed: bool,
+    role_is_user: bool,
+    cache_breakpoint: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ToolResultCacheHint {
+    node_id: NodeId,
+    outcome_tag: u8,
+    outcome_hash: ArtifactHash,
+    content_len: usize,
+    blend_framed: bool,
+    role_is_user: bool,
+}
+
+/// Zero-allocation byte counter for exact `serde_json` wire byte length computation.
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// BPE-safe padded LMCache CacheBlend segment delimiter (prevents cross-boundary token merges).
 pub const LMCACHE_BLEND_SEPARATOR: &str = "\n # # \n";
@@ -65,16 +104,29 @@ pub struct MaterializedPrompt {
 #[derive(Debug, Default, Clone)]
 pub struct PrefixStabilityMonitor {
     last_message_hashes: Vec<(String, usize)>, // (sha256 of canonical message, est_tokens)
-    last_chunk_chain: Vec<String>,
+    last_immutable_units: Vec<(String, usize)>,
+    last_cache_salt: String,
     seen_blend_segments: HashSet<String>,
     last_zone0_hash: Option<ArtifactHash>,
     zone0_bust_count: u64,
     last_chunk_bleed_tokens: usize,
     last_first_diverged_chunk: Option<usize>,
     cumulative_chunk_bleed_tokens: u64,
+    /// Zero-collision memoization of `(stable_sha256, exact_json_wire_bytes)` for immutable
+    /// historical `ToolSpan` result messages (eliminates O(T^2 * bytes) JSON + SHA-256 re-hashing!).
+    result_wire_cache: HashMap<ToolResultCacheKey, (String, usize)>,
 }
 
 impl PrefixStabilityMonitor {
+    /// Returns the most recently emitted canonical message SHA-256 hashes (reused by `PrefixCacheAligner`
+    /// so we never run a redundant second full-prompt SHA-256 pass on the same turn!).
+    pub fn last_stable_hashes(&self) -> Vec<String> {
+        self.last_message_hashes
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect()
+    }
+
     pub fn zone0_bust_count(&self) -> u64 {
         self.zone0_bust_count
     }
@@ -93,11 +145,13 @@ impl PrefixStabilityMonitor {
 
     pub fn reset(&mut self) {
         self.last_message_hashes.clear();
-        self.last_chunk_chain.clear();
+        self.last_immutable_units.clear();
+        self.last_cache_salt.clear();
         self.seen_blend_segments.clear();
         self.last_zone0_hash = None;
         self.last_chunk_bleed_tokens = 0;
         self.last_first_diverged_chunk = None;
+        self.result_wire_cache.clear();
     }
 
     /// Computes exact prefix-cache reuse ratio against previous turn's emitted message sequence.
@@ -157,11 +211,6 @@ impl PrefixStabilityMonitor {
 
         let total_toks: usize = msg_hashes.iter().map(|(_, t)| *t).sum();
         let block_tokens = pricing.cache_block_tokens.max(1);
-        let curr_chain = if pricing.supports_prefix_cache && block_tokens > 1 {
-            compute_rolling_chunk_chain(immutable_chunk_units, block_tokens, cache_salt)
-        } else {
-            Vec::new()
-        };
 
         if !pricing.supports_prefix_cache || self.last_message_hashes.is_empty() || total_toks == 0 {
             if pricing.supports_cache_blend && enable_chunk_alignment {
@@ -174,7 +223,8 @@ impl PrefixStabilityMonitor {
                 }
             }
             self.last_message_hashes = msg_hashes;
-            self.last_chunk_chain = curr_chain;
+            self.last_immutable_units = immutable_chunk_units.to_vec();
+            self.last_cache_salt = cache_salt.to_string();
             self.last_chunk_bleed_tokens = 0;
             self.last_first_diverged_chunk = None;
             return (0, 0.0, 0, None);
@@ -186,7 +236,8 @@ impl PrefixStabilityMonitor {
             let shared = prev_total.min(total_toks);
             let ratio = (shared as f64 / total_toks as f64).clamp(0.0, 0.99);
             self.last_message_hashes = msg_hashes;
-            self.last_chunk_chain = curr_chain;
+            self.last_immutable_units.clear();
+            self.last_cache_salt = cache_salt.to_string();
             self.last_chunk_bleed_tokens = 0;
             self.last_first_diverged_chunk = None;
             return (shared, ratio, 0, None);
@@ -205,15 +256,42 @@ impl PrefixStabilityMonitor {
         }
 
         // Symmetric physical server KV billing: floor shared prefix to `cache_block_tokens`
-        // and enforce `min_cache_prefix_tokens`, verified against immutable byte-anchored chain!
+        // and enforce `min_cache_prefix_tokens`, computing exact `first_diverged_chunk_idx` in
+        // O(|messages|) directly from immutable message units + salt (100% bit-exact with rolling
+        // SHA-256 chain diff without allocating thousands of intermediate chunk strings per turn!).
         let (prefix_hit_toks, bleed_toks, first_div) = if block_tokens > 1 {
-            let report = diff_rolling_chunk_chains(
-                &self.last_chunk_chain,
-                &curr_chain,
-                raw_shared_toks,
-                block_tokens,
-                pricing.min_cache_prefix_tokens,
-            );
+            let prev_total_units: usize = self.last_immutable_units.iter().map(|(_, t)| *t).sum();
+            let curr_total_units: usize = immutable_chunk_units.iter().map(|(_, t)| *t).sum();
+            let prev_chunks = prev_total_units / block_tokens;
+            let curr_chunks = curr_total_units / block_tokens;
+            let first_div = if self.last_cache_salt != cache_salt {
+                if curr_chunks > 0 { Some(0) } else { None }
+            } else {
+                let mut shared_units = 0usize;
+                let mut diverged_msg = false;
+                for (a, b) in self.last_immutable_units.iter().zip(immutable_chunk_units.iter()) {
+                    if a == b {
+                        shared_units += b.1;
+                    } else {
+                        diverged_msg = true;
+                        break;
+                    }
+                }
+                let matched_chunks = (shared_units / block_tokens).min(prev_chunks).min(curr_chunks);
+                if diverged_msg {
+                    if matched_chunks < prev_chunks.min(curr_chunks)
+                        || (curr_chunks > prev_chunks && prev_chunks > 0)
+                    {
+                        Some(matched_chunks)
+                    } else {
+                        None
+                    }
+                } else if curr_chunks > prev_chunks && prev_chunks > 0 {
+                    Some(prev_chunks)
+                } else {
+                    None
+                }
+            };
             let floored = (raw_shared_toks / block_tokens) * block_tokens;
             let eff = if floored >= pricing.min_cache_prefix_tokens {
                 floored
@@ -221,7 +299,7 @@ impl PrefixStabilityMonitor {
                 0
             };
             let bleed = raw_shared_toks.saturating_sub(eff);
-            (eff, bleed, report.first_diverged_chunk_idx)
+            (eff, bleed, first_div)
         } else if pricing.min_cache_prefix_tokens > 0 {
             if raw_shared_toks >= pricing.min_cache_prefix_tokens {
                 (raw_shared_toks, 0, None)
@@ -254,7 +332,8 @@ impl PrefixStabilityMonitor {
         let ratio = (effective_total_hit as f64 / total_toks as f64).clamp(0.0, 1.0);
 
         self.last_message_hashes = msg_hashes;
-        self.last_chunk_chain = curr_chain;
+        self.last_immutable_units = immutable_chunk_units.to_vec();
+        self.last_cache_salt = cache_salt.to_string();
         self.last_chunk_bleed_tokens = bleed_toks;
         self.last_first_diverged_chunk = first_div;
         self.cumulative_chunk_bleed_tokens += bleed_toks as u64;
@@ -319,6 +398,8 @@ impl ProtocolAdapter {
     ) -> Result<MaterializedPrompt> {
         let mut messages: Vec<RenderedMessage> = Vec::with_capacity(ordered_nodes.len() * 2 + 2);
         let mut blend_flags: Vec<bool> = Vec::with_capacity(ordered_nodes.len() * 2 + 2);
+        let mut result_cache_hints: Vec<Option<ToolResultCacheHint>> =
+            Vec::with_capacity(ordered_nodes.len() * 2 + 2);
         let mut blend_segment_count = 0usize;
         let mut portal_mask: Option<Vec<bool>> = if model.pricing.supports_portal_visibility {
             Some(Vec::new())
@@ -350,6 +431,7 @@ impl ProtocolAdapter {
             cache_breakpoint: model.provider == ProviderKind::Anthropic,
         });
         blend_flags.push(false);
+        result_cache_hints.push(None);
         if let Some(mask) = &mut portal_mask {
             mask.push(true);
         }
@@ -390,6 +472,7 @@ impl ProtocolAdapter {
                     );
                     if messages.len() > prev_len {
                         blend_flags.push(false);
+                        result_cache_hints.push(None);
                     }
                 }
                 NodeKind::Assistant {
@@ -416,6 +499,7 @@ impl ProtocolAdapter {
                     );
                     if messages.len() > prev_len {
                         blend_flags.push(false);
+                        result_cache_hints.push(None);
                     }
                 }
                 NodeKind::ToolSpan(ts) => {
@@ -452,6 +536,19 @@ impl ProtocolAdapter {
                     } else {
                         raw_body
                     };
+                    let outcome_tag = match &ts.outcome {
+                        crate::types::Outcome::Full { .. } => 0u8,
+                        crate::types::Outcome::Crushed { .. } => 1u8,
+                        crate::types::Outcome::Stub { .. } => 2u8,
+                    };
+                    let result_hint = Some(ToolResultCacheHint {
+                        node_id: node.id,
+                        outcome_tag,
+                        outcome_hash: ts.outcome.hash().clone(),
+                        content_len: framed_body.len(),
+                        blend_framed: should_frame_blend,
+                        role_is_user: model.provider == ProviderKind::Anthropic,
+                    });
                     let result_msg = RenderedMessage {
                         role: result_role.to_string(),
                         content: framed_body,
@@ -466,6 +563,8 @@ impl ProtocolAdapter {
                     messages.push(result_msg);
                     blend_flags.push(false);
                     blend_flags.push(should_frame_blend);
+                    result_cache_hints.push(None);
+                    result_cache_hints.push(result_hint);
                     if let Some(mask) = &mut portal_mask {
                         mask.push(is_visible);
                         mask.push(is_visible);
@@ -491,6 +590,7 @@ impl ProtocolAdapter {
                     );
                     if messages.len() > prev_len {
                         blend_flags.push(false);
+                        result_cache_hints.push(None);
                     }
                 }
             }
@@ -523,6 +623,7 @@ impl ProtocolAdapter {
             cache_breakpoint: false,
         });
         blend_flags.push(false);
+        result_cache_hints.push(None);
         if let Some(mask) = &mut portal_mask {
             mask.push(true);
         }
@@ -537,22 +638,58 @@ impl ProtocolAdapter {
         let mut msg_hashes = Vec::with_capacity(messages.len());
         let mut immutable_chunk_units = Vec::with_capacity(messages.len());
 
-        for msg in &messages {
-            let wire = serde_json::to_string(msg)?;
-            let b = wire.len();
+        for (idx, msg) in messages.iter().enumerate() {
+            let cache_key = result_cache_hints.get(idx).and_then(|opt| {
+                opt.as_ref().map(|h| ToolResultCacheKey {
+                    node_id: h.node_id,
+                    outcome_tag: h.outcome_tag,
+                    outcome_hash: h.outcome_hash.clone(),
+                    content_len: h.content_len,
+                    blend_framed: h.blend_framed,
+                    role_is_user: h.role_is_user,
+                    cache_breakpoint: msg.cache_breakpoint,
+                })
+            });
+            let (stable_h, b) = if let Some(ref key) = cache_key {
+                if let Some((cached_h, cached_b)) = monitor.result_wire_cache.get(key) {
+                    (cached_h.clone(), *cached_b)
+                } else {
+                    let mut counter = ByteCounter(0);
+                    serde_json::to_writer(&mut counter, msg)?;
+                    let bytes_len = counter.0;
+                    let h = crate::features::PrefixCacheAligner::hash_stable_message_bytes(
+                        &msg.role,
+                        &msg.content,
+                        msg.tool_call_id.as_deref(),
+                        msg.tool_name.as_deref(),
+                        msg.tool_args_json.as_deref(),
+                        msg.reasoning_content.as_deref(),
+                        msg.reasoning_signature.as_deref(),
+                    );
+                    monitor
+                        .result_wire_cache
+                        .insert(key.clone(), (h.clone(), bytes_len));
+                    (h, bytes_len)
+                }
+            } else {
+                let mut counter = ByteCounter(0);
+                serde_json::to_writer(&mut counter, msg)?;
+                let bytes_len = counter.0;
+                let h = crate::features::PrefixCacheAligner::hash_stable_message_bytes(
+                    &msg.role,
+                    &msg.content,
+                    msg.tool_call_id.as_deref(),
+                    msg.tool_name.as_deref(),
+                    msg.tool_args_json.as_deref(),
+                    msg.reasoning_content.as_deref(),
+                    msg.reasoning_signature.as_deref(),
+                );
+                (h, bytes_len)
+            };
             let t = ((b as f64) / bytes_per_token.max(1.0)).ceil() as usize;
             let stable_units = (b / 4).max(1);
             total_bytes += b;
             total_tokens_est += t;
-            let stable_h = crate::features::PrefixCacheAligner::hash_stable_message_bytes(
-                &msg.role,
-                &msg.content,
-                msg.tool_call_id.as_deref(),
-                msg.tool_name.as_deref(),
-                msg.tool_args_json.as_deref(),
-                msg.reasoning_content.as_deref(),
-                msg.reasoning_signature.as_deref(),
-            );
             immutable_chunk_units.push((stable_h.clone(), stable_units));
             msg_hashes.push((stable_h, t));
         }

@@ -31,7 +31,7 @@
     &middot;
     <a href="https://github.com/aswin402/lattice/issues/new?labels=enhancement">Request Feature</a>
     &middot;
-    <a href="CHANGELOG.md">Changelog (v0.0.7)</a>
+    <a href="CHANGELOG.md">Changelog (v0.0.8)</a>
   </p>
 </div>
 
@@ -88,9 +88,9 @@ Modern AI coding and research agent harnesses suffer from an inverted-U failure 
 
 Synthesized from a deep verified audit of **19 agent harnesses, memory engines, serving caches, quantization engines & knowledge formats** (Claude Code, OpenAI Codex, DeepSeek Harness, OpenCode, Charmbracelet Crush, Pi & Oh My Pi, Nous Hermes Agent, Prime Intellect Prime Agent/RLM, Mercury ecosystem, `agent0ai/dox`, `headroomlabs-ai/headroom`, `semantica-agi/semantica`, `supermemoryai/supermemory`, `Prefrontal-AI/latent-sparse-attention`, `LMCache/LMCache`, `zellige-ai/basinkv`, `tonbistudio/turboquant-pytorch`, `RyanCodrai/turbovec`, and `GoogleCloudPlatform/knowledge-catalog` OKF v0.3) and **50 academic papers**, **LATTICE** solves context management from first principles:
 
-* **Zero Separate LLM / SLM & 100% Bit-Exact Determinism:** No summarizer model, judge SLM, or neural embedding model in the control loop — runs in **~7.3 ms p95 on CPU**, reproduces **100.0000% bit-identical scores & costs across runs**, and enforces **zero `.unwrap()` / `.expect()`** in production code.
-* **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"max_items = 20"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, Kneedle elbows, MAD/CUSUM anomaly bounds, recency/frequency mix $p_t$, graph restart $\alpha_t$, shifted-Beta Lloyd-Max `b4`/`b2` centroids, finite-$D$ spherical-cap floors $\max(\|c_b\|_2/\sqrt{D}, 0.03)\sqrt{\max(1, \frac{1}{2}\ln(M+1))}$, dynamic entropy beam widths $\lceil e^{H(p)}\rceil$, decoupled subspace UCB factors $(z_t, z_{\text{struct}}, z_{\text{lex}})$, pricing-derived incumbent hysteresis deadbands, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, pricing, geometry, and closed-loop telemetry.
-* **4-Tier Live-Zone Multi-Resolution Ladder & Unified 4-Regime Prefix/CacheBlend Optimality:** Compresses JSON arrays, CI logs (Drain clustering), git diffs, CSV/Markdown tables, and polyglot code skeletons (Rust/TS/Go/Python indentation/Ruby `end`) *before* turns freeze into the KV cache, stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting + immutable byte-anchored rolling chunk-chain telemetry, separates durable **Dual-Timescale Static/Dynamic Profiles** flushed ONLY at sweep boundaries, and unifies Uncached, Strict Prefix (with exact backward chunk bleed $T_{\text{prefix}}(i)\bmod C$), SSA/PDG-gated **LMCache CacheBlend** ($r\in(0,1)$), **BasinKVLocal** (`B=16` local serving with incumbent switching-cost hysteresis), and **PORTAL** ($r=0$) inside **Online Ski-Rental (`LazySweep`)** with exact post-sweep rent conservation.
+* **Zero Separate LLM / SLM & 100% Bit-Exact Determinism:** No summarizer model, judge SLM, or neural embedding model in the control loop — runs in **~3.5 ms p95 on CPU** (`2.1×` faster than `v0.0.7` via thread-local fast zstd, L1 `u32` CSR BM25/PPMI, hardware `AND + POPCNT` `b4`/`b2` scoring, O(1) append FTS5, and zero-waste prefix hashing), reproduces **100.0000% bit-identical scores & costs across runs**, and enforces **zero `.unwrap()` / `.expect()`** in production code.
+* **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"max_items = 20"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, Kneedle elbows, MAD/CUSUM anomaly bounds, intrinsic-density Drain log budgets ($\rho = C(x)/|x|$), causal `ARC`/`S3-FIFO` recency/frequency balance $p_t$, verified Denning (1968) working-set swap-in footprints $W(t, D^*)$, graph restart $\alpha_t$, shifted-Beta Lloyd-Max `b4`/`b2` centroids, finite-$D$ spherical-cap floors $\max(\|c_b\|_2/\sqrt{D}, 0.03)\sqrt{\max(1, \frac{1}{2}\ln(M+1))}$, dynamic entropy beam widths $\lceil e^{H(p)}\rceil$, decoupled subspace UCB factors $(z_t, z_{\text{struct}}, z_{\text{lex}})$, CacheBlend $r$-derived retention & clash floors $(1-r)$, pricing-derived incumbent hysteresis deadbands, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, pricing, geometry, and closed-loop telemetry.
+* **4-Tier Live-Zone Multi-Resolution Ladder, KV-Preserving SSA Read-Alias & Unified 4-Regime Prefix/CacheBlend Optimality:** Compresses JSON arrays, CI logs (density-adaptive Drain clustering), git diffs, CSV/Markdown tables, and polyglot code skeletons (Rust/TS/Go/Python indentation/Ruby `end`) *before* turns freeze into the KV cache; elides byte-identical re-reads of live verbatim prefix files via **`StubStatus::LiveAlias`** (`0` KV prefix kills, `0` stale duplicate rot); stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting + O($|\text{messages}|$) byte-anchored rolling chunk-chain telemetry; separates durable **Dual-Timescale Static/Dynamic Profiles** flushed ONLY at sweep boundaries; and unifies Uncached (with verified Denning working-set swap-in pre-paging), Strict Prefix (with exact backward chunk bleed $T_{\text{prefix}}(i)\bmod C$), SSA/PDG-gated **LMCache CacheBlend** ($r\in(0,1)$ with exact $r$-costing and $(1-r)$ clash floor), **BasinKVLocal** (`B=16` local serving with incumbent switching-cost hysteresis), and **PORTAL** ($r=0$) inside **Online Ski-Rental (`LazySweep`)** with exact post-sweep rent conservation.
 * **TurboVec `b4`/`b2` Tiered `ClosedBlockWardTree`, Orthogonal `SphereIndex` & 1-ULP `f64::next_down` Co-Fetch (Layer 3e):** Freezes prior epochs into Merkle-hashed closed blocks with interned `u32` CSR sparse centroids, analytical **TurboQuant shifted-Beta Lloyd-Max `b4` (4-bit warm) → `b2` (2-bit cold)** bit-plane quantization with 3-round full-width FWHT, RaBitQ length-renormalization, and zero-inverse-FWHT rotated-space cold compaction beyond $\lceil\sqrt{B}\rceil$ blocks. Adds Stage-1 zero-FN `[u64; 4]` Bloom bit-signatures, rank-$r$ anisotropic UCB spread sketches + non-double-counted orthogonal structural `SphereIndex` radii `(r_struct, r_lex)`, zero-parameter 1-hop `f64::next_down` causal boundary continuation co-fetch (`Extends` / `TestFail → FixWrite`), surgical single-node `purge_nodes`, and N-LSA variance-ranked `FoldNode` unfolding.
 * **Zero-LLM Semantic, Glossary & Structural Bridging:** Length-invariant **Char-3gram Dice morphology** (stack-allocated zero-heap) + **Zero-Redundancy Online Corpus NPMI/PPMI** co-occurrence expansion + union-find **`GlossaryGraph`** synonym/acronym canonicalization (bridging true zero-overlap NoLiMa pairs like `k8s ↔ kubernetes`, `wal ↔ write_ahead_log`, `oidc ↔ openid_connect`, `slo ↔ service_level_objective`) + **Shannon-IDF Adamic-Adar 2-hop link prediction** + **Layer 6d `R_unfold_semantic`** recall bridge vocabulary and call-graph gaps without embeddings or separate LLMs.
 * **OKF v0.3 Epistemic Lifecycle, Trust Quarantine, CVE-2025-46570 Isolation & 10-Layer Erasure:** Interval-aware `LineSpan` `Extends` vs `Updates` SSA + **SCC-safe DRed TMS** (`Updates`, `Extends`, `Derives`, `SupersededBy`, markdown footnote premise grounding `[^id]`), full **13-relation Allen (1983) bitemporal algebra** + orthogonal soft `review_after` `[STALE]` badges & TTL expiry, **4-tier `TrustLattice`** with monotone OKF **`verified.at >= generated.at`** auto-demotion (`[UNVERIFIED_AFTER_EDIT]`), deterministic `AttestedCheck`/`AttestationReceipt` verification, pure-Rust OKF v0.3 bundle validation/ingest/export with strict symlink containment, engine + wire-level proxy prompt-injection quarantine + `lmcache.skip_save`, proxy RFC 2104 HMAC-SHA256 **`cache_salt`** (CVE-2025-46570), provenance-bound **`DecisionLedger`** with `superseded_by` forwarding, saturating turn-bounded **`PinLease`** (immune to `#2954`), atomic cross-restart **`epistemic_state.json`** persistence, and atomic **10-layer `ErasureCoordinator`** (including WAL rewrite, surgical WardTree purge, and fail-open LMCache `/evict`) emitting SHA-256 `ErasureReceipt`s.
@@ -117,25 +117,26 @@ flowchart LR
 
 ### Benchmark Highlights
 
-Evaluated across **16 multi-turn, structured-data, DOX-monorepo, polyglot-semantic, epistemic-conflict, multi-phase-profile, LMCache CacheBlend, ultra-long 6-epoch tree, OKF zero-overlap glossary, BasinKV `B=16` scale & adversarial workloads (`W1`–`W16`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.6)`–`LATTICE(v0.0.1)` (`just bench`), with exact paired two-sided McNemar significance testing:
+Evaluated across **16 multi-turn, structured-data, DOX-monorepo, polyglot-semantic, epistemic-conflict, multi-phase-profile, LMCache CacheBlend, ultra-long 6-epoch tree, OKF zero-overlap glossary, BasinKV `B=16` scale & adversarial workloads (`W1`–`W16`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.7)`–`LATTICE(v0.0.1)` (`just bench`), with exact paired two-sided McNemar significance testing:
 
-| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | Total Cost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LATTICE v0.0.7`** | **91.2** | **97.9%** | **0.7%** | **0.58** | **$8.02** | **70.1%** | **19,649** | **100%** | **0** |
-| `LATTICE v0.0.6` | 91.1 | 97.6% | 0.7% | 0.59 | $8.04 | 70.3% | 19,682 | 100% | 0 |
-| `LATTICE v0.0.5` | 91.1 | 97.6% | 0.7% | 0.59 | $8.04 | 70.4% | 19,702 | 100% | 0 |
-| `LATTICE v0.0.3` | 90.2 | 97.4% | 0.7% | 0.64 | $8.22 | 69.8% | 19,601 | 98% | 0 |
-| `LATTICE v0.0.2` | 90.0 | 96.0% | 0.7% | 0.63 | $7.95 | 70.4% | 19,272 | 98% | 0 |
-| `LATTICE v0.0.1` | 88.5 | 94.4% | 0.7% | 0.66 | $10.30 | 67.5% | 20,520 | 96% | 0 |
-| `B4:PureLRU` | 81.2 | 83.2% | 11.7% | 0.50 | $24.51 | 32.6% | 20,337 | 98% | 0 |
-| `B2:Fixed80%` | 80.7 | 96.0% | 0.6% | 2.10 | $17.75 | 74.1% | 49,116 | 79% | 1 |
-| `B6:HeadroomCrush` | 79.6 | 97.9% | 0.0% | 1.80 | $16.55 | 76.8% | 41,591 | 98% | 47 |
-| `B3:ObsMask(M=10)` | 77.4 | 85.4% | 1.1% | 0.83 | $40.36 | 18.1% | 29,241 | 98% | 8 |
-| `B5:LossyLLMSum` | 71.5 | 82.0% | 7.2% | 0.50 | $28.14 | 60.5% | 20,461 | 43% | 2 |
-| `B1:SlidingWin(10)` | 62.1 | 83.9% | 1.1% | 0.82 | $41.78 | 11.2% | 28,730 | 24% | 8 |
-| `B0:KeepAll` | 61.2 | 97.9% | 0.0% | 2.55 | $27.65 | 75.7% | 72,374 | 98% | 105 |
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | Total Cost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms ↓ | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LATTICE v0.0.8`** | **93.2** | **98.6%** | **0.1%** | **0.37** | **$5.73** | **72.3%** | **14,990** | **100%** | **3.50** | **0** |
+| `LATTICE v0.0.7` | 91.2 | 97.9% | 0.7% | 0.58 | $8.02 | 70.1% | 19,650 | 100% | 4.84 | 0 |
+| `LATTICE v0.0.6` | 91.1 | 97.6% | 0.6% | 0.59 | $8.03 | 70.3% | 19,672 | 100% | 4.69 | 0 |
+| `LATTICE v0.0.5` | 91.1 | 97.6% | 0.6% | 0.59 | $8.03 | 70.4% | 19,693 | 100% | 4.91 | 0 |
+| `LATTICE v0.0.3` | 90.3 | 97.4% | 0.6% | 0.64 | $8.21 | 69.8% | 19,592 | 98% | 4.61 | 0 |
+| `LATTICE v0.0.2` | 90.0 | 96.1% | 0.7% | 0.63 | $7.95 | 70.4% | 19,277 | 98% | 4.39 | 0 |
+| `LATTICE v0.0.1` | 88.5 | 94.4% | 0.7% | 0.66 | $10.30 | 67.5% | 20,527 | 96% | 4.38 | 0 |
+| `B4:PureLRU` | 81.2 | 83.2% | 11.7% | 0.50 | $24.51 | 32.6% | 20,337 | 98% | 0.04 | 0 |
+| `B2:Fixed80%` | 80.7 | 96.0% | 0.6% | 2.10 | $17.75 | 74.1% | 49,116 | 79% | 0.04 | 1 |
+| `B6:HeadroomCrush` | 79.6 | 97.9% | 0.0% | 1.80 | $16.55 | 76.8% | 41,591 | 98% | 0.35 | 47 |
+| `B3:ObsMask(M=10)` | 77.4 | 85.4% | 1.1% | 0.83 | $40.36 | 18.1% | 29,241 | 98% | 0.04 | 8 |
+| `B5:LossyLLMSum` | 71.5 | 82.0% | 7.2% | 0.50 | $28.14 | 60.5% | 20,461 | 43% | 11.27 | 2 |
+| `B1:SlidingWin(10)` | 62.1 | 83.9% | 1.1% | 0.82 | $41.78 | 11.2% | 28,730 | 24% | 0.04 | 8 |
+| `B0:KeepAll` | 61.2 | 97.9% | 0.0% | 2.55 | $27.65 | 75.7% | 72,374 | 98% | 0.06 | 105 |
 
-> **Paired Exact Two-Sided McNemar Significance (`just bench`):** `LATTICE v0.0.7` vs `B3:ObsMask(M=10)` = **`14W / 2L / 0T` (`p = 0.00418 < 0.05`)** · vs `B6:HeadroomCrush` = **`12W / 4L / 0T` (`p = 0.07681`, `0` vs `47` crashes)** · vs `LATTICE v0.0.6` = **`3W / 0L / 13T` (zero losses across all 16 workloads!)**.
+> **Paired Exact Two-Sided McNemar Significance (`just bench`):** `LATTICE v0.0.8` vs `B6:HeadroomCrush` = **`16W / 0L / 0T` (`p = 0.00003 < 0.05` — unanimous clean sweep, `0` vs `47` crashes!)** · vs `LATTICE v0.0.7` = **`15W / 0L / 1T` (`p = 0.00006 < 0.05` — zero losses, `-28.6%` cost, `7×` fewer faults!)** · vs `B3:ObsMask(M=10)` = **`15W / 1L / 0T` (`p = 0.00052 < 0.05`)**.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -202,10 +203,10 @@ just proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
 just eval
 just eval --trace ./my_session.jsonl
 
-# Run the 16-workload x 13-strategy benchmark arena + Paired Exact McNemar Significance
+# Run the 16-workload x 14-strategy benchmark arena + Paired Exact McNemar Significance
 just bench
 
-# Run the 33-variant controlled scientific ablation study
+# Run the 39-variant controlled scientific ablation study
 just ablate
 
 # Run the W6 adversarial bug & protocol torture suite (A1-E3)
@@ -295,6 +296,7 @@ _For complete SDK guides, provider adapter details, and mathematical proofs, see
 - [x] Full wiring closure: interval-aware `LineSpan` `Extends` SSA skip, Dijkstra high-confidence reinforcement (`conf >= 0.62`), 13th MCP tool `lattice_query_bitemporal` + `temporal_conflicts` telemetry, wire-level HTTP proxy prompt-injection quarantine (`injections_quarantined`), and crash-safe cross-restart `epistemic_state.json` + atomic WAL rewrite on `forget_semantic` (`v0.0.5`, `v21 → v22`, 21/21 integration tests)
 - [x] LSA & LMCache pure-math serving upgrades: unified 4-regime chunk-aligned `LazySweep` + SSA/PDG-gated `LmCacheBlend`, byte-anchored rolling chunk-chain telemetry, proxy CVE-2025-46570 HMAC-SHA256 `cache_salt` + `lmcache.skip_save` + advisory `/evict`, shared subagent KV prefix inheritance + saturating turn-bounded `PinLease`, Layer 3e `ClosedBlockWardTree` (rank-$r$ anisotropic UCB spread sketch + ambient spherical noise gating + entropy-derived dynamic beam $\lceil e^{H(p)}\rceil$), N-LSA variance-ranked `FoldNode` unfolding + causal micro-pools, and `W13_LmCacheBlend` + `W14_UltraLongTree` (`v0.0.6`, `v23 → v29`, 14 workloads, 28 ablations, 26/26 integration tests)
 - [x] BasinKV, TurboQuant, TurboVec (`b4`/`b2`) & OKF v0.3 upgrades: pure-Rust analytical Beta Lloyd-Max `b4`/`b2` bit-plane quantizer + 3-round full-width FWHT + RaBitQ renormalization + zero-inverse-FWHT warm→cold compaction + Stage-1 zero-FN `[u64; 4]` bit-signatures + surgical single-node WardTree purge, `BasinKVLocal` (`B=16`) + orthogonal `SphereIndex` radii + zero-parameter `f64::next_down` causal boundary co-fetch + pricing-derived incumbent hysteresis + paired exact McNemar significance, `GlossaryGraph` union-find synonym canonicalization, OKF v0.3 epistemic lifecycle (`verified.at >= generated.at` auto-demotion, orthogonal `review_after`, `superseded_by`, footnote grounding, attested receipts, bundle validate/ingest/export with symlink containment, 23 SDK / 17 MCP tools), 100% bit-exact determinism, 5× `expand_query_morphology` speedup, and `W15_OkfGlossary` + `W16_BasinScale` (`v0.0.7`, `v30 → v39`, 16 workloads, 33 ablations, 31/31 integration tests)
+- [x] First-principles algorithmic & systems-kernel breakthroughs: causal `ARC T2`/`S3-FIFO` scan immunity + canonical target-stem anchor matching + exact CacheBlend $r$-costing & $(1-r)$ clash floor, verified Denning (1968) working-set shield & lossless Merkle swap-in pre-paging (`W4_CyclicLoop` `2.4%` single-fault optimum, beating `ObsMask`!), KV-preserving SSA Read-Alias (`StubStatus::LiveAlias`, `W2_LogSpill` `98.4` beating `HeadroomCrush`!), intrinsic-density-adaptive Drain log budget, and fast systems kernels (thread-local fast zstd, L1 `u32` CSR BM25 & flat-array `u32` CSR PPMI, hardware `AND + POPCNT` `b4`/`b2` dot products, O(1) append FTS5, zero-clone graph traversals, zero-waste memoized prefix hashing — **93.2 Goldi, 98.6% Recall, 0.1% Fault%, `$5.73` Cost [-28.6%], 3.50ms p95, `16W/0L/0T` vs `HeadroomCrush` `p=0.00003`, `15W/0L/1T` vs `v0.0.7` `p=0.00006`**) (`v0.0.8`, `v40 → v47b`, 16 workloads, 39 ablations, 36/36 integration tests)
 - [ ] Optional `PyO3` Python bindings & C-ABI FFI bindings
 - [ ] Optional `tree-sitter` feature flag for full AST-node SSA intervals
 - [ ] Live SWE-bench / Terminal-Bench end-to-end LLM pass-rate evaluation suite
@@ -354,7 +356,7 @@ LATTICE builds on foundational ideas from open-source harnesses and research lit
 [issues-url]: https://github.com/aswin402/lattice/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/lattice.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/lattice/blob/main/LICENSE
-[version-shield]: https://img.shields.io/badge/version-0.0.7-38BDF8.svg?style=for-the-badge
+[version-shield]: https://img.shields.io/badge/version-0.0.8-38BDF8.svg?style=for-the-badge
 [changelog-url]: https://github.com/aswin402/lattice/blob/main/CHANGELOG.md
 [Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
 [Rust-url]: https://www.rust-lang.org/

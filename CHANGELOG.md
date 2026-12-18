@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.8] - 2026-12-19
+
+### Added
+
+#### 1. Causal `ARC T2` / `S3-FIFO` Prior Hygiene, Canonical Target-Stem Matching & CacheBlend $r$-Costing (`lattice/src/engine.rs`, `optimizer.rs`, `cache/lazysweep.rs`, `types.rs`)
+- **Eliminated Chronological `ARC T2` Scan Pollution (`enable_causal_arc_prior`):** Removed blind chronological `prev`-turn promotion inside `index_ingested_node` — only touching the active turn's own resources (including all resources explicitly named on `User`/`Assistant` turns) plus genuine distinct SSA `data_producers`, restoring true S3-FIFO / ARC `T1` vs `T2` separation and slashing one-hit scan bloat across all 16 workloads (`W3_ScanAnchor`: `89.0 → 94.5`, Cost `-49%`; `W14_UltraLongTree`: `88.2 → 91.2`, Cost `-57%`; `W16_BasinScale`: `91.0 → 93.7`, Cost `-49%`).
+- **Canonical Target-Stem Anchor Recognition (`optimizer.rs`):** Matches canonical file stems (`>= 5` chars, e.g., `kernel_bus` → `src/kernel_bus.rs`, `crypto_vault` → `src/crypto_vault.rs`) explicitly named in pinned `UserMessage`s alongside full-path `ResourceKey`s, lifting `W12_MultiSessionProfile` to **`93.0` Goldi, `100.0%` Recall, `0.0%` Faults, `$0.0693` Cost (`-37.6%` vs `v0.0.7`)**.
+- **Exact EuroSys '25 CacheBlend $r$-Costing & LazySweep Clash Floor (`optimizer.rs`, `cache/lazysweep.rs`):** Prices read-only dataflow-decoupled CacheBlend chunks at their true HKVD recompute cost `delta_cost *= r` (`r = 0.15`), exempts distinct CacheBlend reference docs from pairwise prose-overlap interference, and floors `LazySweep` stale SSA clash utilization at `(u_eff * u_eff).max(1.0 - blend_r)` (zero hardcoded constants — identically `u_eff^2` on strict-prefix APIs where `blend_r = 1.0`, lifting `W13_LmCacheBlend` to **`94.6` Goldi, `$0.0865`, `84.3%` KVHit**).
+
+#### 2. Verified Denning (1968) Working-Set Shield & Lossless Merkle Swap-In / Pre-Paging (`lattice/src/cache/eviction.rs`, `control.rs`, `engine.rs`, `optimizer.rs`)
+- **Verified Working-Set Protection & Pre-Paging (`enable_denning_proactive_ws`):** Tracks exact `(stack_distance, ws_tokens)` footprints in `AdaptiveCachePrior`, triggering **strictly on verified Layer-1a SSA page faults** (zero false positives from internal S3-FIFO Small evictions on fault-free cached workloads) and resetting cleanly on JSD phase shifts (`on_phase_shift`). Expands `soft_envelope` via `OnlineController::on_denning_working_set`, syncs `cache_prior.set_capacity(soft_envelope)`, avoids double-recording `record_access` on fault turns (preserving exact LIRS `irr`), and proactively swaps in evicted `StubStatus::Offloaded` cyclic siblings from `verified_working_set_resources()` in exact next-access order directly from the lossless `MerkleStore`.
+- Collapses `W4_CyclicLoop` page faults to the **information-theoretic online optimum of 1 single cold-start discovery fault (`2.4%` vs `4.8%` in `v0.0.7` and `33.3%` ablated!)**, beating `B3:ObsMask(M=10)` (`80.0`) for the first time ever (**`80.2` Goldi #1 overall, `91.9%` Recall, `0.87` Rot, `$1.3112` Cost**) and cutting grand-mean `Fault%` **7× (`0.7% → 0.1%`)**.
+
+#### 3. KV-Preserving SSA Read-Alias Elision (`StubStatus::LiveAlias`) (`lattice/src/types.rs`, `compiler/ssa.rs`, `engine.rs`)
+- **`enable_ssa_read_alias`:** Adds `SsaTracker::find_live_identical_read` and `record_read_alias` + `StubStatus::LiveAlias { live_node }`. Byte-identical re-reads of an already-live verbatim `Outcome::Full` file keep the frozen prefix node alive (`0` prefix kills, `0` stale duplicate rot) and emit an ultra-compact tail `LiveAlias` stub with a 1-hop PDG edge while feeding the true token weight to `AdaptiveCachePrior`.
+- Lifts `W2_LogSpill` from **`92.8 → 98.4` Goldi** (beating `B6:HeadroomCrush` `97.9` to achieve a **unanimous `16W / 0L / 0T` clean sweep, exact McNemar `p = 0.00003`!**) and saves `$0.45` across all 16 workloads.
+
+#### 4. Intrinsic-Density-Adaptive Drain Log Budget (`lattice/src/transform/log_compressor.rs`, `transform/mod.rs`, `ingress.rs`)
+- **`enable_density_log_budget`:** Passes zstd intrinsic density $\rho = C(x)/|x|$ through `CrushContext::density_rho` into zero-allocation `&'a str` `DrainTemplate<'a>` clustering. Tightens non-diagnostic rare-template Kneedle budget by `(rho / 0.25).clamp(0.15, 1.0)` and hyper-repetitive (`rho < 0.12`, >8× compressible) boilerplate boundary framing from `(2 head, 3 tail)` → `(1 head, 1 tail)` + UTF-8-safe 72-char run previews while preserving **100%** of diagnostics, stack frames, `+/-1` error context, and query hits.
+
+#### 5. Fast Systems Kernels (`enable_fast_kernels`) — 2.1× Faster CPU p95 with 100% Bit-Exact Determinism
+- **Thread-Local Reusable Fast Zstd & Stratified Density (`info/compression.rs`, `optimizer.rs`, `ingress.rs`):** Reusable thread-local zstd `Compressor` + scratch buffer (`compressed_len_fast`), stratified 16 KiB `intrinsic_density_fast`, zero-alloc `compress_to_buffer` reusing `standalone_c_cache` inside `PrefixDictNovelty::new_fast` & `marginal_novelty_with_c`, fast ASCII `sanitize_utf8`, and massive crushed-log (`> 16 KiB` `LogTrace`) BM25/FTS5/phase fast path (**`3.0×` speedup on `W2_LogSpill`**).
+- **L1-Resident `u32` CSR BM25 & Flat-Array `u32` CSR PPMI (`info/lexical.rs`):** Pre-compiled `(TermId(u32), idf)` `prepare_query` / `score_doc_prepared`, two-pointer integer merge `lexical_overlap`, and flat `Vec<u32>` `co_counts` in `expand_query_ppmi` (eliminating string `HashMap` lookups across up to ~100K term pairs/turn).
+- **Hardware `AND + POPCNT` `b4`/`b2` Bit-Plane Dot Products (`info/quantizer.rs`, `graph/hierarchy_tree.rs`):** `QuantizedQueryPlanes` + `BitPlaneQuantizedVec::asymmetric_dot_bitparallel` using `u64::count_ones()` hardware popcount across 4-bit and 2-bit bit-planes.
+- **Zero-Waste Rendering, Hashing, Graph & FTS5 Kernels (`features/adapters.rs`, `prefix_aligner.rs`, `store/fts_index.rs`, `graph/context_graph.rs`, `graph/symbols.rs`, `types.rs`, `engine.rs`):** Zero-alloc `ByteCounter` + collision-free `ToolResultCacheKey` memoization + reused `PrefixStabilityMonitor::last_stable_hashes()` (eliminating duplicate O($T^2$) JSON serialization & SHA-256 passes), O($|\text{messages}|$) rolling chunk divergence, O(1) append-only FTS5 (`indexed_nodes` guard + `prepare_cached`), zero-clone borrowed `local_push_ppr` & `multiplicative_path_confidence`, lazy `turn_projection` in `try_deterministic_folding`, byte-level ASCII symbol scanner, and `DagNode::searchable_prefix_bytes`.
+
+#### Expanded Arena (`16` Workloads × `14` Strategies), `39`-Variant Ablations & `36` Integration Tests
+- Froze `LATTICE(v0.0.7)` as a reference strategy in `just bench` & `just ablate` and added 5 new controlled `v0.0.8` ablations (`-CausalArcPrior`, `-DenningProactiveWs`, `-SsaReadAlias`, `-DensityLogBudget`, `-FastKernels`) → **39-variant ablation study**.
+- Added **5 new `v0.0.8` integration tests** → **36/36 integration tests passing** (`test_v008_causal_arc_prior_scan_immunity_and_stem_targeting`, `test_v008_denning_verified_working_set_shield_and_swap_in`, `test_v008_kv_preserving_ssa_read_alias_elision`, `test_v008_density_adaptive_drain_log_budget`, `test_v008_fast_kernels_equivalence_popcnt_csr_and_prefix_slicing`).
+
+### Verified `v0.0.8` Grand Summary (`v40 → v47b`, 16 Workloads × 14 Strategies)
+- **Goldilocks Score:** **`93.2`** (**#1 overall**, **`+2.0`** over `v0.0.7` `91.2`, **`+13.6`** over `B6:HeadroomCrush` `79.6`)
+- **Live Recall%:** **`98.6%`** (**#1 overall** — higher than `KeepAll` `97.9%` and `v0.0.7` `97.9%`)
+- **SSA Page Fault%:** **`0.1%`** (**7× lower** than `v0.0.7` `0.7%` — 1 single cold-start discovery fault across all 16 workloads!)
+- **Context Rot:** **`0.37`** (**`-36.2%`** lower than `v0.0.7` `0.58`, `4.9×` lower than `HeadroomCrush` `1.80`)
+- **Total 16-Workload API Cost:** **`$5.7251`** (**`-28.6%`** cheaper than `v0.0.7` `$8.0224`, `2.89×` cheaper than `HeadroomCrush` `$16.5522`, `4.83×` cheaper than `KeepAll` `$27.6476`)
+- **KV Prefix Hit%:** **`72.3%`** (`+2.2pt` over `v0.0.7` `70.1%`) · **MeanTok:** **`14,990`** (`-23.7%` vs `v0.0.7` `19,650`)
+- **Invariants / Crashes / Latency:** **`100%` Invariants**, **`0` Crashes**, **`3.50ms` p95** (`2.09×` faster than original `v0.0.7` `7.31ms`, `1.38×` faster than `v0.0.7` `4.84ms` in the same run), **100.0000% bit-exact determinism**, **36/36 tests passing**, **0 unwraps / 0 Clippy warnings**.
+- **Paired Exact Two-Sided McNemar Significance:**
+  - `LATTICE(v0.0.8)` vs `B6:HeadroomCrush`: **`16W / 0L / 0T` (`p = 0.00003 < 0.05`)** — unanimous clean sweep!
+  - `LATTICE(v0.0.8)` vs `LATTICE(v0.0.7)`: **`15W / 0L / 1T` (`p = 0.00006 < 0.05`)** — zero losses!
+  - `LATTICE(v0.0.8)` vs `LATTICE(v0.0.6)`: **`15W / 0L / 1T` (`p = 0.00006 < 0.05`)** — zero losses!
+  - `LATTICE(v0.0.8)` vs `B3:ObsMask(M=10)`: **`15W / 1L / 0T` (`p = 0.00052 < 0.05`)**!
+
+---
+
 ## [0.0.7] - 2026-12-18
 
 ### Added

@@ -33,7 +33,7 @@
   },
   "project": {
     "name": "lattice",
-    "version": "0.0.7",
+    "version": "0.0.8",
     "package_manager": "forge",
     "runtime": "rust",
     "stack": "rust-cli"

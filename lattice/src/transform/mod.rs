@@ -69,6 +69,8 @@ pub struct CrushContext<'a> {
     pub fidelity_multiplier: f64,
     /// True when the payload is an explicit direct source-file read (kept verbatim on ingress unless huge).
     pub is_direct_resource_read: bool,
+    /// Optional zstd intrinsic density rho = C(x)/|x| for information-theoretic log rare-template budgeting (v0.0.8).
+    pub density_rho: Option<f64>,
 }
 
 impl<'a> CrushContext<'a> {
@@ -298,11 +300,11 @@ pub fn detect_numeric_change_points(values: &[(usize, f64)]) -> HashSet<usize> {
     cps
 }
 
-/// Checks whether a text line or string contains explicit error/diagnostic signals.
-pub fn is_diagnostic_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("error[")
-        || lower.starts_with("error:")
+/// Fast SIMD-backed diagnostic signal check on an already-lowercased string slice (zero heap alloc!).
+#[inline]
+pub fn is_diagnostic_text_lower(lower: &str) -> bool {
+    lower.starts_with("error:")
+        || lower.contains("error[")
         || lower.contains("\"error\"")
         || lower.contains("panicked at")
         || lower.contains("traceback")
@@ -320,6 +322,12 @@ pub fn is_diagnostic_text(text: &str) -> bool {
         || lower.contains("status\":4")
         || lower.contains("\"ok\":false")
         || lower.contains("\"success\":false")
+}
+
+/// Checks whether a text line or string contains explicit error/diagnostic signals.
+pub fn is_diagnostic_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    is_diagnostic_text_lower(&lower)
 }
 
 /// Extracts lowercase alphanumeric query terms for lightweight BM25/overlap relevance.

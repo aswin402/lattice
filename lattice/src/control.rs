@@ -251,6 +251,32 @@ impl OnlineController {
         self.lambda = (self.lambda * relief).clamp(0.04, 6.0);
     }
 
+    /// v0.0.8 Proactive Denning Working-Set Envelope Expansion:
+    /// When Denning's stack-distance detector proves an active cyclic working-set footprint `ws_tokens`
+    /// larger than the current `soft_envelope`, proactively expand `soft_envelope` up to `ws_tokens`
+    /// (bounded safely below `usable_window`) BEFORE multi-lap thrashing occurs!
+    pub fn on_denning_working_set(
+        &mut self,
+        ws_tokens: usize,
+        is_uncached_regime: bool,
+        enable_online_control: bool,
+    ) {
+        if !enable_online_control || ws_tokens <= self.soft_envelope {
+            return;
+        }
+        let max_safe = if is_uncached_regime {
+            (self.usable_window * 90) / 100
+        } else {
+            (self.usable_window * 80) / 100
+        };
+        let target = ws_tokens.min(max_safe);
+        if target > self.soft_envelope {
+            self.soft_envelope = target;
+            // Relieve shadow price smoothly so newly expanded envelope can admit the cyclic working set.
+            self.lambda = (self.lambda * 0.72).clamp(0.04, 6.0);
+        }
+    }
+
     /// Executes one full closed-loop online update step from deterministic turn telemetry.
     #[allow(clippy::too_many_arguments)]
     pub fn update_turn(

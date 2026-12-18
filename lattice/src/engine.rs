@@ -637,6 +637,8 @@ impl LatticeEngine {
                     false,
                     None,
                     &causal_parents,
+                    &[],
+                    &HashSet::new(),
                     toks,
                 )?;
             }
@@ -704,6 +706,8 @@ impl LatticeEngine {
                     false,
                     None,
                     &causal_parents,
+                    &[],
+                    &HashSet::new(),
                     toks,
                 )?;
             }
@@ -852,19 +856,63 @@ impl LatticeEngine {
                     });
 
                 // Layer 1a: Run O(1) Interval-Aware SSA Reaching Definitions & Exact Page-Fault Discrimination.
+                // v0.0.8 KV-Preserving SSA Read-Alias Elision: if a pure read returns the EXACT byte-for-byte
+                // content_hash already live verbatim (`Outcome::Full`) in the frozen KV prefix, keep the
+                // prefix node alive (0 KV bust, 0 duplicate rot!) and emit a compact tail `LiveAlias` stub!
                 let pre_unresolved_errs: BTreeSet<NodeId> =
                     self.ssa.unresolved_error_nodes().into_iter().collect();
                 let prev_lessons_len = self.ssa.resolved_lessons().len();
-                let ssa_rep = self.ssa.apply_effects_with_spans(
-                    node_id,
-                    &effects,
-                    &stubbed_set,
-                    if self.ablation.enable_dred_tms {
-                        read_span.as_ref()
+                let effective_read_span = if self.ablation.enable_dred_tms {
+                    read_span.as_ref()
+                } else {
+                    None
+                };
+                let live_alias_target: Option<(NodeId, SsaVersion, usize)> = if self
+                    .ablation
+                    .enable_ssa_read_alias
+                    && self.ablation.enable_ssa_kill
+                    && !is_error
+                    && args_json.get("extends_interval").is_none()
+                    && sanitized_out.len() >= 256
+                    && effects.len() == 1
+                {
+                    if let ToolEffect::Read { key, content_hash } = &effects[0] {
+                        self.ssa
+                            .find_live_identical_read(key, content_hash, effective_read_span)
+                            .and_then(|(live_id, live_ver)| {
+                                if self.killed_registry.contains_key(&live_id)
+                                    || !self.trust.is_allowed_for_assembly(live_id)
+                                {
+                                    return None;
+                                }
+                                self.ledger.get(live_id).and_then(|n| match &n.kind {
+                                    NodeKind::ToolSpan(ts)
+                                        if matches!(ts.outcome, crate::types::Outcome::Full { .. }) =>
+                                    {
+                                        Some((live_id, live_ver, n.active_token_count()))
+                                    }
+                                    _ => None,
+                                })
+                            })
                     } else {
                         None
-                    },
-                );
+                    }
+                } else {
+                    None
+                };
+                let ssa_rep = if let Some((live_id, live_ver, _)) = live_alias_target {
+                    if let Some(live_node) = self.ledger.get_mut(live_id) {
+                        live_node.marked_dead = false;
+                    }
+                    self.ssa.record_read_alias(live_id, live_ver)
+                } else {
+                    self.ssa.apply_effects_with_spans(
+                        node_id,
+                        &effects,
+                        &stubbed_set,
+                        effective_read_span,
+                    )
+                };
                 if self.ablation.enable_ssa_kill {
                     ssa_kills = ssa_rep.killed_nodes.len();
                     for (kid, rk, ver) in ssa_rep.killed_nodes {
@@ -1112,6 +1160,7 @@ impl LatticeEngine {
                     }
                 }
 
+                let mut faulted_resources: HashSet<ResourceKey> = HashSet::new();
                 for pf in ssa_rep.page_faults {
                     match pf {
                         PageFaultKind::TrueControllerFault {
@@ -1127,6 +1176,7 @@ impl LatticeEngine {
                             faulted_nodes.push((evicted_node, ev_toks));
                             self.total_ssa_page_faults += 1;
                             if self.ablation.enable_arc_s3fifo {
+                                faulted_resources.insert(resource.clone());
                                 self.cache_prior
                                     .record_page_fault(CacheKey::Resource(resource), ev_toks);
                             }
@@ -1209,6 +1259,33 @@ impl LatticeEngine {
                             intrinsic_density(sanitized_out.as_bytes()),
                             sanitized_out.len(),
                         )
+                    } else if let Some((live_id, live_ver, _)) = live_alias_target {
+                        let d_rho = intrinsic_density(sanitized_out.as_bytes());
+                        let status = crate::types::StubStatus::LiveAlias { live_node: live_id };
+                        let meta = crate::types::StubMeta {
+                            kind: tool_name.clone(),
+                            resource: primary_res_label,
+                            ssa_version: Some(live_ver),
+                            raw_bytes: sanitized_out.len(),
+                            line_count: sanitized_out.lines().count(),
+                            density_rho: d_rho,
+                            extracted_symbols: sym_vec.into_iter().take(12).collect(),
+                            extracted_errors: Vec::new(),
+                            preview_head: String::new(),
+                            preview_tail: String::new(),
+                        };
+                        let rendered = meta.render(&out_hash, &status);
+                        let alias_toks = self.ingress.estimate_tokens(&rendered);
+                        (
+                            crate::types::Outcome::Stub {
+                                hash: out_hash.clone(),
+                                meta,
+                                status,
+                                token_count: alias_toks,
+                            },
+                            d_rho,
+                            sanitized_out.len(),
+                        )
                     } else {
                         self.ingress.evaluate_ingress(
                             out_hash.clone(),
@@ -1223,6 +1300,8 @@ impl LatticeEngine {
                             is_direct_resource_read,
                             self.ablation.enable_ingress_spill,
                             self.ablation.enable_structural_crushing,
+                            self.ablation.enable_density_log_budget,
+                            self.ablation.enable_fast_kernels,
                             &self.latest_user_query_terms,
                             &active_symbols,
                             &toin_forward_refs,
@@ -1248,8 +1327,24 @@ impl LatticeEngine {
                     }
                 }
 
-                // Phase shift check on tool output text.
-                let (_, shifted) = self.phase_detector.observe(turn_idx, &sanitized_out);
+                // Phase shift check on tool output text (for massive Drain-crushed logs in fast-kernel
+                // mode, observe the crushed summary preserving 100% unique templates + diagnostics!).
+                let is_massive_crushed_log = self.ablation.enable_fast_kernels
+                    && sanitized_out.len() > 16_384
+                    && matches!(
+                        &outcome,
+                        crate::types::Outcome::Crushed {
+                            content_kind: crate::transform::ContentKind::LogTrace,
+                            ..
+                        }
+                    );
+                let phase_obs_text: &str = match &outcome {
+                    crate::types::Outcome::Crushed { body, .. } if is_massive_crushed_log => {
+                        body.as_str()
+                    }
+                    _ => sanitized_out.as_str(),
+                };
+                let (_, shifted) = self.phase_detector.observe(turn_idx, phase_obs_text);
                 phase_shift = shifted;
                 if phase_shift {
                     self.controller.on_jsd_phase_shift();
@@ -1259,7 +1354,8 @@ impl LatticeEngine {
                 }
 
                 // Causal parents = SSA data producers + immediate predecessor on active branch.
-                let mut causal_parents = ssa_rep.data_producers;
+                let ssa_data_producers = ssa_rep.data_producers;
+                let mut causal_parents = ssa_data_producers.clone();
                 if let Some(prev) = self.ledger.head() {
                     if !causal_parents.contains(&prev) {
                         causal_parents.push(prev);
@@ -1303,12 +1399,18 @@ impl LatticeEngine {
                 let active_text_for_c = node.searchable_text();
                 self.ledger.append(node)?;
                 let is_disjoint_extends = !ssa_rep.extended_nodes.is_empty();
+                let cache_toks = live_alias_target.map_or(toks, |(_, _, lt)| lt);
+                let index_full_text = if is_massive_crushed_log {
+                    active_text_for_c.as_str()
+                } else {
+                    sanitized_out.as_str()
+                };
                 self.index_ingested_node(
                     node_id,
                     turn_idx,
                     &tool_name,
                     Some(&out_hash),
-                    &sanitized_out,
+                    index_full_text,
                     &active_text_for_c,
                     &syms,
                     &resources,
@@ -1316,7 +1418,9 @@ impl LatticeEngine {
                     is_disjoint_extends,
                     error_signature.as_deref(),
                     &causal_parents,
-                    toks,
+                    &ssa_data_producers,
+                    &faulted_resources,
+                    cache_toks,
                 )?;
             }
 
@@ -1356,13 +1460,19 @@ impl LatticeEngine {
         is_disjoint_extends: bool,
         error_sig: Option<&str>,
         causal_parents: &[NodeId],
+        ssa_data_producers: &[NodeId],
+        already_faulted_resources: &HashSet<ResourceKey>,
         tokens: usize,
     ) -> Result<()> {
         // Cache standalone zstd length on the ACTIVE materialized text (exact for Full & Crushed spans),
         // while indexing the FULL raw text in SQLite FTS5 for lossless cold recall!
         let c_slice = &active_text.as_bytes()[..active_text.len().min(2048)];
-        self.standalone_c_cache
-            .insert(node_id, crate::info::compression::compressed_len(c_slice));
+        let c_val = if self.ablation.enable_fast_kernels {
+            crate::info::compression::compressed_len_fast(c_slice)
+        } else {
+            crate::info::compression::compressed_len(c_slice)
+        };
+        self.standalone_c_cache.insert(node_id, c_val);
         self.bm25.index_document(node_id, full_text);
         let sym_str: String = syms.iter().cloned().collect::<Vec<_>>().join(" ");
         // Prepend deterministic contextualized AST scope breadcrumb (`code-chunk` zero-LLM pattern)
@@ -1406,32 +1516,80 @@ impl LatticeEngine {
         );
 
         // Update Resource-Aware OS cache prior (ARC + S3-FIFO + LIRS + Denning stack).
-        // Disjoint paginated `LineSpan` `Extends` slices represent a 1-pass sequential file scan,
-        // NOT a repeated hot working-set re-read, so they stay in T1/Small without polluting T2!
+        // v0.0.8 (`enable_causal_arc_prior`): Eliminate chronological `prev` T2 scan pollution!
+        // Only record accesses for this turn's own resources (all explicitly mentioned resources on
+        // User/Assistant turns) plus TRUE SSA `data_producers` — NEVER blind chronological `prev`,
+        // which previously gave every 1-hit scan worker a fake 2nd hit and defeated S3-FIFO/ARC/LIRS/Denning!
         if self.ablation.enable_arc_s3fifo {
-            let ckey = if is_disjoint_extends {
-                CacheKey::Node(node_id)
-            } else {
-                resources
-                    .iter()
-                    .next()
-                    .cloned()
-                    .map(CacheKey::Resource)
-                    .unwrap_or(CacheKey::Node(node_id))
-            };
-            self.cache_prior.record_access(ckey, tokens);
-            if !is_disjoint_extends {
-                for &cp in causal_parents {
-                    if let Some(pn) = self.ledger.get(cp) {
-                        let pkey = pn
-                            .referenced_resources
-                            .iter()
-                            .next()
+            if self.ablation.enable_causal_arc_prior {
+                if is_disjoint_extends {
+                    self.cache_prior.record_access(CacheKey::Node(node_id), tokens);
+                } else if kind == "user" || kind == "assistant" {
+                    if resources.is_empty() {
+                        self.cache_prior.record_access(CacheKey::Node(node_id), tokens);
+                    } else {
+                        for rk in resources {
+                            self.cache_prior
+                                .record_access(CacheKey::Resource(rk.clone()), tokens);
+                        }
+                    }
+                } else {
+                    let primary_res = resources.iter().next();
+                    let already_recorded = primary_res
+                        .is_some_and(|rk| already_faulted_resources.contains(rk));
+                    if !already_recorded {
+                        let ckey = primary_res
                             .cloned()
                             .map(CacheKey::Resource)
-                            .unwrap_or(CacheKey::Node(cp));
-                        self.cache_prior
-                            .record_access(pkey, pn.active_token_count());
+                            .unwrap_or(CacheKey::Node(node_id));
+                        self.cache_prior.record_access(ckey, tokens);
+                    }
+                    for &dp in ssa_data_producers {
+                        if let Some(pn) = self.ledger.get(dp) {
+                            let pkey = pn
+                                .referenced_resources
+                                .iter()
+                                .next()
+                                .cloned()
+                                .map(CacheKey::Resource)
+                                .unwrap_or(CacheKey::Node(dp));
+                            // Only touch producer if it represents a distinct resource dependency
+                            // (same-resource reads/writes already updated `ckey` above!).
+                            if resources.iter().next().map(|r| CacheKey::Resource(r.clone()))
+                                != Some(pkey.clone())
+                            {
+                                self.cache_prior
+                                    .record_access(pkey, pn.active_token_count());
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Legacy v0.0.1–v0.0.7 reference path.
+                let ckey = if is_disjoint_extends {
+                    CacheKey::Node(node_id)
+                } else {
+                    resources
+                        .iter()
+                        .next()
+                        .cloned()
+                        .map(CacheKey::Resource)
+                        .unwrap_or(CacheKey::Node(node_id))
+                };
+                self.cache_prior.record_access(ckey, tokens);
+                if !is_disjoint_extends {
+                    for &cp in causal_parents {
+                        if let Some(pn) = self.ledger.get(cp) {
+                            let pkey = pn
+                                .referenced_resources
+                                .iter()
+                                .next()
+                                .cloned()
+                                .map(CacheKey::Resource)
+                                .unwrap_or(CacheKey::Node(cp));
+                            self.cache_prior
+                                .record_access(pkey, pn.active_token_count());
+                        }
                     }
                 }
             }
@@ -1801,6 +1959,11 @@ impl LatticeEngine {
                                     target_tokens: (self.model.effective_window / 8).clamp(256, 2048),
                                     fidelity_multiplier: 1.0,
                                     is_direct_resource_read: false,
+                                    density_rho: if self.ablation.enable_density_log_budget {
+                                        Some(intrinsic_density(raw_body.as_bytes()))
+                                    } else {
+                                        None
+                                    },
                                 };
                                 let new_outcome = if self.ablation.enable_structural_crushing {
                                     if let Some(crushed) =
@@ -1874,11 +2037,103 @@ impl LatticeEngine {
             }
         }
 
+        // Zero-lag closed-loop fault reaction + v0.0.8 Denning (1968) Working-Set Swap-In (Pre-Paging):
+        // When a verified Layer-1a SSA page fault occurs, immediately expand AIMD soft_envelope &
+        // Denning working-set envelope BEFORE building `ordered_refs`, and proactively swap in any
+        // offloaded cyclic siblings inside W(t, D*) from the lossless Merkle store so subsequent
+        // cyclic turns hit verbatim in-place (zero cascading cold-lap page faults!).
+        let mut prepaged_ws_unfolded = false;
+        let mut prepaged_ws_ids: HashSet<NodeId> = HashSet::new();
+        if !faulted_nodes.is_empty() {
+            self.controller
+                .on_verified_page_faults(&faulted_nodes, self.ablation.enable_online_control);
+            if self.ablation.enable_denning_proactive_ws && self.ablation.enable_arc_s3fifo {
+                if let Some(ws_tokens) = self.cache_prior.proactive_cyclic_working_set_tokens() {
+                    self.controller.on_denning_working_set(
+                        ws_tokens,
+                        !self.model.pricing.supports_prefix_cache,
+                        self.ablation.enable_online_control,
+                    );
+                }
+                self.cache_prior
+                    .set_capacity(self.controller.soft_envelope());
+                let ws_resources = self.cache_prior.verified_working_set_resources();
+                if !ws_resources.is_empty() {
+                    let mut live_res_now = self.materialized_live_resources();
+                    let total_n = self.ledger.active_lineage_ids().len();
+                    let usable_cap = self.model.usable_window();
+                    let env_cap = self.controller.soft_envelope();
+                    let mut cur_raw = self.active_token_count();
+                    let bpt = self.ingress.bytes_per_token().max(1.0);
+                    for rk in ws_resources {
+                        if live_res_now.contains(&rk) {
+                            continue;
+                        }
+                        let cand_opt = self
+                            .ledger
+                            .active_nodes()
+                            .into_iter()
+                            .rev()
+                            .find_map(|n| {
+                                if killed_set.contains(&n.id) {
+                                    return None;
+                                }
+                                let NodeKind::ToolSpan(ts) = &n.kind else {
+                                    return None;
+                                };
+                                let crate::types::Outcome::Stub {
+                                    meta,
+                                    status: crate::types::StubStatus::Offloaded,
+                                    token_count,
+                                    ..
+                                } = &ts.outcome
+                                else {
+                                    return None;
+                                };
+                                let matches_rk = ts.effects.iter().any(|e| match e {
+                                    ToolEffect::Read { key, .. }
+                                    | ToolEffect::Write { key, .. } => key == &rk,
+                                    _ => false,
+                                });
+                                if matches_rk {
+                                    let est_full = (meta.raw_bytes as f64 / bpt).ceil() as usize;
+                                    let est_added = est_full.saturating_sub(*token_count);
+                                    Some((n.id, est_added))
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((cand_id, est_added)) = cand_opt {
+                            if cur_raw + est_added <= env_cap
+                                && crate::optimizer::projected_wire_tokens(
+                                    cur_raw + est_added,
+                                    total_n,
+                                ) <= usable_cap
+                                && RewriteEngine::apply_unfold(
+                                    &mut self.ledger,
+                                    &mut self.merkle,
+                                    &self.ingress,
+                                    cand_id,
+                                )
+                                .unwrap_or(false)
+                            {
+                                cur_raw = self.active_token_count();
+                                live_res_now.insert(rk);
+                                prepaged_ws_unfolded = true;
+                                prepaged_ws_ids.insert(cand_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ordered_refs = self.ledger.active_nodes();
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
         let mut pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
         pinned_set.extend(semantic_recalled_ids.iter().copied());
         pinned_set.extend(variance_recalled_ids.iter().copied());
+        pinned_set.extend(prepaged_ws_ids.iter().copied());
         if self.ablation.enable_trust_lattice {
             pinned_set.retain(|id| self.trust.is_allowed_for_assembly(*id));
         }
@@ -1927,6 +2182,8 @@ impl LatticeEngine {
             Vec::new()
         };
         if self.ablation.enable_ward_tree {
+            self.ward_tree
+                .set_fast_kernels(self.ablation.enable_fast_kernels);
             self.ward_tree.sync_closed_blocks_with_edges(
                 &ordered_refs,
                 &pinned_set,
@@ -2042,7 +2299,7 @@ impl LatticeEngine {
             let tp = self.context_graph.turn_projection(&active_eval_set);
             self.cached_communities = detect_leiden_communities(&tp);
             self.cached_articulation = if self.ablation.enable_ppr_graph {
-                self.context_graph.find_articulation_turns(&active_eval_set)
+                crate::graph::HeterogeneousContextGraph::find_articulation_turns_from_proj(&tp)
             } else {
                 HashSet::new()
             };
@@ -2072,8 +2329,12 @@ impl LatticeEngine {
         };
 
         // Layer 5a + 6e: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS) + Durable Static Profile anchors.
+        if phase_shift {
+            self.cache_prior.on_phase_shift();
+        }
         let mut cache_scores = HashMap::with_capacity(ordered_refs.len());
         let mut frequent_anchors = HashSet::new();
+        let mut verified_ws_nodes = HashSet::new();
         if self.ablation.enable_arc_s3fifo {
             for n in &ordered_refs {
                 let ckey = n
@@ -2083,8 +2344,19 @@ impl LatticeEngine {
                     .cloned()
                     .map(CacheKey::Resource)
                     .unwrap_or(CacheKey::Node(n.id));
-                cache_scores.insert(n.id, self.cache_prior.retention_prior(&ckey));
-                if self.cache_prior.is_frequent_anchor(&ckey) {
+                let mut c_score = self.cache_prior.retention_prior(&ckey);
+                let mut is_anchor = self.cache_prior.is_frequent_anchor(&ckey);
+                if self.ablation.enable_denning_proactive_ws
+                    && self.cache_prior.is_in_verified_working_set(&ckey)
+                {
+                    is_anchor = true;
+                    verified_ws_nodes.insert(n.id);
+                    if c_score < 0.92 {
+                        c_score = 0.92;
+                    }
+                }
+                cache_scores.insert(n.id, c_score);
+                if is_anchor {
                     frequent_anchors.insert(n.id);
                 }
             }
@@ -2101,11 +2373,9 @@ impl LatticeEngine {
             }
         }
 
-        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope AND online decoupled
-        // structural/lexical Ward-Tree UCB `(z_t, z_struct, z_lex)` whenever verified faults arrive!
+        // Calibrate Ward-Tree orthogonal subspace UCB radii on pruned-bucket faults + keep
+        // `cache_prior` synced with `soft_envelope` on non-fault turns as well!
         if !faulted_nodes.is_empty() {
-            self.controller
-                .on_verified_page_faults(&faulted_nodes, self.ablation.enable_online_control);
             let mut struct_faults = 0usize;
             let mut lex_faults = 0usize;
             for (nid, _) in &faulted_nodes {
@@ -2132,52 +2402,20 @@ impl LatticeEngine {
             self.controller
                 .update_subspace_ucb_z(0, 0, true, self.ablation.enable_online_control);
         }
+        if self.ablation.enable_denning_proactive_ws && self.ablation.enable_arc_s3fifo {
+            if let Some(ws_tokens) = self.cache_prior.proactive_cyclic_working_set_tokens() {
+                self.controller.on_denning_working_set(
+                    ws_tokens,
+                    !self.model.pricing.supports_prefix_cache,
+                    self.ablation.enable_online_control,
+                );
+            }
+            self.cache_prior
+                .set_capacity(self.controller.soft_envelope());
+        }
 
-        // Layer 5b: Endogenous Goldilocks Submodular Optimizer with O(log |V|) tree prefilter AND
-        // pricing-derived incumbent switching-cost hysteresis deadband (zero hardcoded constants!).
-        let cache_discount = (1.0
-            - self.model.pricing.cache_read_per_mtok / self.model.pricing.prefill_per_mtok.max(1e-9))
-        .clamp(0.0, 0.95);
-        let denning_h = self.cache_prior.denning_knee_horizon().max(4) as f64;
-        let hysteresis_margin = if self.ablation.enable_subspace_cofetch
-            && !self.model.pricing.supports_portal_visibility
-        {
-            (cache_discount / (4.0 * denning_h)).clamp(0.0, 0.04)
-        } else {
-            0.0
-        };
-        let incumbent_live = self.last_optimization.as_ref().map(|o| &o.selected_live);
-        let opt = solve_goldilocks_context_v7(
-            &ordered_refs,
-            &pinned_set,
-            &killed_set,
-            tree_pruned_ref,
-            incumbent_live,
-            hysteresis_margin,
-            &frontier_texts,
-            &ppr_scores,
-            &bm25_scores,
-            &self.bm25,
-            &cache_scores,
-            &frequent_anchors,
-            &pdg_distances,
-            articulation_nodes,
-            communities,
-            &self.standalone_c_cache,
-            self.ingress.median_density(),
-            self.controller.signal_weights(),
-            self.controller.lambda(),
-            self.model.effective_window,
-            self.model.usable_window(),
-            self.controller.soft_envelope(),
-            self.ablation.enable_zstd_info,
-            self.ablation.enable_submodular_goldilocks,
-        );
-
-        let rot_rent_delta = (opt.attention_penalty_full - opt.attention_penalty_live).max(0.0);
-        let current_tokens = self.active_token_count();
-
-        // Layer 1 SSA/PDG-Gated Safe CacheBlend Identification:
+        // Layer 1 SSA/PDG-Gated Safe CacheBlend Identification (computed before Layer 5b so
+        // CacheBlend-capable models can price read-only blendable chunks at their true `r` reuse cost!):
         // A ToolSpan is safely blendable (independent non-prefix KV segment) iff:
         // (1) it is materialized (`Full` or `Crushed`) and read-only (no `Write` effect, not `is_error`),
         // (2) its outcome tokens >= `blend_min_tokens` (avoids tiny-chunk BPE/sink drift),
@@ -2217,6 +2455,70 @@ impl LatticeEngine {
             };
             blendable_per_pos.push(is_blendable);
         }
+
+        // Layer 5b: Endogenous Goldilocks Submodular Optimizer with O(log |V|) tree prefilter,
+        // pricing-derived incumbent switching-cost hysteresis deadband, and CacheBlend r-costing!
+        let cache_discount = (1.0
+            - self.model.pricing.cache_read_per_mtok / self.model.pricing.prefill_per_mtok.max(1e-9))
+        .clamp(0.0, 0.95);
+        let denning_h = self.cache_prior.denning_knee_horizon().max(4) as f64;
+        let hysteresis_margin = if self.ablation.enable_subspace_cofetch
+            && !self.model.pricing.supports_portal_visibility
+        {
+            (cache_discount / (4.0 * denning_h)).clamp(0.0, 0.04)
+        } else {
+            0.0
+        };
+        let incumbent_live = self.last_optimization.as_ref().map(|o| &o.selected_live);
+        let (blend_opt, blend_r) = if self.ablation.enable_causal_arc_prior
+            && self.model.pricing.supports_cache_blend
+            && !blendable_nodes.is_empty()
+        {
+            (
+                Some(&blendable_nodes),
+                self.model.pricing.blend_recompute_ratio.clamp(0.05, 1.0),
+            )
+        } else {
+            (None, 1.0)
+        };
+        let opt = solve_goldilocks_context_v7(
+            &ordered_refs,
+            &pinned_set,
+            &killed_set,
+            tree_pruned_ref,
+            incumbent_live,
+            hysteresis_margin,
+            blend_opt,
+            blend_r,
+            if self.ablation.enable_denning_proactive_ws && !verified_ws_nodes.is_empty() {
+                Some(&verified_ws_nodes)
+            } else {
+                None
+            },
+            self.ablation.enable_causal_arc_prior,
+            self.ablation.enable_fast_kernels,
+            &frontier_texts,
+            &ppr_scores,
+            &bm25_scores,
+            &self.bm25,
+            &cache_scores,
+            &frequent_anchors,
+            &pdg_distances,
+            articulation_nodes,
+            communities,
+            &self.standalone_c_cache,
+            self.ingress.median_density(),
+            self.controller.signal_weights(),
+            self.controller.lambda(),
+            self.model.effective_window,
+            self.model.usable_window(),
+            self.controller.soft_envelope(),
+            self.ablation.enable_zstd_info,
+            self.ablation.enable_submodular_goldilocks,
+        );
+
+        let rot_rent_delta = (opt.attention_penalty_full - opt.attention_penalty_live).max(0.0);
+        let current_tokens = self.active_token_count();
         self.last_blendable_nodes = blendable_nodes;
 
         // Layer 6a: Unified 4-Regime Online Ski-Rental / LazySweep Scheduler
@@ -2233,6 +2535,7 @@ impl LatticeEngine {
             self.ablation.enable_lazysweep,
             self.ablation.enable_chunk_alignment,
             Some(&blendable_per_pos),
+            self.ablation.enable_causal_arc_prior,
         );
 
         let mut rewrite_audit = None;
@@ -2273,15 +2576,12 @@ impl LatticeEngine {
             }
 
             if self.ablation.enable_leiden_fold {
-                let tp = match turn_proj_opt {
-                    Some(t) => t,
-                    None => self.context_graph.turn_projection(&active_set),
-                };
                 let comms = self.cached_communities.clone();
                 folds_created = self.try_deterministic_folding(
                     &pinned_set,
                     &frontier_ids,
-                    &tp,
+                    turn_proj_opt.as_ref(),
+                    &active_set,
                     &comms,
                     phase_shift,
                 )?;
@@ -2333,8 +2633,11 @@ impl LatticeEngine {
             // Flush buffered durable Static Profile promotions ONLY on LazySweep boundaries (0 prefix bust!).
             let _ = self.profile.flush_pending_on_sweep();
         }
-        self.last_turn_swept =
-            sweep_decision.should_sweep || emergency_swept || semantic_unfolded || variance_unfolded;
+        self.last_turn_swept = sweep_decision.should_sweep
+            || emergency_swept
+            || semantic_unfolded
+            || variance_unfolded
+            || prepaged_ws_unfolded;
 
         // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
         // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
@@ -2376,7 +2679,8 @@ impl LatticeEngine {
         &mut self,
         pinned_set: &HashSet<NodeId>,
         frontier_ids: &[NodeId],
-        turn_proj: &BTreeMap<NodeId, BTreeMap<NodeId, f64>>,
+        turn_proj_opt: Option<&BTreeMap<NodeId, BTreeMap<NodeId, f64>>>,
+        active_set: &HashSet<NodeId>,
         communities: &HashMap<NodeId, usize>,
         phase_shift: bool,
     ) -> Result<usize> {
@@ -2424,6 +2728,14 @@ impl LatticeEngine {
 
         // 2. Leiden Low-Conductance Community Folding (preserves live-out OUT_reach intact!).
         if phase_shift || self.active_token_count() > self.model.effective_window {
+            let owned_tp;
+            let turn_proj = match turn_proj_opt {
+                Some(tp) => tp,
+                None => {
+                    owned_tp = self.context_graph.turn_projection(active_set);
+                    &owned_tp
+                }
+            };
             let mut protected_frontier: HashSet<NodeId> = frontier_ids.iter().copied().collect();
             protected_frontier.extend(live_reaching.iter().copied());
             let token_sizes: HashMap<NodeId, usize> = self
@@ -2556,23 +2868,10 @@ impl LatticeEngine {
             &mut self.prefix_monitor,
         )?;
 
-        // Cryptographically verify Byte-Faithful Frozen Prefix Invariant across RentAppendOnly turns!
+        // Cryptographically verify Byte-Faithful Frozen Prefix Invariant across RentAppendOnly turns,
+        // reusing the exact SHA-256 message hashes already computed by `ProtocolAdapter` (zero redundant hashing!).
         if self.ablation.enable_prefix_aligner {
-            let stable_hashes: Vec<String> = prompt
-                .messages
-                .iter()
-                .map(|m| {
-                    PrefixCacheAligner::hash_stable_message_bytes(
-                        &m.role,
-                        &m.content,
-                        m.tool_call_id.as_deref(),
-                        m.tool_name.as_deref(),
-                        m.tool_args_json.as_deref(),
-                        m.reasoning_content.as_deref(),
-                        m.reasoning_signature.as_deref(),
-                    )
-                })
-                .collect();
+            let stable_hashes = self.prefix_monitor.last_stable_hashes();
             self.prefix_aligner
                 .verify_frozen_prefix(&stable_hashes, self.last_turn_swept);
         }
@@ -3526,6 +3825,11 @@ impl LatticeEngine {
             target_tokens,
             fidelity_multiplier,
             is_direct_resource_read,
+            density_rho: if self.ablation.enable_density_log_budget {
+                Some(intrinsic_density(sanitized.as_bytes()))
+            } else {
+                None
+            },
         };
 
         if self.ablation.enable_structural_crushing {

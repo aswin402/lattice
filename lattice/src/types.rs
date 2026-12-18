@@ -162,6 +162,11 @@ pub enum StubStatus {
     Folded {
         region_id: u64,
     },
+    /// v0.0.8 KV-Preserving SSA Read-Alias: byte-identical re-read of a resource already live
+    /// verbatim at `live_node` in the frozen KV prefix (zero prefix kill, zero duplicate rot!).
+    LiveAlias {
+        live_node: NodeId,
+    },
 }
 
 /// Deterministic structural metadata preserved inside a compact pointer stub.
@@ -189,6 +194,7 @@ impl StubMeta {
                 format!("SUPERSEDED({resource}@{version})")
             }
             StubStatus::Folded { region_id } => format!("FOLDED(region={region_id})"),
+            StubStatus::LiveAlias { live_node } => format!("LIVE_ALIAS(node#{})", live_node.0),
         };
         let mut out = format!(
             "[LATTICE_STUB status={status_tag} ref={hash} kind={} bytes={} lines={} rho={:.2}",
@@ -201,6 +207,13 @@ impl StubMeta {
             out.push_str(&format!(" ssa={ver}"));
         }
         out.push(']');
+        if let StubStatus::LiveAlias { live_node } = status {
+            out.push_str(&format!(
+                "\nUnchanged: verbatim content already live in prefix at node#{}.\nRecover: fetch_artifact(\"{}\")",
+                live_node.0, hash.0
+            ));
+            return out;
+        }
         if !self.extracted_errors.is_empty() {
             out.push_str("\nErrors: ");
             out.push_str(&self.extracted_errors.join(" | "));
@@ -483,6 +496,57 @@ impl DagNode {
             }
             NodeKind::Fold(f) => f.render_text(),
         }
+    }
+
+    /// Bounded zero-waste prefix extractor returning up to `max_bytes` of `searchable_text()`
+    /// WITHOUT cloning 10-100 KiB `Outcome::Full` bodies just to slice the first 1.5 KiB!
+    pub fn searchable_prefix_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(max_bytes.min(2048));
+        let push_capped = |buf: &mut Vec<u8>, bytes: &[u8], cap: usize| {
+            let rem = cap.saturating_sub(buf.len());
+            if rem > 0 {
+                let take = bytes.len().min(rem);
+                buf.extend_from_slice(&bytes[..take]);
+            }
+        };
+        match &self.kind {
+            NodeKind::System(s) => push_capped(&mut out, s.as_bytes(), max_bytes),
+            NodeKind::User {
+                text, constraints, ..
+            } => {
+                push_capped(&mut out, text.as_bytes(), max_bytes);
+                for c in constraints {
+                    if out.len() >= max_bytes {
+                        break;
+                    }
+                    push_capped(&mut out, b"\n", max_bytes);
+                    push_capped(&mut out, c.as_bytes(), max_bytes);
+                }
+            }
+            NodeKind::Assistant { text, .. } => push_capped(&mut out, text.as_bytes(), max_bytes),
+            NodeKind::ToolSpan(ts) => {
+                push_capped(&mut out, ts.tool_name.as_bytes(), max_bytes);
+                push_capped(&mut out, b" ", max_bytes);
+                push_capped(&mut out, ts.canonical_args_json.as_bytes(), max_bytes);
+                push_capped(&mut out, b" ", max_bytes);
+                if out.len() < max_bytes {
+                    match &ts.outcome {
+                        Outcome::Full { body, .. } | Outcome::Crushed { body, .. } => {
+                            push_capped(&mut out, body.as_bytes(), max_bytes);
+                        }
+                        Outcome::Stub { hash, meta, status, .. } => {
+                            let rendered = meta.render(hash, status);
+                            push_capped(&mut out, rendered.as_bytes(), max_bytes);
+                        }
+                    }
+                }
+            }
+            NodeKind::Fold(f) => {
+                let rendered = f.render_text();
+                push_capped(&mut out, rendered.as_bytes(), max_bytes);
+            }
+        }
+        out
     }
 
     pub fn active_token_count(&self) -> usize {
@@ -940,6 +1004,17 @@ pub struct AblationConfig {
     pub enable_glossary_synonyms: bool,
     /// v0.0.7 Layer 2b/2c/1d (OKF v0.3): Monotone `verified >= generated` auto-demotion, `superseded_by` chains, soft `stale_after` warnings, `AttestedCheck` & `[^id]` footnote DRed grounding.
     pub enable_okf_epistemic: bool,
+    /// v0.0.8 Layer 5a: True dataflow-only ARC/S3-FIFO/LIRS/Denning priors (eliminates chronological `prev` T2 scan pollution).
+    pub enable_causal_arc_prior: bool,
+    /// v0.0.8 Layer 5a/7: Proactive Denning working-set stack-distance knee floor & cyclic loop detector.
+    pub enable_denning_proactive_ws: bool,
+    /// v0.0.8 Layer 1a/6a: KV-Preserving SSA Read-Alias Elision (byte-identical re-reads of
+    /// verbatim live prefix files emit a compact tail alias instead of killing the frozen prefix!).
+    pub enable_ssa_read_alias: bool,
+    /// v0.0.8 Layer 0d: Information-theoretic intrinsic-density-adaptive Drain log template budget.
+    pub enable_density_log_budget: bool,
+    /// v0.0.8 Performance Layer: Fast-mode zero-alloc scratch zstd novelty, u32 CSR BM25, bit-parallel POPCNT b4/b2 & low-pressure fast path.
+    pub enable_fast_kernels: bool,
 }
 
 impl Default for AblationConfig {
@@ -974,12 +1049,17 @@ impl Default for AblationConfig {
             enable_subspace_cofetch: true,
             enable_glossary_synonyms: true,
             enable_okf_epistemic: true,
+            enable_causal_arc_prior: true,
+            enable_denning_proactive_ws: true,
+            enable_ssa_read_alias: true,
+            enable_density_log_budget: true,
+            enable_fast_kernels: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.7 layers disabled).
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.8 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -1000,11 +1080,16 @@ impl AblationConfig {
             enable_subspace_cofetch: false,
             enable_glossary_synonyms: false,
             enable_okf_epistemic: false,
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.7 layers disabled).
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.8 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
@@ -1021,11 +1106,16 @@ impl AblationConfig {
             enable_subspace_cofetch: false,
             enable_glossary_synonyms: false,
             enable_okf_epistemic: false,
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.7 layers disabled).
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.8 layers disabled).
     pub fn v0_0_3_reference() -> Self {
         Self {
             enable_dred_tms: false,
@@ -1041,11 +1131,16 @@ impl AblationConfig {
             enable_subspace_cofetch: false,
             enable_glossary_synonyms: false,
             enable_okf_epistemic: false,
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.7 layers disabled).
+    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.8 layers disabled).
     pub fn v0_0_5_reference() -> Self {
         Self {
             enable_chunk_alignment: false,
@@ -1057,17 +1152,39 @@ impl AblationConfig {
             enable_subspace_cofetch: false,
             enable_glossary_synonyms: false,
             enable_okf_epistemic: false,
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7 BasinKV/TurboVec/OKF layers disabled).
+    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7–v0.0.8 layers disabled).
     pub fn v0_0_6_reference() -> Self {
         Self {
             enable_turbovec_b4_b2: false,
             enable_subspace_cofetch: false,
             enable_glossary_synonyms: false,
             enable_okf_epistemic: false,
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.7` reference configuration (v0.0.8 causal ARC/Denning/density/fast-kernel layers disabled).
+    pub fn v0_0_7_reference() -> Self {
+        Self {
+            enable_causal_arc_prior: false,
+            enable_denning_proactive_ws: false,
+            enable_ssa_read_alias: false,
+            enable_density_log_budget: false,
+            enable_fast_kernels: false,
             ..Self::default()
         }
     }

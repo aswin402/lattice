@@ -2,6 +2,8 @@ use crate::error::Result;
 use crate::types::{ArtifactHash, NodeId};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Result returned by zero-embedding SQLite FTS5 BM25 session search.
@@ -31,12 +33,17 @@ pub struct CatalogEntry {
 /// Zero neural embeddings, <1ms lookup, WAL serialized (eliminates Crush #2682 concurrency bugs).
 pub struct FtsIndex {
     conn: Connection,
+    /// Tracks indexed `NodeId`s so monotonic append-only ingests skip the O(N) unindexed FTS5 DELETE scan!
+    indexed_nodes: RefCell<HashSet<NodeId>>,
 }
 
 impl FtsIndex {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let idx = Self { conn };
+        let idx = Self {
+            conn,
+            indexed_nodes: RefCell::new(HashSet::new()),
+        };
         idx.init_schema()?;
         Ok(idx)
     }
@@ -46,9 +53,25 @@ impl FtsIndex {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        let idx = Self { conn };
+        let idx = Self {
+            conn,
+            indexed_nodes: RefCell::new(HashSet::new()),
+        };
         idx.init_schema()?;
+        idx.load_existing_node_ids()?;
         Ok(idx)
+    }
+
+    fn load_existing_node_ids(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("SELECT node_id FROM session_meta")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut set = self.indexed_nodes.borrow_mut();
+        for id in rows.flatten() {
+            if id >= 0 {
+                set.insert(NodeId(id as u64));
+            }
+        }
+        Ok(())
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -91,7 +114,7 @@ impl FtsIndex {
         Ok(())
     }
 
-    /// Indexes a trajectory node for zero-LLM cold recall.
+    /// Indexes a trajectory node for zero-LLM cold recall (uses `prepare_cached` + O(1) append path).
     pub fn index_node(
         &self,
         node_id: NodeId,
@@ -102,31 +125,50 @@ impl FtsIndex {
         body: &str,
     ) -> Result<()> {
         let nid = node_id.0 as i64;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO session_meta (node_id, turn_index, kind, artifact_hash)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT OR REPLACE INTO session_meta (node_id, turn_index, kind, artifact_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            stmt.execute(params![
                 nid,
                 turn_index as i64,
                 kind,
                 artifact_hash.map(|h| h.0.as_str())
-            ],
-        )?;
-        self.conn.execute("DELETE FROM session_fts WHERE node_id = ?1", params![nid])?;
-        self.conn.execute(
-            "INSERT INTO session_fts (node_id, symbols, body) VALUES (?1, ?2, ?3)",
-            params![nid, symbols, body],
-        )?;
+            ])?;
+        }
+        let already_indexed = !self.indexed_nodes.borrow_mut().insert(node_id);
+        if already_indexed {
+            let mut del = self
+                .conn
+                .prepare_cached("DELETE FROM session_fts WHERE node_id = ?1")?;
+            del.execute(params![nid])?;
+        }
+        {
+            let mut ins = self.conn.prepare_cached(
+                "INSERT INTO session_fts (node_id, symbols, body) VALUES (?1, ?2, ?3)",
+            )?;
+            ins.execute(params![nid, symbols, body])?;
+        }
         Ok(())
     }
 
     /// Purges a node cleanly from both `session_meta` and `session_fts` (`ErasureCoordinator`).
     pub fn delete_node(&self, node_id: NodeId) -> Result<()> {
         let nid = node_id.0 as i64;
-        self.conn
-            .execute("DELETE FROM session_meta WHERE node_id = ?1", params![nid])?;
-        self.conn
-            .execute("DELETE FROM session_fts WHERE node_id = ?1", params![nid])?;
+        self.indexed_nodes.borrow_mut().remove(&node_id);
+        {
+            let mut s1 = self
+                .conn
+                .prepare_cached("DELETE FROM session_meta WHERE node_id = ?1")?;
+            s1.execute(params![nid])?;
+        }
+        {
+            let mut s2 = self
+                .conn
+                .prepare_cached("DELETE FROM session_fts WHERE node_id = ?1")?;
+            s2.execute(params![nid])?;
+        }
         Ok(())
     }
 

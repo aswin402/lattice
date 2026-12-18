@@ -572,6 +572,7 @@ fn test_python_and_ruby_ast_skeletonizer_fail_open_and_1hop_closure() {
         target_tokens: 400,
         fidelity_multiplier: 1.0,
         is_direct_resource_read: false,
+        density_rho: None,
     };
 
     let crushed = skeletonize_code(&py_src, &ctx).expect("python skeletonize");
@@ -3168,4 +3169,380 @@ fn test_okf_v03_bundle_ingest_validate_export_and_symlink_containment() {
             sec_val.errors
         );
     }
+}
+
+#[test]
+fn test_v008_causal_arc_prior_scan_immunity_and_stem_targeting() {
+    use lattice::cache::{AdaptiveCachePrior, CacheKey};
+
+    // 1. Direct unit proof: sequential 1-hit scan items MUST stay out of ARC T2 / S3-Main
+    //    while genuinely re-referenced anchors promote cleanly!
+    let mut cache = AdaptiveCachePrior::new(16_384);
+    let anchor = CacheKey::Resource(ResourceKey::file("src/core_spec.rs"));
+    cache.record_access(anchor.clone(), 1200);
+    assert!(
+        !cache.is_frequent_anchor(&anchor),
+        "Single initial access must not immediately promote into T2/Main"
+    );
+    cache.record_access(anchor.clone(), 1200);
+    assert!(
+        cache.is_frequent_anchor(&anchor),
+        "Second genuine access must promote into T2/Main"
+    );
+    for i in 0..20 {
+        let scan_k = CacheKey::Resource(ResourceKey::file(format!("plugins/scan_{i}.rs")));
+        cache.record_access(scan_k.clone(), 1400);
+        assert!(
+            !cache.is_frequent_anchor(&scan_k),
+            "One-hit scan item scan_{i}.rs must never pollute T2/Main!"
+        );
+    }
+
+    // 2. End-to-end engine proof: pinned UserMessage naming `kernel_bus` (canonical stem) keeps
+    //    `src/kernel_bus.rs` alive across peripheral one-hit scan waves without false T2 promotion.
+    let mut engine = LatticeEngine::new(
+        "Causal ARC & stem target test",
+        ModelSpec::deepseek_128k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+    engine
+        .ingest(TurnEvent::UserMessage {
+            text: "Audit plugins while strictly preserving kernel_bus invariants.".into(),
+            constraints: vec!["Preserve kernel_bus invariants".into()],
+            pin: true,
+        })
+        .expect("user");
+    let kb_key = ResourceKey::file("src/kernel_bus.rs");
+    let kb_body = (0..40)
+        .map(|i| format!("pub fn kernel_bus_route_{i}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect::<String>();
+    let kb_hash = MerkleStore::hash_bytes(kb_body.as_bytes());
+    engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "kb_0".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "src/kernel_bus.rs"}),
+            raw_output: kb_body,
+            effects: vec![ToolEffect::Read {
+                key: kb_key.clone(),
+                content_hash: kb_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("read kb");
+
+    for i in 0..16 {
+        let pk = ResourceKey::file(format!("plugins/one_hit_{i}.rs"));
+        let pb = (0..65)
+            .map(|j| format!("pub fn one_hit_{i}_fn_{j}(v: u64) -> u64 {{ v ^ {j} }}\n"))
+            .collect::<String>();
+        let ph = MerkleStore::hash_bytes(pb.as_bytes());
+        engine
+            .ingest(TurnEvent::ToolExecution {
+                call_id: format!("scan_{i}"),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": format!("plugins/one_hit_{i}.rs")}),
+                raw_output: pb,
+                effects: vec![ToolEffect::Read {
+                    key: pk,
+                    content_hash: ph,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            })
+            .expect("scan");
+    }
+
+    let prompt = engine.materialize_prompt().expect("prompt");
+    assert!(
+        prompt
+            .messages
+            .iter()
+            .any(|m| m.content.contains("kernel_bus_route_0")),
+        "Canonical stem target src/kernel_bus.rs must remain live across 16 one-hit scan files!"
+    );
+}
+
+#[test]
+fn test_v008_denning_verified_working_set_shield_and_swap_in() {
+    use lattice::bench::workloads::build_w4_cyclic_edit_loop;
+    use lattice::bench::run_lattice_on_workload;
+    use lattice::cache::{AdaptiveCachePrior, CacheKey};
+
+    // 1. Unit check: Denning verified working-set shield engages ONLY on verified page fault,
+    //    returns cyclic siblings in exact next-access order, and resets cleanly on JSD phase shift!
+    let mut cache = AdaptiveCachePrior::new(8_192);
+    let keys: Vec<ResourceKey> = (0..5)
+        .map(|i| ResourceKey::file(format!("kernel/m{i}.rs")))
+        .collect();
+    for k in &keys {
+        cache.record_access(CacheKey::Resource(k.clone()), 2_400);
+    }
+    assert_eq!(cache.verified_ws_horizon(), 0);
+    assert!(cache.proactive_cyclic_working_set_tokens().is_none());
+
+    // Simulate verified Layer-1a SSA page fault on m0 at stack distance D* = 5.
+    cache.record_page_fault(CacheKey::Resource(keys[0].clone()), 2_400);
+    assert_eq!(cache.verified_ws_horizon(), 5);
+    assert_eq!(cache.verified_ws_tokens(), 12_000);
+    assert!(cache.proactive_cyclic_working_set_tokens().unwrap_or(0) >= 13_800);
+    let ordered_ws = cache.verified_working_set_resources();
+    assert_eq!(
+        ordered_ws.first(),
+        Some(&keys[1]),
+        "Oldest-in-horizon working-set sibling m1 must be first in swap-in next-access order!"
+    );
+    assert!(cache.is_in_verified_working_set(&CacheKey::Resource(keys[2].clone())));
+
+    cache.on_phase_shift();
+    assert_eq!(cache.verified_ws_horizon(), 0);
+    assert!(!cache.is_in_verified_working_set(&CacheKey::Resource(keys[2].clone())));
+
+    // 2. End-to-end W4 cyclic working-set benchmark proof:
+    //    With Denning working-set swap-in enabled, fault rate collapses from 33.3% -> 2.4% (1 cold-start fault)!
+    let wl = build_w4_cyclic_edit_loop(ModelSpec::tight_32k_uncached());
+    let full_m = run_lattice_on_workload("v0.0.8", AblationConfig::default(), &wl).expect("full");
+    let ablated = AblationConfig {
+        enable_denning_proactive_ws: false,
+        ..AblationConfig::default()
+    };
+    let no_denning_m = run_lattice_on_workload("no-denning", ablated, &wl).expect("ablated");
+    assert!(
+        full_m.page_fault_rate_pct < 3.0,
+        "Denning swap-in must hold W4 to a single cold-start discovery fault (<=2.4%), got {:.2}%",
+        full_m.page_fault_rate_pct
+    );
+    assert!(
+        full_m.goldilocks_score > no_denning_m.goldilocks_score + 5.0,
+        "Denning proactive WS must strongly beat ablated run ({:.1} vs {:.1})",
+        full_m.goldilocks_score,
+        no_denning_m.goldilocks_score
+    );
+}
+
+#[test]
+fn test_v008_kv_preserving_ssa_read_alias_elision() {
+    use lattice::types::{NodeKind, Outcome, StubStatus};
+
+    let mut engine = LatticeEngine::new(
+        "SSA read-alias test",
+        ModelSpec::anthropic_200k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+    let key = ResourceKey::file("src/parser.rs");
+    let body = (0..50)
+        .map(|i| format!("pub fn parse_token_rule_{i}(input: &str) -> usize {{ input.len() + {i} }}\n"))
+        .collect::<String>();
+    let hash = MerkleStore::hash_bytes(body.as_bytes());
+
+    let s1 = engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "r1".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "src/parser.rs"}),
+            raw_output: body.clone(),
+            effects: vec![ToolEffect::Read {
+                key: key.clone(),
+                content_hash: hash.clone(),
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("read 1");
+    let live_id = s1.node_id.expect("node 1");
+    let p1 = engine.materialize_prompt().expect("p1");
+
+    // Byte-identical re-read while `live_id` is verbatim live -> MUST emit compact `LiveAlias`
+    // with 0 SSA kills, 0 page faults, 0 duplicate copies, and high KV prefix hit!
+    let s2 = engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "r2".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "src/parser.rs"}),
+            raw_output: body,
+            effects: vec![ToolEffect::Read {
+                key,
+                content_hash: hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("read 2");
+    let alias_id = s2.node_id.expect("node 2");
+    assert_eq!(s2.ssa_kills_marked, 0, "LiveAlias must NOT kill the prefix live node!");
+    assert_eq!(s2.ssa_page_faults, 0, "LiveAlias hit must record 0 page faults!");
+
+    let live_toks = engine
+        .ledger()
+        .get(live_id)
+        .expect("live node")
+        .active_token_count();
+    let alias_node = engine.ledger().get(alias_id).expect("alias node");
+    match &alias_node.kind {
+        NodeKind::ToolSpan(ts) => match &ts.outcome {
+            Outcome::Stub {
+                status: StubStatus::LiveAlias { live_node },
+                token_count,
+                ..
+            } => {
+                assert_eq!(*live_node, live_id);
+                assert!(
+                    *token_count < 120 && *token_count * 5 < live_toks,
+                    "LiveAlias stub must be compact vs full body ({token_count} vs {live_toks})"
+                );
+            }
+            other => panic!("Expected Outcome::Stub(LiveAlias), got {other:?}"),
+        },
+        other => panic!("Expected ToolSpan, got {other:?}"),
+    }
+
+    let p2 = engine.materialize_prompt().expect("p2");
+    assert_eq!(p1.zone0_prefix_hash, p2.zone0_prefix_hash);
+    assert!(
+        p2.simulated_kv_hit_ratio >= 0.85,
+        "KV prefix must remain intact across identical re-read (got {:.3})",
+        p2.simulated_kv_hit_ratio
+    );
+    let full_copies = engine
+        .ledger()
+        .active_nodes()
+        .into_iter()
+        .filter(|n| matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.is_full()))
+        .count();
+    assert_eq!(full_copies, 1, "Must keep exactly 1 verbatim copy (zero duplicate rot!)");
+}
+
+#[test]
+fn test_v008_density_adaptive_drain_log_budget() {
+    use lattice::info::intrinsic_density_fast;
+    use lattice::transform::log_compressor::compress_log;
+    use lattice::transform::CrushContext;
+    use std::collections::HashMap;
+
+    // Build a 400-line hyper-repetitive CI log with a single buried compiler error + stack frame.
+    let mut raw = String::new();
+    for i in 0..400 {
+        if i == 213 {
+            raw.push_str("error[E0308]: mismatched types in src/parser.rs:88:12\n");
+        } else if i == 214 {
+            raw.push_str("--> src/parser.rs:88:12 expected u64 found &str\n");
+        } else {
+            raw.push_str(&format!(
+                "[2026-12-18T21:00:{:02}Z] INFO cargo::worker Compiling crate_mod_{} target=x86_64 elapsed={}ms ok\n",
+                i % 60,
+                i % 4,
+                12 + (i % 7)
+            ));
+        }
+    }
+    let rho = intrinsic_density_fast(raw.as_bytes());
+    assert!(rho < 0.12, "Repetitive 400-line log must have low intrinsic density rho={rho:.4}");
+
+    let hash = MerkleStore::hash_bytes(raw.as_bytes());
+    let q_terms: HashSet<String> = HashSet::from(["parser".to_string()]);
+    let syms = HashSet::new();
+    let frefs = HashMap::new();
+
+    let ctx_plain = CrushContext {
+        hash: &hash,
+        tool_name: "run_ci",
+        query_terms: &q_terms,
+        active_symbols: &syms,
+        forward_ref_keys: &frefs,
+        bytes_per_token: 3.6,
+        target_tokens: 1024,
+        fidelity_multiplier: 1.0,
+        is_direct_resource_read: false,
+        density_rho: None,
+    };
+    let ctx_adaptive = CrushContext {
+        density_rho: Some(rho),
+        ..ctx_plain
+    };
+
+    let res_plain = compress_log(&raw, &ctx_plain).expect("plain crush");
+    let res_adapt = compress_log(&raw, &ctx_adaptive).expect("adaptive crush");
+    assert!(
+        res_adapt.crushed_tokens < res_plain.crushed_tokens,
+        "Density-adaptive Drain budget must save boilerplate tokens ({} vs {})",
+        res_adapt.crushed_tokens,
+        res_plain.crushed_tokens
+    );
+    assert!(res_adapt.body.contains("error[E0308]"), "Must preserve 100% buried compiler errors!");
+    assert!(res_adapt.body.contains("--> src/parser.rs:88:12"), "Must preserve 100% stack frames!");
+}
+
+#[test]
+fn test_v008_fast_kernels_equivalence_popcnt_csr_and_prefix_slicing() {
+    use lattice::info::compression::{compressed_len, compressed_len_fast, intrinsic_density, intrinsic_density_fast};
+    use lattice::info::lexical::{tokenize_identifiers, CorpusBm25};
+    use lattice::info::quantizer::{QuantBits, TurboVecCodebook};
+    use lattice::NodeId;
+
+    // 1. Hardware AND+POPCNT asymmetric_dot_bitparallel equivalence across B4 and B2 tiers.
+    let cb = TurboVecCodebook::new(64, 0x5455_5242_4F56_4543);
+    let mut query = vec![0.0_f32; 64];
+    let mut doc_pos = vec![0.0_f32; 64];
+    let mut doc_neg = vec![0.0_f32; 64];
+    for i in 0..64 {
+        let phase = (i as f32) * 0.27;
+        query[i] = phase.sin();
+        doc_pos[i] = phase.sin() + 0.15 * (phase * 2.0).cos();
+        doc_neg[i] = -phase.sin();
+    }
+    let q_rot = cb.rotate(&query);
+    let q_planes = cb.quantize_query_planes(&q_rot);
+    for bits in [QuantBits::B4, QuantBits::B2] {
+        let bp_pos = cb.encode(&doc_pos, bits);
+        let bp_neg = cb.encode(&doc_neg, bits);
+        let scalar_pos = bp_pos.asymmetric_dot(&q_rot, &cb);
+        let popcnt_pos = bp_pos.asymmetric_dot_bitparallel(&q_planes, &cb);
+        let scalar_neg = bp_neg.asymmetric_dot(&q_rot, &cb);
+        let popcnt_neg = bp_neg.asymmetric_dot_bitparallel(&q_planes, &cb);
+        assert!(
+            popcnt_pos > 0.0 && popcnt_pos > popcnt_neg + 0.5,
+            "POPCNT {bits:?} dot must preserve ordering (pos={popcnt_pos:.3}, neg={popcnt_neg:.3})"
+        );
+        assert!(
+            (scalar_pos - popcnt_pos).abs() < 0.25 && (scalar_neg - popcnt_neg).abs() < 0.25,
+            "POPCNT {bits:?} dot must closely match scalar ({scalar_pos:.3} vs {popcnt_pos:.3})"
+        );
+    }
+
+    // 2. L1 u32 CSR BM25 + CSR PPMI + 2-pointer lexical_overlap equivalence.
+    //    `jwtclaim` co-occurs with `auditbridge` in 2 docs (Node 1 & Node 2) while `auditbridge`
+    //    also reaches Node 3 (strict zero-redundancy bridge: co_df=2, df_c=3 <= N/2 for N=7).
+    let mut bm25 = CorpusBm25::new();
+    bm25.index_document(NodeId(1), "jwtclaim sessiontoken auditbridge");
+    bm25.index_document(NodeId(2), "jwtclaim sessiontoken auditbridge");
+    bm25.index_document(NodeId(3), "auditbridge quorumseal verifier");
+    bm25.index_document(NodeId(4), "postgres vacuum btree compaction");
+    bm25.index_document(NodeId(5), "tailwind grid layout animation");
+    bm25.index_document(NodeId(6), "kubernetes ingress envoy proxy");
+    bm25.index_document(NodeId(7), "clickhouse parquet columnar scan");
+    let q_toks = tokenize_identifiers("jwtclaim");
+    let prep = bm25.prepare_query(&q_toks);
+    assert!(
+        (bm25.score_doc(NodeId(1), &q_toks) - bm25.score_doc_prepared(NodeId(1), &prep)).abs()
+            < 1e-12
+    );
+    let ppmi = bm25.expand_query_ppmi(&q_toks, 4);
+    assert!(
+        ppmi.iter().any(|(t, _)| t == "auditbridge"),
+        "u32 CSR PPMI must discover zero-redundancy cross-doc bridge `auditbridge`, got {ppmi:?}"
+    );
+    assert!(bm25.lexical_overlap(NodeId(1), NodeId(2)) > bm25.lexical_overlap(NodeId(1), NodeId(4)));
+
+    // 3. Thread-local fast zstd & stratified intrinsic_density_fast consistency.
+    let rep = "INFO worker heartbeat ok\n".repeat(1200);
+    assert!(compressed_len_fast(rep.as_bytes()) > 0);
+    assert!(compressed_len(rep.as_bytes()) > 0);
+    assert!((intrinsic_density_fast(rep.as_bytes()) - intrinsic_density(rep.as_bytes())).abs() < 0.08);
 }

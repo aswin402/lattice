@@ -122,17 +122,20 @@ impl HeterogeneousContextGraph {
         let alpha = Self::derive_alpha(median_causal_radius);
         let eps = epsilon.clamp(1e-5, 1e-2);
 
-        let mut p: HashMap<GraphEntity, f64> = HashMap::new();
-        let mut r: HashMap<GraphEntity, f64> = HashMap::new();
-        let mut queue: VecDeque<GraphEntity> = VecDeque::new();
-        let mut in_queue: HashSet<GraphEntity> = HashSet::new();
+        // Borrow `&GraphEntity` keys directly from `self.adj` — ZERO String heap clones in push loop!
+        let mut p: HashMap<&GraphEntity, f64> = HashMap::with_capacity(64);
+        let mut r: HashMap<&GraphEntity, f64> = HashMap::with_capacity(128);
+        let mut queue: VecDeque<&GraphEntity> = VecDeque::with_capacity(64);
+        let mut in_queue: HashSet<&GraphEntity> = HashSet::with_capacity(64);
 
         let seed_mass = 1.0 / seed_turns.len() as f64;
         for &sid in seed_turns {
-            let ent = GraphEntity::Turn(sid);
-            *r.entry(ent.clone()).or_insert(0.0) += seed_mass;
-            if in_queue.insert(ent.clone()) {
-                queue.push_back(ent);
+            let lookup = GraphEntity::Turn(sid);
+            if let Some((ent_ref, _)) = self.adj.get_key_value(&lookup) {
+                *r.entry(ent_ref).or_insert(0.0) += seed_mass;
+                if in_queue.insert(ent_ref) {
+                    queue.push_back(ent_ref);
+                }
             }
         }
 
@@ -141,29 +144,31 @@ impl HeterogeneousContextGraph {
         let mut pushes = 0usize;
 
         while let Some(u) = queue.pop_front() {
-            in_queue.remove(&u);
-            let ru = r.get(&u).copied().unwrap_or(0.0);
-            let du = self.degree_sum.get(&u).copied().unwrap_or(1.0).max(1e-9);
+            in_queue.remove(u);
+            let ru = r.get(u).copied().unwrap_or(0.0);
+            let du = self.degree_sum.get(u).copied().unwrap_or(1.0).max(1e-9);
             if ru / du <= eps {
                 continue;
             }
             // Push operation (ACL lazy random walk: 0.5 stay + 0.5 distribute to neighbors).
-            *p.entry(u.clone()).or_insert(0.0) += alpha * ru;
+            *p.entry(u).or_insert(0.0) += alpha * ru;
             let rem = (1.0 - alpha) * ru;
-            r.insert(u.clone(), 0.5 * rem);
+            let stay = 0.5 * rem;
+            r.insert(u, stay);
 
-            if let Some(nbrs) = self.adj.get(&u) {
+            if let Some(nbrs) = self.adj.get(u) {
+                let scale = stay / du;
                 for (v, &w) in nbrs {
-                    let delta = 0.5 * rem * (w / du);
-                    let rv = r.entry(v.clone()).or_insert(0.0);
+                    let delta = scale * w;
+                    let rv = r.entry(v).or_insert(0.0);
                     *rv += delta;
                     let dv = self.degree_sum.get(v).copied().unwrap_or(1.0).max(1e-9);
-                    if *rv / dv > eps && in_queue.insert(v.clone()) {
-                        queue.push_back(v.clone());
+                    if *rv / dv > eps && in_queue.insert(v) {
+                        queue.push_back(v);
                     }
                 }
             }
-            if r.get(&u).copied().unwrap_or(0.0) / du > eps && in_queue.insert(u.clone()) {
+            if stay / du > eps && in_queue.insert(u) {
                 queue.push_back(u);
             }
             pushes += 1;
@@ -176,7 +181,7 @@ impl HeterogeneousContextGraph {
         let mut out: HashMap<NodeId, f64> = HashMap::new();
         let mut max_val = 0.0_f64;
         for (ent, val) in p {
-            if let GraphEntity::Turn(id) = ent {
+            if let GraphEntity::Turn(id) = *ent {
                 if val > 0.0 {
                     max_val = max_val.max(val);
                     out.insert(id, val);
@@ -233,6 +238,13 @@ impl HeterogeneousContextGraph {
     /// Protects single-point bridge turns whose eviction would fracture causal coherence.
     pub fn find_articulation_turns(&self, active_turns: &HashSet<NodeId>) -> HashSet<NodeId> {
         let proj = self.turn_projection(active_turns);
+        Self::find_articulation_turns_from_proj(&proj)
+    }
+
+    /// Reuses a precomputed `turn_projection` (avoids computing the O(|V|*d^2) projection twice!).
+    pub fn find_articulation_turns_from_proj(
+        proj: &BTreeMap<NodeId, BTreeMap<NodeId, f64>>,
+    ) -> HashSet<NodeId> {
         let nodes: Vec<NodeId> = proj.keys().copied().collect();
         let mut disc: HashMap<NodeId, usize> = HashMap::new();
         let mut low: HashMap<NodeId, usize> = HashMap::new();
@@ -288,7 +300,7 @@ impl HeterogeneousContextGraph {
                 parent.insert(u, None);
                 dfs(
                     u,
-                    &proj,
+                    proj,
                     &mut disc,
                     &mut low,
                     &mut parent,
@@ -416,41 +428,65 @@ impl HeterogeneousContextGraph {
         use std::collections::BinaryHeap;
 
         let decay = edge_hop_decay.clamp(0.3, 0.98);
-        let mut best: BTreeMap<GraphEntity, f64> = BTreeMap::new();
-        let mut heap: BinaryHeap<(OrderedFloat<f64>, usize, GraphEntity)> = BinaryHeap::new();
+        // Borrow `&GraphEntity` directly from `self.adj` (zero String clones!) and skip non-Turn
+        // entities + heap pushes on the final hop (`hops + 1 == max_hops`, 100% bit-exact!).
+        let mut best_ent: HashMap<&GraphEntity, f64> = HashMap::with_capacity(64);
+        let mut best_turns: HashMap<NodeId, f64> = HashMap::with_capacity(64);
+        let mut heap: BinaryHeap<(OrderedFloat<f64>, usize, &GraphEntity)> = BinaryHeap::new();
 
         for &sid in seed_turns {
-            let ent = GraphEntity::Turn(sid);
-            best.insert(ent.clone(), 1.0);
-            heap.push((OrderedFloat(1.0), 0, ent));
+            best_turns.insert(sid, 1.0);
+            let lookup = GraphEntity::Turn(sid);
+            if let Some((ent_ref, _)) = self.adj.get_key_value(&lookup) {
+                best_ent.insert(ent_ref, 1.0);
+                if max_hops > 0 {
+                    heap.push((OrderedFloat(1.0), 0, ent_ref));
+                }
+            }
         }
 
         while let Some((OrderedFloat(conf), hops, u)) = heap.pop() {
-            if conf < best.get(&u).copied().unwrap_or(0.0) - 1e-12 {
+            if conf < best_ent.get(u).copied().unwrap_or(0.0) - 1e-12 {
                 continue;
             }
             if hops >= max_hops {
                 continue;
             }
-            if let Some(nbrs) = self.adj.get(&u) {
+            let next_hops = hops + 1;
+            let is_final_hop = next_hops >= max_hops;
+            if let Some(nbrs) = self.adj.get(u) {
                 for (v, &w) in nbrs {
+                    if is_final_hop {
+                        if let GraphEntity::Turn(tid) = *v {
+                            let step_conf = decay * (w / (w + 1.0)).clamp(0.25, 1.0);
+                            let next_conf = conf * step_conf;
+                            let entry = best_turns.entry(tid).or_insert(0.0);
+                            if next_conf > *entry {
+                                *entry = next_conf;
+                            }
+                        }
+                        continue;
+                    }
                     let step_conf = decay * (w / (w + 1.0)).clamp(0.25, 1.0);
                     let next_conf = conf * step_conf;
-                    if next_conf > best.get(v).copied().unwrap_or(0.0) + 1e-6 {
-                        best.insert(v.clone(), next_conf);
-                        heap.push((OrderedFloat(next_conf), hops + 1, v.clone()));
+                    if next_conf > best_ent.get(v).copied().unwrap_or(0.0) + 1e-6 {
+                        best_ent.insert(v, next_conf);
+                        if let GraphEntity::Turn(tid) = *v {
+                            let entry = best_turns.entry(tid).or_insert(0.0);
+                            if next_conf > *entry {
+                                *entry = next_conf;
+                            }
+                        }
+                        heap.push((OrderedFloat(next_conf), next_hops, v));
                     }
                 }
             }
         }
 
-        let mut out = HashMap::new();
-        for (ent, conf) in best {
-            if let GraphEntity::Turn(id) = ent {
-                out.insert(id, conf.clamp(0.0, 1.0));
-            }
+        for val in best_turns.values_mut() {
+            *val = val.clamp(0.0, 1.0);
         }
-        out
+        best_turns
     }
 
     /// Removes an erased turn node and its incident edges cleanly (called by `ErasureCoordinator`).

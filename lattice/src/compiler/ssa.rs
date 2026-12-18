@@ -117,6 +117,37 @@ impl SsaTracker {
         self.resources.get(key).map(|r| r.version)
     }
 
+    /// v0.0.8 KV-Preserving SSA Read-Alias lookup: returns `(live_node_id, version)` if an
+    /// un-killed snapshot of `(key, content_hash)` with identical span is ALREADY live in prefix.
+    pub fn find_live_identical_read(
+        &self,
+        key: &ResourceKey,
+        content_hash: &ArtifactHash,
+        read_span: Option<&LineSpan>,
+    ) -> Option<(NodeId, SsaVersion)> {
+        let snaps = self.live_snapshots.get(key)?;
+        snaps.iter().rev().find_map(|(id, ver, hash)| {
+            if hash == content_hash
+                && !self.killed_set.contains(id)
+                && self.snapshot_spans.get(id) == read_span
+            {
+                Some((*id, *ver))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Records a KV-preserving read alias pointing to `live_node` WITHOUT killing `live_node`
+    /// in the frozen KV prefix (zero prefix bust, zero stale duplicate copy!).
+    pub fn record_read_alias(&mut self, live_node: NodeId, version: SsaVersion) -> SsaStepReport {
+        SsaStepReport {
+            data_producers: vec![live_node],
+            assigned_version: Some(version),
+            ..SsaStepReport::default()
+        }
+    }
+
     /// Checks whether two nodes hold conflicting SSA versions of the same resource
     /// (feeds the supermodular semantic-clash penalty I_confuse(u, v)).
     pub fn has_ssa_conflict(&self, a: &ResourceKey, va: SsaVersion, b: &ResourceKey, vb: SsaVersion) -> bool {

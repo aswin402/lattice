@@ -253,6 +253,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                         target_tokens: (model.effective_window / 8).clamp(256, 2048),
                         fidelity_multiplier: 1.0,
                         is_direct_resource_read: is_direct_read,
+                        density_rho: None,
                     };
                     route_and_crush(raw_output, &ctx)
                         .map(|cr| cr.body)

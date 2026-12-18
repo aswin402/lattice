@@ -77,16 +77,16 @@ Eliminates MAST multi-agent failure modes (`FC2` 32.35% misalignment, `FM-1.3` 1
 | `OpenAiChat` | Standard chat completions (`tool` role) | Stripped unless supported | Automatic prefix cache (`>= 1024` tok, 128-tok chunks) |
 | `DeepSeekV32` | Standard `tool` role | **Turn-scoped retention:** kept verbatim inside active `user_turn_epoch`, stripped cleanly on prior turns | 64-token automatic disk prefix cache |
 | `LmCachePrefix` | Standard OpenAI/vLLM chat grammar + rolling chunk-chain alignment | Preserved | 256-token chunk-aligned distributed prefix cache + HMAC-SHA256 `cache_salt` isolation |
-| `LmCacheBlend` | SSA/PDG-gated `LMCACHE_BLEND_SEPARATOR` (`"\n # # \n"`) framing around read-only decoupled chunks | Preserved | 256-token CacheBlend non-prefix KV reuse (`r = 0.15` recompute ratio on decoupled docs) |
+| `LmCacheBlend` | SSA/PDG-gated `LMCACHE_BLEND_SEPARATOR` (`"\n # # \n"`) framing around read-only decoupled chunks | Preserved | 256-token CacheBlend non-prefix KV reuse (`r = 0.15` HKVD recompute costing + `(u_eff^2).max(1 - r)` LazySweep stale-clash floor) |
 | `BasinKVLocal` | Local paged-KV OpenAI/vLLM chat grammar + pricing-derived incumbent hysteresis | Preserved | `B = 16` fine-grained local paged KV blocks (`ModelSpec::basinkv_256k()`) |
 | `PortalNative` | Unmodified physical prefix + `portal_visibility_mask: Vec<bool>` | Preserved | ~98% radix KV-cache reuse with $P_{\text{buy}} \to 0$ |
 | `Generic` | Provider-agnostic canonical messages | Safe default | Adapts cleanly to cached or uncached (`rho = 1.0`) serving |
 
-Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit, symmetric physical block-floored & CacheBlend KV hit ratio, `chunk_boundary_bleed_tokens`, `first_diverged_chunk_idx`) and Crush-inspired `needs_cache_keepalive(idle_secs, cache_ttl_secs)` for active cache warming during long tool runs.
+Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit, zero-alloc `ByteCounter` + collision-free `ToolResultCacheKey` memoization + reused `last_stable_hashes()`, symmetric physical block-floored & CacheBlend KV hit ratio, O($|\text{messages}|$) rolling chunk divergence, `chunk_boundary_bleed_tokens`, `first_diverged_chunk_idx`) and Crush-inspired `needs_cache_keepalive(idle_secs, cache_ttl_secs)` for active cache warming during long tool runs.
 
 ---
 
-## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.7`)
+## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.8`)
 
 - **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with optional per-call multi-tenant `namespace` isolation and crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), exposing **17 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, `lattice_inspect_state`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_query_bitemporal`, `lattice_forget_semantic`, `lattice_inspect_profile`, `lattice_register_glossary_links`, `lattice_validate_okf_bundle`, `lattice_ingest_okf_bundle`, and `lattice_export_okf_bundle`.
 - **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek/vLLM `/v1/chat/completions`, and OpenAI `/v1/responses` with:

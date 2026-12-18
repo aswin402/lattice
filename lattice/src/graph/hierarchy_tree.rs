@@ -34,7 +34,7 @@
 use crate::info::lexical::{tokenize_identifiers, CorpusBm25};
 use crate::info::quantizer::{
     project_sparse_to_dense, spherical_cap_noise_floor, BitPlaneQuantizedVec, FeatureInterner,
-    InternedSparseVec, QuantBits, TurboVecCodebook, ZeroFnBitSignature,
+    InternedSparseVec, QuantBits, QuantizedQueryPlanes, TurboVecCodebook, ZeroFnBitSignature,
 };
 use crate::store::MerkleStore;
 use crate::types::{ArtifactHash, DagNode, NodeId, NodeKind};
@@ -160,6 +160,8 @@ pub struct ClosedBlockWardTree {
     last_report: TreeRetrievalReport,
     /// Last trajectory length at which closed-block freezing ran (O(1) fast skip on intermediate turns!).
     last_synced_len: usize,
+    /// v0.0.8 Fast Kernel toggle: uses hardware `AND + POPCNT` bit-parallel `b4`/`b2` scoring.
+    use_fast_popcnt: bool,
 }
 
 impl Default for ClosedBlockWardTree {
@@ -186,7 +188,12 @@ impl ClosedBlockWardTree {
             last_pruned_nodes: HashSet::new(),
             last_report: TreeRetrievalReport::default(),
             last_synced_len: 0,
+            use_fast_popcnt: false,
         }
+    }
+
+    pub fn set_fast_kernels(&mut self, enabled: bool) {
+        self.use_fast_popcnt = enabled;
     }
 
     pub fn closed_blocks_count(&self) -> usize {
@@ -311,6 +318,11 @@ impl ClosedBlockWardTree {
         } else {
             None
         };
+        let q_planes = if enable_turbovec_b4_b2 && self.use_fast_popcnt {
+            q_rot.as_deref().map(|qr| self.quant_codebook.quantize_query_planes(qr))
+        } else {
+            None
+        };
 
         let mut leaf_scored: Vec<(usize, f64, f64)> = Vec::with_capacity(self.all_leaves.len());
         for (i, leaf) in self.all_leaves.iter().enumerate() {
@@ -325,6 +337,7 @@ impl ClosedBlockWardTree {
                 q_struct_norm,
                 q_lex_norm,
                 q_rot.as_deref(),
+                q_planes.as_ref(),
                 &self.quant_codebook,
                 leaf,
                 z_eff,
@@ -892,6 +905,11 @@ impl ClosedBlockWardTree {
         } else {
             None
         };
+        let q_planes = if enable_turbovec_b4_b2 && self.use_fast_popcnt {
+            q_rot.as_deref().map(|qr| self.quant_codebook.quantize_query_planes(qr))
+        } else {
+            None
+        };
 
         let z_eff = if enable_ucb_spread {
             ucb_z.clamp(0.0, 3.5)
@@ -923,6 +941,7 @@ impl ClosedBlockWardTree {
                             q_struct_norm,
                             q_lex_norm,
                             q_rot.as_deref(),
+                            q_planes.as_ref(),
                             &self.quant_codebook,
                             node,
                             z_eff,
@@ -972,6 +991,7 @@ impl ClosedBlockWardTree {
                     q_struct_norm,
                     q_lex_norm,
                     q_rot.as_deref(),
+                    q_planes.as_ref(),
                     &self.quant_codebook,
                     leaf,
                     z_eff,
@@ -1485,6 +1505,7 @@ fn score_leaf_bucket(
     q_struct_norm: f64,
     q_lex_norm: f64,
     q_rot: Option<&[f32]>,
+    q_planes: Option<&QuantizedQueryPlanes>,
     codebook: &TurboVecCodebook,
     leaf: &WardLeafBucket,
     z_spread: f64,
@@ -1507,9 +1528,6 @@ fn score_leaf_bucket(
     } else {
         0.0
     };
-    // Orthogonal BasinKV SphereIndex structural-subspace residual:
-    // ONLY covers orthogonal structural variance not already captured by the anisotropic PCA spread
-    // (never double-counts `spread` and never leaks isotropic noise on routine lexical turns!).
     let subspace_bonus = if enable_subspace_cofetch && base >= 0.08 && q_struct_norm >= 0.15 {
         let s_term = z_struct.clamp(0.0, 1.0) * q_struct_norm * leaf.r_struct;
         let l_term = z_lex.clamp(0.0, 0.5) * q_lex_norm * leaf.r_lex;
@@ -1517,12 +1535,12 @@ fn score_leaf_bucket(
     } else {
         0.0
     };
-    // TurboVec b4/b2 asymmetric sketch reinforcement strictly bounded & gated on positive bit-plane
-    // match (prevents QJL/quantization noise on orthogonal epochs!).
     let quant_rescue = if enable_turbovec_b4_b2 && base > 1e-4 {
-        if let Some(qr) = q_rot {
+        if let Some(qp) = q_planes {
+            let qdot = leaf.quant_sketch.asymmetric_dot_bitparallel(qp, codebook).max(0.0) as f64;
+            0.05 * (qdot - base).clamp(0.0, 0.15)
+        } else if let Some(qr) = q_rot {
             let qdot = leaf.quant_sketch.asymmetric_dot(qr, codebook).max(0.0) as f64;
-            // Blend only subtle truncation-tail signal without distorting exact sparse dot.
             0.05 * (qdot - base).clamp(0.0, 0.15)
         } else {
             0.0
@@ -1539,6 +1557,7 @@ fn score_upper_node(
     q_struct_norm: f64,
     q_lex_norm: f64,
     q_rot: Option<&[f32]>,
+    q_planes: Option<&QuantizedQueryPlanes>,
     codebook: &TurboVecCodebook,
     node: &WardTreeNode,
     z_spread: f64,
@@ -1569,7 +1588,10 @@ fn score_upper_node(
         0.0
     };
     let quant_rescue = if enable_turbovec_b4_b2 && base > 1e-4 {
-        if let Some(qr) = q_rot {
+        if let Some(qp) = q_planes {
+            let qdot = node.quant_sketch.asymmetric_dot_bitparallel(qp, codebook).max(0.0) as f64;
+            0.05 * (qdot - base).clamp(0.0, 0.15)
+        } else if let Some(qr) = q_rot {
             let qdot = node.quant_sketch.asymmetric_dot(qr, codebook).max(0.0) as f64;
             0.05 * (qdot - base).clamp(0.0, 0.15)
         } else {

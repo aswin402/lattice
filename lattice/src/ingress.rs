@@ -1,4 +1,4 @@
-use crate::info::compression::intrinsic_density;
+use crate::info::compression::{intrinsic_density, intrinsic_density_fast};
 use crate::transform::{route_and_crush, CrushContext};
 use crate::types::{ArtifactHash, Outcome, SsaVersion, StubMeta, StubStatus};
 use std::collections::{HashMap, HashSet};
@@ -44,7 +44,14 @@ impl IngressGate {
     }
 
     /// Strips control-character hazards while preserving valid multi-byte UTF-8.
+    /// Fast-paths clean UTF-8 without control bytes via a tight SIMD-friendly byte check!
     pub fn sanitize_utf8(raw: &str) -> String {
+        if raw
+            .bytes()
+            .all(|b| b >= 0x20 || b == b'\n' || b == b'\r' || b == b'\t')
+        {
+            return raw.to_string();
+        }
         raw.chars()
             .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
             .collect()
@@ -154,6 +161,8 @@ impl IngressGate {
         is_direct_resource_read: bool,
         enable_spill: bool,
         enable_structural_crushing: bool,
+        enable_density_log_budget: bool,
+        enable_fast_kernels: bool,
         query_terms: &HashSet<String>,
         active_symbols: &HashSet<String>,
         forward_ref_keys: &HashMap<String, u32>,
@@ -161,7 +170,11 @@ impl IngressGate {
     ) -> (Outcome, f64, usize) {
         let sanitized = Self::sanitize_utf8(raw_text);
         let raw_bytes = sanitized.len();
-        let density_rho = intrinsic_density(sanitized.as_bytes());
+        let density_rho = if enable_fast_kernels {
+            intrinsic_density_fast(sanitized.as_bytes())
+        } else {
+            intrinsic_density(sanitized.as_bytes())
+        };
         let token_count = self.estimate_tokens(&sanitized);
 
         let med_rho = self.median_density();
@@ -190,6 +203,11 @@ impl IngressGate {
                 target_tokens: endogenous_target,
                 fidelity_multiplier,
                 is_direct_resource_read,
+                density_rho: if enable_density_log_budget {
+                    Some(density_rho)
+                } else {
+                    None
+                },
             };
             if let Some(crushed) = route_and_crush(&sanitized, &crush_ctx) {
                 if !enable_spill

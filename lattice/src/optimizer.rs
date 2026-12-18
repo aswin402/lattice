@@ -33,7 +33,7 @@ pub struct CandidateFeature {
     pub id: NodeId,
     pub tokens: usize,
     pub cluster_id: usize,
-    pub text: String,
+    pub prefix_bytes: Vec<u8>,
     pub density_rho: f64,
     pub ppr_score: f64,
     pub bm25_score: f64,
@@ -199,6 +199,11 @@ pub fn solve_goldilocks_context_with_tree(
         tree_pruned_nodes,
         None,
         0.0,
+        None,
+        1.0,
+        None,
+        false,
+        false,
         frontier_texts,
         ppr_scores,
         bm25_scores,
@@ -231,6 +236,11 @@ pub fn solve_goldilocks_context_v7(
     tree_pruned_nodes: Option<&HashSet<NodeId>>,
     incumbent_live: Option<&HashSet<NodeId>>,
     hysteresis_margin: f64,
+    blendable_nodes: Option<&HashSet<NodeId>>,
+    blend_recompute_ratio: f64,
+    verified_ws_nodes: Option<&HashSet<NodeId>>,
+    enable_causal_stem_match: bool,
+    enable_fast_kernels: bool,
     frontier_texts: &[String],
     ppr_scores: &HashMap<NodeId, f64>,
     bm25_scores: &HashMap<NodeId, f64>,
@@ -275,12 +285,18 @@ pub fn solve_goldilocks_context_v7(
     } else {
         None
     };
+    let mut frontier_scratch: Vec<u8> = if enable_fast_kernels && frontier_dict_comp.is_some() {
+        Vec::with_capacity(4096)
+    } else {
+        Vec::new()
+    };
 
     // Only materialized ToolSpans with explicit Read/Write effects actually MATERIALIZE a resource!
     // Incidental filename mentions in error logs (e.g. `error[E0308] in src/auth.rs`) do NOT cover
     // `src/auth.rs`! Conversely, UserMessage mentions are HIGH-PRIORITY requested targets!
     let mut covered_resources: HashSet<String> = HashSet::new();
     let mut requested_target_resources: HashSet<String> = HashSet::new();
+    let mut requested_target_stems: HashSet<String> = HashSet::new();
     for node in ordered_nodes {
         if pinned_set.contains(&node.id) {
             match &node.kind {
@@ -297,11 +313,30 @@ pub fn solve_goldilocks_context_v7(
                     for r in &node.referenced_resources {
                         requested_target_resources.insert(r.to_string());
                     }
+                    if enable_causal_stem_match {
+                        for sym in &node.extracted_symbols {
+                            if sym.len() >= 5 {
+                                requested_target_stems.insert(sym.to_ascii_lowercase());
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
         }
     }
+    let is_requested_resource = |rk: &str| -> bool {
+        if requested_target_resources.contains(rk) {
+            return true;
+        }
+        if requested_target_stems.is_empty() {
+            return false;
+        }
+        let path = rk.strip_prefix("file:").unwrap_or(rk);
+        let fname = path.rsplit('/').next().unwrap_or(path);
+        let stem = fname.split('.').next().unwrap_or(fname);
+        stem.len() >= 5 && requested_target_stems.contains(&stem.to_ascii_lowercase())
+    };
 
     let mut candidates: Vec<CandidateFeature> = Vec::new();
     let mut per_node_signal_ranks: HashMap<NodeId, [f64; 5]> = HashMap::new();
@@ -331,31 +366,46 @@ pub fn solve_goldilocks_context_v7(
                 && !node
                     .referenced_resources
                     .iter()
-                    .any(|r| requested_target_resources.contains(&r.to_string()))
+                    .any(|r| is_requested_resource(&r.to_string()))
             {
                 marked_dead.insert(node.id);
                 continue;
             }
         }
 
-        let text = node.searchable_text();
+        let max_slice = 2048;
+        let prefix_bytes = node.searchable_prefix_bytes(max_slice);
         let ppr = ppr_scores.get(&node.id).copied().unwrap_or(0.0);
         let bm25 = bm25_scores.get(&node.id).copied().unwrap_or(0.0);
         let ncd_sim = if let Some(ref mut comp) = frontier_dict_comp {
-            let end = text.len().min(2048);
-            let slice = &text.as_bytes()[..end];
+            let slice = prefix_bytes.as_slice();
             if slice.is_empty() {
                 0.0
             } else {
                 let c_u = standalone_c_cache
                     .get(&node.id)
                     .copied()
-                    .unwrap_or_else(|| crate::info::compression::compressed_len(slice))
+                    .unwrap_or_else(|| {
+                        if enable_fast_kernels {
+                            crate::info::compression::compressed_len_fast(slice)
+                        } else {
+                            crate::info::compression::compressed_len(slice)
+                        }
+                    })
                     .max(1) as f64;
-                let cond = comp
-                    .compress(slice)
-                    .map(|b| b.len().saturating_sub(9).max(1) as f64)
-                    .unwrap_or(c_u);
+                let cond = if enable_fast_kernels {
+                    let bound = zstd::zstd_safe::compress_bound(slice.len());
+                    if frontier_scratch.len() < bound {
+                        frontier_scratch.resize(bound, 0);
+                    }
+                    comp.compress_to_buffer(slice, &mut frontier_scratch[..bound])
+                        .map(|w| w.saturating_sub(9).max(1) as f64)
+                        .unwrap_or(c_u)
+                } else {
+                    comp.compress(slice)
+                        .map(|b| b.len().saturating_sub(9).max(1) as f64)
+                        .unwrap_or(c_u)
+                };
                 (1.0 - (cond / c_u)).clamp(0.0, 1.0)
             }
         } else {
@@ -401,7 +451,7 @@ pub fn solve_goldilocks_context_v7(
             id: node.id,
             tokens: node.active_token_count().max(1),
             cluster_id,
-            text,
+            prefix_bytes,
             density_rho: node.density_rho,
             ppr_score: ppr,
             bm25_score: bm25,
@@ -422,7 +472,7 @@ pub fn solve_goldilocks_context_v7(
         .saturating_mul(100)
         / 120;
     let eff_cap = soft_envelope
-        .clamp(effective_window / 2, (max_raw_wire_safe * 4) / 5)
+        .clamp(effective_window / 2, (max_raw_wire_safe * 92) / 100)
         .min(max_raw_wire_safe.max(1024));
     let hard_cap = max_raw_wire_safe.max(1024);
 
@@ -447,11 +497,15 @@ pub fn solve_goldilocks_context_v7(
     let natural_slot_scale = (eff_cap as f64 / 16.0).max(p75_cand_tokens).max(256.0);
 
     let num_queries = frontier_texts.len().max(1);
-    // Pre-tokenize frontier queries ONCE per turn instead of per candidate (3-4x faster!).
+    // Pre-tokenize AND pre-compile frontier queries into L1-resident `(TermId(u32), idf)` ONCE per turn!
     let pretokenized_queries: Vec<Vec<String>> = frontier_texts
         .iter()
         .take(num_queries)
         .map(|qt| crate::info::lexical::tokenize_identifiers(qt))
+        .collect();
+    let prepared_queries: Vec<Vec<(u32, f64)>> = pretokenized_queries
+        .iter()
+        .map(|qt| bm25_index.prepare_query(qt))
         .collect();
     let mut query_sim: Vec<Vec<f64>> = vec![vec![0.0; num_queries]; candidates.len()];
     let mut base_relevance: Vec<f64> = Vec::with_capacity(candidates.len());
@@ -471,10 +525,11 @@ pub fn solve_goldilocks_context_v7(
             // Proven ARC T2 / S3-Main / LIRS LIR anchor: strongly protected against scans & cyclic thrash!
             composite = (composite + 0.45 * c.cache_score).min(1.20);
         }
-        // Explicitly user-requested files/modules mentioned in pinned UserMessage get strong anchor priority!
+        // Explicitly user-requested files/modules (full path or canonical stem) mentioned in
+        // pinned UserMessage get strong anchor priority!
         if c.primary_resource
             .as_ref()
-            .is_some_and(|rk| requested_target_resources.contains(rk))
+            .is_some_and(|rk| is_requested_resource(rk))
         {
             composite = (composite + 0.35).min(1.25);
         }
@@ -489,11 +544,11 @@ pub fn solve_goldilocks_context_v7(
         let rel = (composite * density_factor).clamp(0.0, 1.25);
         base_relevance.push(rel);
 
-        for (q_idx, q_toks) in pretokenized_queries.iter().enumerate() {
-            let q_bm = if q_toks.is_empty() {
+        for (q_idx, q_prep) in prepared_queries.iter().enumerate() {
+            let q_bm = if pretokenized_queries[q_idx].is_empty() {
                 c.bm25_score
             } else {
-                let raw = bm25_index.score_doc(c.id, q_toks);
+                let raw = bm25_index.score_doc_prepared(c.id, q_prep);
                 (raw / (raw + 3.0)).clamp(0.0, 1.0)
             };
             query_sim[idx][q_idx] = (0.55 * rel + 0.45 * q_bm).clamp(0.0, 1.0);
@@ -530,13 +585,16 @@ pub fn solve_goldilocks_context_v7(
         };
     }
 
-    let mut dict_novelty = PrefixDictNovelty::new(48 * 1024);
+    let mut dict_novelty = if enable_fast_kernels {
+        PrefixDictNovelty::new_fast(16 * 1024, 1)
+    } else {
+        PrefixDictNovelty::new(48 * 1024)
+    };
     if enable_zstd_info {
         for node in ordered_nodes {
             if pinned_set.contains(&node.id) {
-                let txt = node.searchable_text();
-                let end = txt.len().min(1536);
-                dict_novelty.push_selected(&txt.as_bytes()[..end]);
+                let pref = node.searchable_prefix_bytes(1536);
+                dict_novelty.push_selected(&pref);
             }
         }
     }
@@ -577,42 +635,67 @@ pub fn solve_goldilocks_context_v7(
         }
         delta_cov /= num_queries as f64;
 
+        let u_mid = (curr_toks as f64 + 0.5 * c.tokens as f64) / (eff_cap.max(1024) as f64);
         // 2. Orthogonal Resource Working-Set Coverage (strictly monotone submodular):
         // S3-FIFO / ARC / LIRS separation: proven multi-hit anchors (T2/Main/LIR) and
         // explicitly user-requested targets strictly outrank stale one-hit scan items!
+        // Cold-start warmup theorem: before ANY multi-hit anchor exists (`frequent_anchors.is_empty()`),
+        // there is no scan-vs-anchor separation yet — avoid premature cold-start starvation while below eff_cap!
         let r_u = base_relevance[idx];
         let is_near_frontier = c.pdg_score >= 0.55 || c.bm25_score >= 0.65;
+        let is_verified_ws_member =
+            u_mid <= 1.0 && verified_ws_nodes.is_some_and(|ws| ws.contains(&c.id));
+        let is_low_cost_blend = blend_recompute_ratio < 0.99
+            && u_mid < 0.78
+            && blendable_nodes.is_some_and(|bn| bn.contains(&c.id));
         let delta_res = match &c.primary_resource {
             Some(rk) if !covered_res.contains(rk) => {
-                let is_requested = requested_target_resources.contains(rk);
-                let anchor_mult = if c.is_frequent_anchor && is_requested {
-                    2.40
-                } else if c.is_frequent_anchor || is_requested {
-                    2.15
-                } else if is_near_frontier {
-                    0.85
+                let is_requested = is_requested_resource(rk);
+                if is_verified_ws_member {
+                    // Verified Denning W(t, D*) cyclic working-set sibling inside expanded soft_envelope:
+                    // linear admission priority prevents quadratic starvation against sub-envelope phi'(u).
+                    r_u.max(0.75) * 2.15
+                } else if is_low_cost_blend && !c.is_frequent_anchor && !is_requested {
+                    // CacheBlend KV reuse value derived directly from (1 - r) (EuroSys '25):
+                    // read-only blendable reference chunks pay only `r` recompute and avoid eviction-unfold churn!
+                    r_u.max(0.24) * (1.0 - blend_recompute_ratio)
                 } else {
-                    // S3-FIFO quick-demotion for older one-hit scan noise (T1/Small)
-                    0.35
-                };
-                (r_u * r_u) * anchor_mult
+                    let anchor_mult = if c.is_frequent_anchor && is_requested {
+                        2.40
+                    } else if c.is_frequent_anchor || is_requested {
+                        2.15
+                    } else if is_near_frontier {
+                        0.85
+                    } else {
+                        // S3-FIFO quick-demotion for older one-hit scan noise (T1/Small)
+                        0.35
+                    };
+                    (r_u * r_u) * anchor_mult
+                }
             }
             _ => 0.0,
         };
 
         // 3. Concave-over-Modular Cluster Diversity: sqrt(m + r) - sqrt(m)
         let prev_m = cluster_mass.get(&c.cluster_id).copied().unwrap_or(0.0);
-        let div_demote = if !c.is_frequent_anchor && !is_near_frontier {
-            0.50
-        } else {
-            1.0
-        };
+        let div_demote =
+            if !c.is_frequent_anchor && !is_near_frontier && !is_verified_ws_member {
+                0.50
+            } else {
+                1.0
+            };
         let delta_div = ((prev_m + r_u * r_u).sqrt() - prev_m.sqrt()) * div_demote;
 
         // 4. Cached zstd Prefix-Dictionary Novelty
         let delta_info = if enable_zstd_info {
-            let end = c.text.len().min(1536);
-            let (_, nov_ratio) = dict_nov.marginal_novelty(c.id.0, &c.text.as_bytes()[..end]);
+            let end = c.prefix_bytes.len().min(1536);
+            let known_c = if enable_fast_kernels {
+                standalone_c_cache.get(&c.id).copied()
+            } else {
+                None
+            };
+            let (_, nov_ratio) =
+                dict_nov.marginal_novelty_with_c(c.id.0, known_c, &c.prefix_bytes[..end]);
             nov_ratio * r_u * r_u
         } else {
             0.0
@@ -630,15 +713,23 @@ pub fn solve_goldilocks_context_v7(
         // At low utilization (u_mid << 1), marginal cost -> ~0 (never starves an empty window!).
         // Approaching & exceeding eff_cap (u_mid -> 1+), cubic dilution barrier steepens sharply,
         // automatically shedding one-hit scan noise while protecting frequent T2/LIR working-set anchors!
-        let u_mid = (curr_toks as f64 + 0.5 * c.tokens as f64) / (eff_cap.max(1024) as f64);
         let item_size_ratio = (c.tokens as f64 / natural_slot_scale).clamp(0.30, 3.5);
         // Quartic attention-dilution barrier derivative (Phi'(u) = 0.06*u + 1.25*u^3):
         // gentle below eff_cap (never starves a valid working set), steeper above eff_cap!
         let phi_prime = 0.06 * u_mid + 1.25 * u_mid.powi(3);
         let mut delta_cost = (lambda_t * 0.45 * u_mid + phi_prime) * item_size_ratio;
+        // LMCache CacheBlend physics: read-only blendable chunks reuse (1 - r) of their KV cache
+        // across prefix edits, paying only true `r` HKVD recompute below high-pressure dilution!
+        if blend_recompute_ratio < 0.99
+            && u_mid < 0.78
+            && blendable_nodes.is_some_and(|bn| bn.contains(&c.id))
+        {
+            delta_cost *= blend_recompute_ratio.clamp(0.10, 1.0);
+        }
 
-        // Pairwise supermodular semantic distractor interference
-        if !chosen_indices.is_empty() && r_u < 0.55 {
+        // Pairwise supermodular semantic distractor interference (never penalizes distinct
+        // read-only CacheBlend reference chunks that share specification template prose!).
+        if !chosen_indices.is_empty() && r_u < 0.55 && !is_low_cost_blend {
             let mut max_overlap = 0.0_f64;
             for &prev_i in chosen_indices.iter().rev().take(8) {
                 let ov = bm25_index.lexical_overlap(c.id, candidates[prev_i].id);
@@ -715,8 +806,8 @@ pub fn solve_goldilocks_context_v7(
             let r_u = base_relevance[idx];
             *cluster_mass.entry(c.cluster_id).or_insert(0.0) += r_u * r_u;
             if enable_zstd_info {
-                let end = c.text.len().min(1536);
-                dict_novelty.push_selected(&c.text.as_bytes()[..end]);
+                let end = c.prefix_bytes.len().min(1536);
+                dict_novelty.push_selected(&c.prefix_bytes[..end]);
             }
             round += 1;
         } else {

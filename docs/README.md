@@ -1,16 +1,16 @@
 # LATTICE Documentation
 
-Welcome to the documentation for **LATTICE** (*Liveness-Aware, Theory-Tuned, Invariant-Certified Context Engine*) `v0.0.7` — a universal, zero-separate-LLM, non-hardcoded mathematical context management engine for AI agent harnesses.
+Welcome to the documentation for **LATTICE** (*Liveness-Aware, Theory-Tuned, Invariant-Certified Context Engine*) `v0.0.8` — a universal, zero-separate-LLM, non-hardcoded mathematical context management engine for AI agent harnesses.
 
 ## Core Guides
 
 | Document | What You'll Learn |
 | :--- | :--- |
 | [Getting Started](getting-started.md) | Installing `forge` and `just`, running recipes, and embedding `lattice` in any Rust agent loop |
-| [Architecture Overview](architecture.md) | The 7-layer pipeline, Mermaid dataflow diagram, stratified KV stability zones, unified 4-regime chunk-aligned `LazySweep` + `LmCacheBlend` + `BasinKVLocal`, Layer 3e TurboVec `b4`/`b2` `ClosedBlockWardTree` (Beta Lloyd-Max, zero-FN bit-signatures, `SphereIndex`, `f64::next_down` co-fetch, surgical purge), `GlossaryGraph`, OKF v0.3 epistemic lifecycle, DRed TMS, Allen-13 bitemporal index, TrustLattice, Dual-Timescale Profiles, and bug-elimination proofs (A1–E3) |
+| [Architecture Overview](architecture.md) | The 7-layer pipeline, Mermaid dataflow diagram, stratified KV stability zones, KV-preserving SSA `LiveAlias`, causal `ARC`/`S3-FIFO` + verified Denning working-set swap-in pre-paging, density-adaptive Drain log budget, unified 4-regime chunk-aligned `LazySweep` + `LmCacheBlend` ($r$-costing) + `BasinKVLocal`, Layer 3e TurboVec `b4`/`b2` `ClosedBlockWardTree` (Beta Lloyd-Max, hardware `AND + POPCNT`, zero-FN bit-signatures, `SphereIndex`, `f64::next_down` co-fetch, surgical purge), `GlossaryGraph`, OKF v0.3 epistemic lifecycle, DRed TMS, Allen-13 bitemporal index, TrustLattice, Dual-Timescale Profiles, fast systems kernels, and bug-elimination proofs (A1–E3) |
 | [Mathematical Foundations](math-foundations.md) | Exact equations for the Goldilocks submodular equilibrium, SSA liveness, `zstd` conditional entropy, ACL PPR, ARC/S3-FIFO/LIRS, LazySweep Ski-Rental, Mirror Descent/AIMD/EXP3, and algebraic rewrite theorems |
 | [Tools, Features & Provider Adapters](tools-and-adapters.md) | All 23 SDK context tools, 17-tool multi-tenant MCP server (including OKF v0.3 bundle & glossary tools), namespaced HTTP reverse proxy with CVE-2025-46570 `cache_salt` + wire-level quarantine + LMCache `/evict`, zero-baseline BM25 tool/skill routing, TTSR stream rules, shared-prefix subagent isolation, and all 9 provider adapters |
-| [Benchmarks & Iteration Log](benchmarks.md) | 16-workload × 13-strategy × 9-metric arena + exact paired McNemar significance, `v0 → v39` empirical evolution, and 33-variant layer-by-layer ablation proofs |
+| [Benchmarks & Iteration Log](benchmarks.md) | 16-workload × 14-strategy × 9-metric arena + exact paired McNemar significance (`16W/0L/0T` vs `HeadroomCrush`, `15W/0L/1T` vs `v0.0.7`), `v0 → v47b` empirical evolution, and 39-variant layer-by-layer ablation proofs |
 
 ## Primary Research Library (`../research/`)
 

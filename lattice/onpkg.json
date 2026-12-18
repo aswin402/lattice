@@ -33,7 +33,7 @@
   },
   "project": {
     "name": "lattice",
-    "version": "0.0.2",
+    "version": "0.0.3",
     "package_manager": "forge",
     "runtime": "rust",
     "stack": "rust-cli"
@@ -45,7 +45,10 @@
     "test": "just test",
     "lint": "just lint",
     "bench": "just bench",
-    "ablate": "just ablate"
+    "ablate": "just ablate",
+    "eval": "just eval",
+    "mcp": "just mcp",
+    "proxy": "just proxy"
   },
   "sources": {
     "directories": [

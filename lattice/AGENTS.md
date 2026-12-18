@@ -4,7 +4,7 @@
 
 ## Project
 - **Runtime:** rust
-- **Version:** 0.0.2
+- **Version:** 0.0.3
 - **Package Manager / Build Tool:** `forge` (via root `justfile`)
 - **Technologies:** rust
 
@@ -14,7 +14,8 @@
 - **dev / demo:** `just demo`
 - **test:** `just test` (`forge test`)
 - **lint:** `just lint` (`forge clippy --all-targets -- -D warnings`)
-- **bench / ablate / stress:** `just bench`, `just ablate`, `just stress`
+- **bench / ablate / stress / eval:** `just bench`, `just ablate`, `just stress`, `just eval`
+- **servers:** `just mcp`, `just proxy`
 - **ci:** `just ci`
 
 ## Architecture

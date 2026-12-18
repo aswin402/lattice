@@ -70,3 +70,14 @@ Eliminates MAST multi-agent failure modes (`FC2` 32.35% misalignment, `FM-1.3` 1
 | `Generic` | Provider-agnostic canonical messages | Safe default | Adapts cleanly to cached or uncached (`rho = 1.0`) serving |
 
 Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit + simulated/wire KV hit ratio) and Crush-inspired `needs_cache_keepalive(idle_secs, cache_ttl_secs)` for active cache warming during long tool runs.
+
+---
+
+## 7. Drop-In MCP Server (`lattice mcp`) & HTTP Reverse Proxy (`lattice proxy`) (`v0.0.3`)
+
+- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, and `lattice_inspect_state`.
+- **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses` with:
+  - Zone-0 volatile token hoisting (`PrefixCacheAligner`)
+  - Memoized `sha256(raw) -> crushed_text` live-zone compression guaranteeing 100% Byte-Faithful Frozen Prefixes across repeated turns
+  - Lossless Merkle archival (`GET /lattice/artifact/<hash>`)
+  - SSE streaming passthrough, strict fail-open on malformed JSON, live upstream `usage` bytes/token calibration, and `GET /health` + `GET /lattice/stats`.

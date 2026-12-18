@@ -24,9 +24,17 @@ fn def_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:fn|struct|enum|trait|impl|mod|type|const|static|def|class|interface|func|function)\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]{2,})",
+            r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(?:unsafe\s+)?(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:fn|struct|enum|trait|impl|mod|module|type|const|static|def|class|interface|func|function)\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]{2,})",
         )
         .ok()
+    })
+    .as_ref()
+}
+
+fn py_from_import_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([A-Za-z0-9_,\s]+)").ok()
     })
     .as_ref()
 }
@@ -34,7 +42,7 @@ fn def_regex() -> Option<&'static Regex> {
 fn path_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|py|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java|toml|json|yaml|yml|md|sql)").ok()
+        Regex::new(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|py|rb|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java|kt|swift|cs|sh|proto|graphql|toml|json|yaml|yml|md|sql)").ok()
     })
     .as_ref()
 }
@@ -69,6 +77,24 @@ impl SymbolExtractor for UniversalSymbolExtractor {
         if let Some(re) = path_regex() {
             for m in re.find_iter(text) {
                 file_paths.insert(m.as_str().to_string());
+            }
+        }
+
+        // Capture Python `from pkg.mod import SymA, SymB` as explicit cross-file references.
+        if let Some(re) = py_from_import_regex() {
+            for cap in re.captures_iter(text) {
+                if let Some(imported) = cap.get(2) {
+                    for part in imported.as_str().split(',') {
+                        let name = part
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if name.len() >= 3 && !def_names.contains(name) && !is_keyword(name) {
+                            references.insert(name.to_string());
+                        }
+                    }
+                }
             }
         }
 

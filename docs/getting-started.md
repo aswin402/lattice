@@ -46,13 +46,68 @@ All build, lint, test, benchmark, and documentation workflows run through `just`
 | `just lint` | Strict Clippy lint gate (`-D warnings`) via `forge clippy` |
 | `just no-unwrap` | Verify zero `.unwrap()` / `.expect()` calls in `lattice/src/` |
 | `just ci` | Full offline CI verification (`no-unwrap`, `lint`, `test`, `release`) |
-| `just bench` | Run the 7-workload × 7-strategy benchmark arena |
+| `just bench` | Run the 10-workload × 10-strategy benchmark arena |
 | `just bench-json` | Export benchmark results as JSON |
-| `just ablate` | Run the 10-variant controlled scientific ablation suite |
+| `just ablate` | Run the 17-variant controlled scientific ablation suite |
+| `just eval` | Evaluate recorded OpenAI/Anthropic/SWE-bench JSONL traces (or built-in sample) |
+| `just mcp` | Run drop-in MCP JSON-RPC 2.0 stdio server (`lattice mcp`) |
+| `just proxy` | Run drop-in HTTP/1.1 reverse proxy (`lattice proxy`, default `127.0.0.1:8787`) |
 | `just stress` | Run the `W6` adversarial protocol & bug torture suite |
-| `just demo` | Exercise all 12 context tools, TTSR, RepoMap, DAG branching & subagent isolation |
+| `just demo` | Exercise all 14 context tools, DOX contracts, TTSR, RepoMap, DAG branching & subagent isolation |
 | `just size` | Inspect release binary section & crate size via `forge size` |
 | `just docs` | Generate Rustdoc API documentation via `forge doc` |
+
+---
+
+## Drop-In Integration (Zero Code Changes)
+
+### 1. HTTP/1.1 Reverse Proxy (`lattice proxy`)
+
+Run LATTICE locally in front of Anthropic, OpenAI, DeepSeek, Ollama, or vLLM:
+
+```sh
+# Start the proxy (supports --state-dir for persistent lossless Merkle storage)
+just proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com --state-dir ./.lattice_state
+
+# Point Claude Code / Anthropic clients at LATTICE:
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+
+# Or point OpenAI / Codex / DeepSeek / Ollama clients at LATTICE:
+# just proxy --listen 127.0.0.1:8787 --upstream https://api.openai.com
+export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+
+# Live diagnostics & lossless artifact recovery:
+curl http://127.0.0.1:8787/health
+curl http://127.0.0.1:8787/lattice/stats
+curl http://127.0.0.1:8787/lattice/artifact/<sha256>
+```
+
+### 2. MCP Stdio Server (`lattice mcp`)
+
+Register `lattice mcp` in any MCP-capable harness (`claude_desktop_config.json`, Claude Code, Cursor, OpenCode, Hermes):
+
+```json
+{
+  "mcpServers": {
+    "lattice": {
+      "command": "/path/to/lattice/target/release/lattice",
+      "args": ["mcp", "--state-dir", "./.lattice_state"]
+    }
+  }
+}
+```
+
+Exposes 8 tools: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, and `lattice_inspect_state`.
+
+### 3. Real-Trace Replay Evaluator (`lattice eval`)
+
+Benchmark LATTICE against your own recorded JSONL agent traces (or run the built-in SWE-bench-style polyglot sample):
+
+```sh
+just eval
+just eval --trace ./path/to/recorded_session.jsonl
+just eval --trace ./session.jsonl --live-url http://127.0.0.1:8787/v1/chat/completions --model claude-sonnet-4
+```
 
 ---
 

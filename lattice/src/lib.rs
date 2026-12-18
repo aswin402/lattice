@@ -15,17 +15,19 @@ pub mod ingress;
 pub mod invariants;
 pub mod optimizer;
 pub mod rewrite;
+pub mod server;
 pub mod store;
 pub mod transform;
 pub mod types;
 
-pub use engine::{LatticeEngine, TurnStepOutcome};
+pub use engine::{CompressedPayloadReport, LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
     ContextStateSnapshot, ContractLattice, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
     PrefixCacheAligner, ScopedContract, SubagentAccessMode, SubagentBrief, SubagentHandoff,
     ToolTelemetryMatrix,
 };
+pub use server::{LatticeProxy, McpServer, ProxyConfig, ProxyStats};
 pub use transform::ContentKind;
 pub use types::{
     AblationConfig, ApiUsageReport, ArtifactHash, DagNode, ModelSpec, NodeId, ProviderKind,

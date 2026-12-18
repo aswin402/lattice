@@ -55,7 +55,7 @@ fn synthetic_verbose_log(repeat_blocks: usize, needle_line: usize, error_msg: &s
     out
 }
 
-/// Generates all 9 comprehensive benchmark workloads (W1-W9).
+/// Generates all 10 comprehensive benchmark workloads (W1-W10).
 pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     let mut list = vec![
         build_w1_long_refactor(ModelSpec::anthropic_200k()),
@@ -74,6 +74,8 @@ pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     list.push(build_w8_structured_storm(ModelSpec::anthropic_200k()));
     // W9: Hierarchical DOX Monorepo Scope Switching & Contract Drift (DOX comparison).
     list.push(build_w9_dox_monorepo(ModelSpec::openai_200k()));
+    // W10: Polyglot Python/Ruby AST Skeletonizer + Zero-LLM PPMI/3-Gram Semantic Bridging.
+    list.push(build_w10_polyglot_semantic(ModelSpec::anthropic_200k()));
     list
 }
 
@@ -1371,6 +1373,273 @@ pub fn build_w9_dox_monorepo(model: ModelSpec) -> BenchmarkWorkload {
         id: "W9_DoxMonorepo".to_string(),
         name: "W9: Hierarchical DOX Monorepo Scope Switching & Drift".to_string(),
         system_prompt: "You are a monorepo architect obeying hierarchical DOX contracts.\nCurrentTime: 2026-12-18T18:55:00Z".to_string(),
+        model,
+        steps,
+        step_needles,
+    }
+}
+
+fn synthetic_python_service(
+    module_name: &str,
+    active_fn_name: &str,
+    active_needle: &str,
+    extra_terms: &str,
+    cold_fn_count: usize,
+) -> String {
+    let mut s = format!(
+        "from fastapi import APIRouter, Depends, HTTPException\nfrom services.shared import AuditContext\n\nrouter = APIRouter(prefix='/{module_name}')\n\n"
+    );
+    for i in 0..cold_fn_count {
+        s.push_str(&format!(
+            "def {module_name}_cold_helper_{i}(ctx: AuditContext, seq: int) -> dict:\n    \"\"\"Cold batch helper {i} for {module_name}.\"\"\"\n    acc = seq + {i}\n    step_a = acc * 3\n    step_b = step_a - {i}\n    step_c = step_b + len(ctx.trace_id)\n    return {{'module': '{module_name}', 'slot': {i}, 'score': step_c}}\n\n"
+        ));
+    }
+    s.push_str(&format!(
+        "@router.post('/{active_fn_name}')\nasync def {active_fn_name}(ctx: AuditContext, payload: dict) -> dict:\n    \"\"\"Critical handler ({extra_terms}).\"\"\"\n    marker = '{active_needle}'\n    if payload.get('abort'):\n        raise HTTPException(status_code=503, detail=marker)\n    return {{'ok': True, 'marker': marker, 'domain': '{extra_terms}'}}\n"
+    ));
+    s
+}
+
+fn synthetic_ruby_service(module_name: &str, cold_fn_count: usize) -> String {
+    let mut s = format!("require_relative 'base_worker'\n\nmodule {module_name}\n  class Processor\n");
+    for i in 0..cold_fn_count {
+        s.push_str(&format!(
+            "    def compute_bucket_{i}(items)\n      total = 0\n      items.each do |item|\n        total += item.to_i + {i}\n      end\n      total * 2\n    end\n\n"
+        ));
+    }
+    s.push_str("  end\nend\n");
+    s
+}
+
+/// W10: Polyglot Python/Ruby AST Skeletonization + Zero-LLM Morphological/PPMI Semantic Bridging.
+/// Tests Python indentation-scoped skeletonization, Ruby keyword-end skeletonization,
+/// character 3-gram morphological recall (`authenticate <-> authenticator`), and online corpus
+/// PPMI co-occurrence bridging (`payment <-> ledger_settlement`) under context pressure.
+pub fn build_w10_polyglot_semantic(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let constraints = vec![
+        "Preserve Python active handlers and semantic billing/auth dependencies".to_string(),
+    ];
+
+    let auth_key = ResourceKey::file("services/authenticator.py");
+    let ledger_key = ResourceKey::file("services/ledger_settlement.py");
+    let mut cid = 1u64;
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Review the FastAPI services architecture for token authenticator and payment settlement pipeline.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // 1. Seed 3 domain bridge notes establishing corpus co-occurrence: `payment` <-> `ledger` & `reconciler`
+    for b in 0..3 {
+        let bridge_text = format!(
+            "Architecture note #{b}: The payment_gateway pipeline posts settlement events into ledger_settlement and invoice_reconciler workers with idempotent retry_key."
+        );
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w10_bridge_{cid}"),
+                tool_name: "read_doc".to_string(),
+                args_json: json!({"doc": format!("docs/payment_arch_{b}.md")}),
+                raw_output: bridge_text,
+                effects: vec![ToolEffect::NoOp],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // 2. Load the two target Python services (with large cold helpers -> tests Python AST skeletonizer!)
+    let auth_py = synthetic_python_service(
+        "authenticator",
+        "verify_authenticator_jwt",
+        "JWT_CLOCK_SKEW_GUARD_V3",
+        "authenticator jwt signature verification",
+        55,
+    );
+    let auth_hash = MerkleStore::hash_bytes(auth_py.as_bytes());
+    let auth_step_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w10_auth_{cid}"),
+            tool_name: "inspect_source".to_string(),
+            args_json: json!({"path": "services/authenticator.py"}),
+            raw_output: auth_py,
+            effects: vec![ToolEffect::Read {
+                key: auth_key.clone(),
+                content_hash: auth_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(auth_step_idx, vec!["verify_authenticator_jwt".to_string()]);
+    cid += 1;
+
+    // Notice: `ledger_settlement.py` uses `ledger_settlement` + `invoice_reconciler` (NOT the word "payment"!)
+    let ledger_py = synthetic_python_service(
+        "ledger_settlement",
+        "commit_invoice_reconciler",
+        "LEDGER_DOUBLE_ENTRY_LOCK",
+        "ledger_settlement invoice_reconciler idempotent commit",
+        55,
+    );
+    let ledger_hash = MerkleStore::hash_bytes(ledger_py.as_bytes());
+    let ledger_step_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w10_ledger_{cid}"),
+            tool_name: "inspect_source".to_string(),
+            args_json: json!({"path": "services/ledger_settlement.py"}),
+            raw_output: ledger_py,
+            effects: vec![ToolEffect::Read {
+                key: ledger_key.clone(),
+                content_hash: ledger_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [auth_key.clone(), ledger_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(ledger_step_idx, vec!["commit_invoice_reconciler".to_string()]);
+    cid += 1;
+
+    // 3. Burst of 14 bulky unrelated Python + Ruby modules & JSON batches forcing budget pressure!
+    for i in 0..14 {
+        let is_ruby = i % 3 == 2;
+        let path = if is_ruby {
+            format!("workers/ruby_job_{i}.rb")
+        } else {
+            format!("services/peripheral_{i}.py")
+        };
+        let rk = ResourceKey::file(path.clone());
+        let body = if is_ruby {
+            synthetic_ruby_service(&format!("RubyJob{i}"), 48)
+        } else {
+            synthetic_python_service(
+                &format!("peripheral_{i}"),
+                &format!("handle_peripheral_{i}"),
+                &format!("PERIPH_{i}"),
+                "telemetry export metrics",
+                48,
+            )
+        };
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w10_noise_{cid}"),
+                tool_name: "inspect_source".to_string(),
+                args_json: json!({"path": path}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: rk,
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+
+        if i % 4 == 3 {
+            let batch = synthetic_json_telemetry_batch(i + 20, 120);
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w10_json_{cid}"),
+                    tool_name: "query_metrics".to_string(),
+                    args_json: json!({"batch": i}),
+                    raw_output: batch,
+                    effects: vec![ToolEffect::Command {
+                        command: "query_metrics".to_string(),
+                        read_only: true,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: HashSet::new(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: HashSet::new(),
+            });
+            cid += 1;
+        }
+    }
+
+    // 4. Semantic / Morphological Cross-Vocabulary Query!
+    // Uses "authenticate" (morphological variant of `authenticator`) + "payment" (PPMI co-occurring with `ledger_settlement`).
+    for q_round in 0..4 {
+        let q_idx = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::UserMessage {
+                text: format!(
+                    "Round {q_round}: Debug why users fail to authenticate during payment gateway checkout retries."
+                ),
+                constraints: Vec::new(),
+                pin: false,
+            },
+            oracle_needed_resources: [auth_key.clone(), ledger_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(
+            q_idx,
+            vec![
+                "verify_authenticator_jwt".to_string(),
+                "commit_invoice_reconciler".to_string(),
+            ],
+        );
+
+        let follow_json = synthetic_json_telemetry_batch(q_round + 40, 100);
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w10_follow_{cid}"),
+                tool_name: "query_metrics".to_string(),
+                args_json: json!({"round": q_round}),
+                raw_output: follow_json,
+                effects: vec![ToolEffect::Command {
+                    command: "query_metrics".to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone(), ledger_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    BenchmarkWorkload {
+        id: "W10_Polyglot".to_string(),
+        name: "W10: Polyglot Python/Ruby AST Skeletonizer & Zero-LLM PPMI/3-Gram Semantics"
+            .to_string(),
+        system_prompt:
+            "You are a polyglot Python/Ruby/Rust systems engineer.\nTimestamp: 2026-12-18T19:15:00Z"
+                .to_string(),
         model,
         steps,
         step_needles,

@@ -769,6 +769,8 @@ pub struct AblationConfig {
     pub enable_contract_lattice: bool,
     /// v0.0.2 Layer 7b: Online Bayesian TOIN per-tool fidelity feedback & forward-reference weighting.
     pub enable_tool_telemetry: bool,
+    /// v0.0.3 Layer 4c: Zero-LLM Character 3-gram IDF + Online Corpus PPMI semantic query expansion.
+    pub enable_ppmi_subword: bool,
 }
 
 impl Default for AblationConfig {
@@ -789,12 +791,13 @@ impl Default for AblationConfig {
             enable_prefix_aligner: true,
             enable_contract_lattice: true,
             enable_tool_telemetry: true,
+            enable_ppmi_subword: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2 layers disabled)
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2 & v0.0.3 layers disabled)
     /// for direct apples-to-apples benchmark regression & gain measurement.
     pub fn v0_0_1_reference() -> Self {
         Self {
@@ -802,6 +805,16 @@ impl AblationConfig {
             enable_prefix_aligner: false,
             enable_contract_lattice: false,
             enable_tool_telemetry: false,
+            enable_ppmi_subword: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3 PPMI/subword layer disabled)
+    /// for version-over-version benchmark comparison.
+    pub fn v0_0_2_reference() -> Self {
+        Self {
+            enable_ppmi_subword: false,
             ..Self::default()
         }
     }

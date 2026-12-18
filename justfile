@@ -40,7 +40,7 @@ fmt:
 fmt-check:
     forge fmt --manifest-path {{manifest}} -- --check
 
-# Run full 9-workload x 9-strategy benchmark arena (LATTICE v0.0.2 vs v0.0.1 vs 7 baselines)
+# Run full 10-workload x 10-strategy benchmark arena (LATTICE v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
 bench *args: (release args)
     ./{{bin_rel}} bench
 
@@ -48,7 +48,7 @@ bench *args: (release args)
 bench-json *args: (release args)
     ./{{bin_rel}} bench --json
 
-# Run 15-variant controlled scientific ablation study across all mathematical layers
+# Run 17-variant controlled scientific ablation study across all mathematical layers
 ablate *args: (release args)
     ./{{bin_rel}} ablate
 
@@ -59,6 +59,18 @@ stress *args: (release args)
 # Exercise all LATTICE context tools, TTSR, RepoMap, DAG branching & subagent isolation
 demo *args: (release args)
     ./{{bin_rel}} demo-tools
+
+# Run real-trace JSONL replay evaluation (pass --trace path/to/log.jsonl or use built-in SWE sample)
+eval *args: (release "--offline")
+    ./{{bin_rel}} eval {{args}}
+
+# Start drop-in MCP JSON-RPC 2.0 stdio server (for Claude Code, Codex, Cursor, OpenCode, Hermes)
+mcp *args: (release "--offline")
+    ./{{bin_rel}} mcp {{args}}
+
+# Start drop-in HTTP/1.1 reverse proxy (default 127.0.0.1:8787 -> https://api.anthropic.com)
+proxy *args: (release "--offline")
+    ./{{bin_rel}} proxy {{args}}
 
 # Verify zero `.unwrap()` or `.expect()` calls exist in production library code
 no-unwrap:

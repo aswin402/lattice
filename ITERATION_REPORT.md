@@ -101,3 +101,35 @@ Removing each mathematical layer one at a time proves that **every single layer 
 | `Ablate:-ARC/S3FIFO` | 83.7 | 84.3% | 13.3% | 0.62 | $6.92 | 58.7% | 0 | Resource-Aware ARC+S3-FIFO+LIRS lifts Recall **+12.6%** (W3: +50.2%!) & cuts Faults **6.65×**. |
 | `Ablate:-LazySweep` | 88.5* | 96.9% | 2.0% | 0.66 | **$9.94** | **51.9%** | 0 | LazySweep saves **+$0.93** & boosts KV-cache hits **+6.2%** (51.9% → 58.1%). |
 | `Ablate:-IngressSpill` | **59.6** | 91.1% | 13.6% | 1.82 | **$19.27** | 52.6% | **73** | Ingress Spill eliminates **73 window-detonation crashes** and cuts cost **2.14×**. |
+
+---
+
+## `v0.0.3` Empirical Iterations (`v11 → v16`): Polyglot AST Skeletonizer, Zero-LLM Semantic Bridging, MCP Server, HTTP Proxy & Trace Evaluator
+
+### Root-Cause Iteration Log (`v11 → v16`)
+
+| Iter | Target Gap / Root Cause Identified | Pure-Math Fix Implemented | Measured Effect (`W10_Polyglot` & 10-Workload Grand Mean) |
+| :--- | :--- | :--- | :--- |
+| **`v11`** | Added Python indentation + Ruby `end` AST skeletonizers, `CorpusBm25` doc-trigram + PPMI, `McpServer`, `LatticeProxy`, `lattice eval`, and `W10_Polyglot`. Per-function `fetch_artifact(...)` strings bloated short Python helper folds, and ubiquitous parameter types (`AuditContext`) in `active_symbols` defeated 1-hop skeletonization on `W10`. | Removed redundant per-function `fetch_artifact` strings (keeping SHA-256 once in file header). | `W10`: `86.8` Goldi, `77.4%` Recall, `$0.65`, `MeanTok=24,727`; `W3` faults dropped `2.0% → 0.0%`; Grand: `90.6`. |
+| **`v12`** | Cross-file `active_symbols` from unrelated read files + ubiquitous file-wide types (`AuditContext`) prevented cold helper folding; stubbed files were never proactively recalled when a later semantic/morphological query matched them. | Scoped `active_symbols` to task frontier (`UserMessage` + unresolved errors + latest `Write`), added **intra-file symbol-specificity IDF gating** (drops symbols occurring in >1/3 of functions), and added Layer 6d `R_unfold_semantic`. | `W10`: **`86.8 → 90.1` Goldi (+3.3)**, cost **`$0.65 → $0.41` (-37%)**, `MeanTok 24,727 → 19,443`, Recall `77.4% → 83.1%`; Grand: `90.9`. |
+| **`v13`** | Whole-document trigram cosine suffered $1/\sqrt{|D|}$ dilution on 55-function Python files (`authenticate ↔ authenticator` dropped to `0.076`), and self-matching `UserMessage` compressed normalized scores of historical targets. | Replaced doc-level trigram cosine with **length-invariant prefix-indexed char-3gram Dice morphological expansion (`Dice >= 0.58`)** + self-match exclusion (`normalized_scores_hybrid_excluding`), running Layer 6d `R_unfold_semantic` before Layer 5b optimizer. | `W10`: **`90.1 → 90.7` Goldi**, Recall **`83.1% → 85.5%`**, `p95ms` dropped `7.28 → 6.67ms`. |
+| **`v14`** | PPMI top-K was crowded out by redundant words appearing ONLY inside bridge notes (`df_c == co_df`, zero novel retrieval reach!). | Added **Zero-Redundancy Bridge Criterion** (`df_c > co_df`, requiring ≥ 1 novel document reach) + relaxed morphological threshold (`len >= 4, Dice >= 0.52`) + `cache_prior.record_access` on recall. | Eliminated all zero-reach PPMI distractors; revealed final cross-channel scale bias from tiny 16-word bridge notes. |
+| **`v15`** | Summing raw `s_exact + s_morph + s_ppmi` let 16-word exact-match bridge notes (`score=22`) compress 1,400-token semantic targets (`score=4.8 / 22 = 0.218 < 0.30`). | Replaced raw sum with **Per-Channel Max-Envelope Fusion** (`exact ∈ [0, 1.0]`, `morph ∈ [0, 0.78]`, `ppmi ∈ [0, 0.72]` normalized independently per channel excluding self-matches). | `W10`: **`90.7 → 93.6` Goldi (+3.5 over `v0.0.2`, +7.0 over `v0.0.1`)**, Recall skyrocketed **`85.5% → 96.8%` (+13.7% over `v0.0.2`)**! Grand: **`91.1` Goldi (#1)**, **`97.6%` Recall**. |
+| **`v16`** | Semantically recalled stub promoted with single access could thrash on next tool turn. | Treated `R_unfold_semantic` as a verified ARC/S3-FIFO ghost-cache hit (direct `T2/Main` promotion) and ran full 17-variant ablation proof. | **Final `v0.0.3`:** **`91.1` Goldi (#1)**, **`97.6%` Recall**, **`0.7%` Faults**, **`0.54` Rot**, **`$6.78` Cost**, **`100%` Invariants**, **`6.70ms` p95**, **`0` Crashes**, **13/13 tests**. |
+
+### Final 17-Variant Scientific Ablation Proof (`W1`–`W10`, `v0.0.3`)
+
+| Variant | Goldi | Recall% | Fault% | Rot | TotCost$ | KVHit% | Inv% | Crash | Causal Takeaway |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`LATTICE:v0.0.3`** | **91.1** | **97.6%** | **0.7%** | **0.54** | **$6.79** | **68.1%** | **100%** | **0** | Balanced Goldilocks Pareto optimum across all 10 workloads. |
+| `LATTICE:v0.0.2` | 90.9 | 96.3% | 0.7% | 0.53 | $6.45 | 68.7% | 100% | 0 | Misses `W10` cross-vocabulary semantic recall (`83.1%` vs `96.8%`). |
+| `LATTICE:v0.0.1` | 88.6 | 93.9% | 0.7% | 0.58 | $8.78 | 65.3% | 96% | 0 | +29% cost, drops DOX invariants, misses polyglot/semantic recall. |
+| `Ablate:-PpmiSubword` | 90.9 | 96.6% | 0.5% | 0.54 | $6.68 | 68.4% | 100% | 0 | `W10_Polyglot` recall collapses **`96.8% → 83.1%`** (-13.7%)! |
+| `Ablate:-PrefixAlign` | 90.9 | 97.6% | 0.7% | 0.54 | $7.22 | 66.2% | 100% | 0 | +6.4% total spend (+45% on `W9`) from Zone-0 prefix busts. |
+| `Ablate:-StructCrush` | 90.5 | 97.3% | 0.7% | 0.59 | $8.51 | 66.4% | 100% | 0 | +25% total spend (nearly 2× spend on `W10` & `W8`). |
+| `Ablate:-DoxLattice` | 89.9 | 96.2% | 0.7% | 0.54 | $6.78 | 68.2% | **96%** | 0 | `W9` drops **`93.7 → 81.8`** and drops scoped invariants. |
+| `Ablate:-SSAKill` | 89.9 | 96.7% | **2.5%** | **0.69** | $6.63 | 69.5% | 100% | 0 | Page faults jump **3.6×** and Context Rot worsens +28%. |
+| `Ablate:-ARC/S3FIFO` | 89.5 | **91.8%** | **9.1%** | 0.33 | $4.93 | 67.7% | 100% | 0 | Page faults explode **13×** (`0.7% → 9.1%`). |
+| `Ablate:-OnlineCtrl` | 88.6 | **93.7%** | **8.5%** | 0.55 | $6.80 | 68.4% | 100% | 0 | Page faults explode **12×** (`0.7% → 8.5%`) on cyclic loops. |
+| `Ablate:-LazySweep` | 91.7 | 96.9% | 0.7% | 0.30 | **$9.47** | **57.3%** | 100% | 0 | KV hit rate drops `-10.8%` and spend surges **+40%** (`$6.79 → $9.47`). |
+| `Ablate:-IngressSpill` | **83.1** | 97.6% | 0.7% | **0.95** | **$10.47** | 68.1% | 100% | **19** | **19 window-detonation crashes** & +54% cost without Ingress Spill! |

@@ -27,6 +27,20 @@ use crate::types::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+/// Result returned by `LatticeEngine::compress_payload` for direct MCP/Proxy live-zone crushing.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CompressedPayloadReport {
+    pub artifact_hash: ArtifactHash,
+    pub content_kind: crate::transform::ContentKind,
+    pub was_crushed: bool,
+    pub lossless: bool,
+    pub original_tokens: usize,
+    pub output_tokens: usize,
+    pub tokens_saved: usize,
+    pub preserved_signals: usize,
+    pub output_text: String,
+}
+
 /// Report produced after ingesting a single `TurnEvent` through all 7 LATTICE layers.
 #[derive(Debug, Clone)]
 pub struct TurnStepOutcome {
@@ -652,15 +666,31 @@ impl LatticeEngine {
                     && (tool_name == "read_file" || tool_name == "edit_file" || tool_name == "write_file")
                     && !resources.is_empty();
 
-                // Gather active working-set symbols & online Bayesian TOIN fidelity priors.
-                let active_symbols: HashSet<String> = self
-                    .ledger
-                    .active_nodes()
-                    .into_iter()
+                // Gather task-frontier symbols (latest user message + unresolved error nodes + latest Write),
+                // avoiding cross-contamination from unrelated peripheral file reads!
+                let mut active_symbols: HashSet<String> = HashSet::new();
+                let unresolved_errs = self.ssa.unresolved_error_nodes();
+                let ordered_now = self.ledger.active_nodes();
+                if let Some(last_user) = ordered_now
+                    .iter()
                     .rev()
-                    .take(4)
-                    .flat_map(|n| n.extracted_symbols.iter().cloned())
-                    .collect();
+                    .find(|n| matches!(n.kind, NodeKind::User { .. }))
+                {
+                    active_symbols.extend(last_user.extracted_symbols.iter().cloned());
+                }
+                for err_id in &unresolved_errs {
+                    if let Some(en) = self.ledger.get(*err_id) {
+                        active_symbols.extend(en.extracted_symbols.iter().cloned());
+                    }
+                }
+                if let Some(last_write) = ordered_now.iter().rev().find(|n| {
+                    matches!(
+                        &n.kind,
+                        NodeKind::ToolSpan(ts) if ts.effects.iter().any(|e| matches!(e, ToolEffect::Write { .. }))
+                    )
+                }) {
+                    active_symbols.extend(last_write.extracted_symbols.iter().cloned());
+                }
                 let detected_kind = crate::transform::classify_content(&tool_name, &sanitized_out);
                 let (toin_fidelity, toin_forward_refs) = if self.ablation.enable_tool_telemetry {
                     (
@@ -885,9 +915,182 @@ impl LatticeEngine {
         rot_loop: bool,
         phase_shift: bool,
     ) -> Result<TurnStepOutcome> {
+        let killed_set: HashSet<NodeId> = if self.ablation.enable_ssa_kill {
+            self.killed_registry.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Layer 6d (Pre-Optimizer): Zero-LLM Semantic Proactive Recall (`R_unfold_semantic`)!
+        // On a new UserMessage turn, check if any non-killed evicted Stub strongly matches the
+        // user's query via hybrid BM25 + Online Corpus PPMI + Char-3gram Morphology (excluding
+        // self-match on the UserMessage itself!). Unfold up to 2 matches into compact Tier-1
+        // Crushed skeletons BEFORE Layer 5b so the Goldilocks optimizer retains them over cold noise!
+        let mut semantic_unfolded = false;
+        let mut semantic_recalled_ids: HashSet<NodeId> = HashSet::new();
+        if self.ablation.enable_ppmi_subword {
+            if let Some(nid) = new_node {
+                let user_text_opt = self.ledger.get(nid).and_then(|n| match &n.kind {
+                    NodeKind::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                });
+                if let Some(user_text) = user_text_opt {
+                    let exclude_self: HashSet<NodeId> = [nid].into_iter().collect();
+                    let user_hybrid = self
+                        .bm25
+                        .normalized_scores_hybrid_excluding(&user_text, &exclude_self);
+                    let live_res_now = self.materialized_live_resources();
+                    let mut recall_cands: Vec<(f64, NodeId)> = self
+                        .ledger
+                        .active_nodes()
+                        .into_iter()
+                        .filter_map(|n| {
+                            if killed_set.contains(&n.id) {
+                                return None;
+                            }
+                            let NodeKind::ToolSpan(ts) = &n.kind else {
+                                return None;
+                            };
+                            if ts.is_full() {
+                                return None;
+                            }
+                            let has_missing_res = ts.effects.iter().any(|e| match e {
+                                ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
+                                    !live_res_now.contains(key)
+                                }
+                                _ => false,
+                            });
+                            if !has_missing_res {
+                                return None;
+                            }
+                            let score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
+                            if score >= 0.30 {
+                                Some((score, n.id))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    recall_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    recall_cands.truncate(2);
+
+                    let usable_cap = self.model.usable_window();
+                    let mut cur_tok = self.active_token_count();
+                    let active_syms: HashSet<String> = self
+                        .ledger
+                        .get(nid)
+                        .map(|n| n.extracted_symbols.iter().cloned().collect())
+                        .unwrap_or_default();
+
+                    for (_, cand_id) in recall_cands {
+                        let meta_info = self.ledger.get(cand_id).and_then(|n| match &n.kind {
+                            NodeKind::ToolSpan(ts) => match &ts.outcome {
+                                crate::types::Outcome::Stub {
+                                    hash,
+                                    meta,
+                                    token_count,
+                                    ..
+                                } => Some((
+                                    ts.tool_name.clone(),
+                                    hash.clone(),
+                                    meta.ssa_version,
+                                    *token_count,
+                                )),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        if let Some((tname, hash, ssa_ver, old_stub_tok)) = meta_info {
+                            if let Ok(raw_body) = self.merkle.get(&hash) {
+                                let raw_toks = self.ingress.estimate_tokens(&raw_body);
+                                let empty_frefs = HashMap::new();
+                                let ctx = crate::transform::CrushContext {
+                                    hash: &hash,
+                                    tool_name: &tname,
+                                    query_terms: &self.latest_user_query_terms,
+                                    active_symbols: &active_syms,
+                                    forward_ref_keys: &empty_frefs,
+                                    bytes_per_token: self.ingress.bytes_per_token(),
+                                    target_tokens: (self.model.effective_window / 8).clamp(256, 2048),
+                                    fidelity_multiplier: 1.0,
+                                    is_direct_resource_read: false,
+                                };
+                                let new_outcome = if self.ablation.enable_structural_crushing {
+                                    if let Some(crushed) =
+                                        crate::transform::route_and_crush(&raw_body, &ctx)
+                                    {
+                                        crate::types::Outcome::Crushed {
+                                            hash: hash.clone(),
+                                            body: crushed.body,
+                                            content_kind: crushed.kind,
+                                            ssa_version: ssa_ver,
+                                            raw_bytes: raw_body.len(),
+                                            original_tokens: raw_toks,
+                                            token_count: crushed.crushed_tokens,
+                                            preserved_signals: crushed.preserved_signals,
+                                            lossless: crushed.lossless,
+                                        }
+                                    } else {
+                                        crate::types::Outcome::Full {
+                                            hash: hash.clone(),
+                                            body: raw_body.clone(),
+                                            ssa_version: ssa_ver,
+                                            raw_bytes: raw_body.len(),
+                                            token_count: raw_toks,
+                                        }
+                                    }
+                                } else {
+                                    crate::types::Outcome::Full {
+                                        hash: hash.clone(),
+                                        body: raw_body.clone(),
+                                        ssa_version: ssa_ver,
+                                        raw_bytes: raw_body.len(),
+                                        token_count: raw_toks,
+                                    }
+                                };
+                                let added = new_outcome.token_count().saturating_sub(old_stub_tok);
+                                if cur_tok + added < usable_cap {
+                                    let mut unfolded_ckey = None;
+                                    let mut unfolded_toks = 0usize;
+                                    if let Some(node) = self.ledger.get_mut(cand_id) {
+                                        if let NodeKind::ToolSpan(ts) = &mut node.kind {
+                                            ts.outcome = new_outcome;
+                                            node.token_count = ts.total_tokens();
+                                            node.marked_dead = false;
+                                            unfolded_toks = node.token_count;
+                                            unfolded_ckey = node
+                                                .referenced_resources
+                                                .iter()
+                                                .next()
+                                                .cloned()
+                                                .map(CacheKey::Resource)
+                                                .or(Some(CacheKey::Node(cand_id)));
+                                            cur_tok += added;
+                                            semantic_unfolded = true;
+                                            semantic_recalled_ids.insert(cand_id);
+                                        }
+                                    }
+                                    if self.ablation.enable_arc_s3fifo {
+                                        if let Some(ckey) = unfolded_ckey {
+                                            // A semantic recall of an evicted stub is a verified
+                                            // ghost-cache hit: promote directly into ARC T2 / S3-Main
+                                            // so the next tool turn does not thrash-evict it.
+                                            self.cache_prior.record_access(ckey.clone(), unfolded_toks);
+                                            self.cache_prior.record_access(ckey, unfolded_toks);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ordered_refs = self.ledger.active_nodes();
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
-        let pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
+        let mut pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
+        pinned_set.extend(semantic_recalled_ids.iter().copied());
 
         // Build active task frontier C_t = latest user goal + unresolved errors + most recent 2 turns.
         let mut frontier_ids: Vec<NodeId> = self.ssa.unresolved_error_nodes().into_iter().collect();
@@ -903,6 +1106,7 @@ impl LatticeEngine {
         }
         frontier_ids.sort_unstable();
         frontier_ids.dedup();
+        let frontier_set: HashSet<NodeId> = frontier_ids.iter().copied().collect();
 
         let frontier_texts: Vec<String> = frontier_ids
             .iter()
@@ -948,8 +1152,13 @@ impl LatticeEngine {
         let articulation_nodes = &self.cached_articulation;
         let communities = &self.cached_communities;
 
-        // Layer 4b: Corpus-scaled BM25 scores.
-        let bm25_scores = self.bm25.normalized_scores(&frontier_query);
+        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI & char 3-gram morphology excluding self-match!).
+        let bm25_scores = if self.ablation.enable_ppmi_subword {
+            self.bm25
+                .normalized_scores_hybrid_excluding(&frontier_query, &frontier_set)
+        } else {
+            self.bm25.normalized_scores(&frontier_query)
+        };
 
         // Layer 5a: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS).
         let mut cache_scores = HashMap::with_capacity(ordered_refs.len());
@@ -969,12 +1178,6 @@ impl LatticeEngine {
                 }
             }
         }
-
-        let killed_set: HashSet<NodeId> = if self.ablation.enable_ssa_kill {
-            self.killed_registry.keys().copied().collect()
-        } else {
-            HashSet::new()
-        };
 
         // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope BEFORE Layer 5b runs!
         if !faulted_nodes.is_empty() {
@@ -1117,7 +1320,7 @@ impl LatticeEngine {
             }
         }
 
-        self.last_turn_swept = sweep_decision.should_sweep || emergency_swept;
+        self.last_turn_swept = sweep_decision.should_sweep || emergency_swept || semantic_unfolded;
 
         // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
         // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
@@ -1503,6 +1706,119 @@ impl LatticeEngine {
 
     pub fn tool_telemetry(&self) -> &ToolTelemetryMatrix {
         &self.tool_telemetry
+    }
+
+    pub fn prefix_aligner_mut(&mut self) -> &mut PrefixCacheAligner {
+        &mut self.prefix_aligner
+    }
+
+    pub fn bytes_per_token(&self) -> f64 {
+        self.ingress.bytes_per_token()
+    }
+
+    /// Direct live-zone compression entrypoint used by `lattice mcp` and `lattice proxy`.
+    /// Archives exact lossless raw bytes into `MerkleStore` + FTS5 first, then applies
+    /// LATTICE's fail-open structural `ContentRouter` with live Bayesian TOIN fidelity priors.
+    pub fn compress_payload(
+        &mut self,
+        tool_name: &str,
+        raw_output: &str,
+        query_hint: Option<&str>,
+        is_direct_resource_read: bool,
+    ) -> Result<CompressedPayloadReport> {
+        let sanitized = IngressGate::sanitize_utf8(raw_output);
+        let hash = self.merkle.put(&sanitized)?;
+        let original_tokens = self.ingress.estimate_tokens(&sanitized);
+        let detected_kind = crate::transform::classify_content(tool_name, &sanitized);
+
+        // Index full raw text into FTS5 so cold search can always recover exact tokens.
+        self.turn_counter += 1;
+        let idx_node = NodeId(self.turn_counter + 1_000_000);
+        let ex = self.symbol_extractor.extract(&sanitized);
+        let sym_str = ex
+            .definitions
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .chain(ex.references.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = self
+            .fts
+            .index_node(idx_node, self.turn_counter, tool_name, Some(&hash), &sym_str, &sanitized);
+
+        let mut query_terms = self.latest_user_query_terms.clone();
+        if let Some(q) = query_hint {
+            query_terms.extend(crate::transform::extract_query_terms(q));
+        }
+        let active_symbols: HashSet<String> = self
+            .ledger
+            .active_nodes()
+            .into_iter()
+            .rev()
+            .take(4)
+            .flat_map(|n| n.extracted_symbols.iter().cloned())
+            .collect();
+        let (fidelity_multiplier, forward_ref_keys) = if self.ablation.enable_tool_telemetry {
+            (
+                self.tool_telemetry
+                    .fidelity_multiplier(tool_name, detected_kind),
+                self.tool_telemetry
+                    .forward_ref_keys(tool_name, detected_kind),
+            )
+        } else {
+            (1.0, HashMap::new())
+        };
+
+        let target_tokens = (self.model.effective_window / 16).max(256);
+        let ctx = crate::transform::CrushContext {
+            hash: &hash,
+            tool_name,
+            query_terms: &query_terms,
+            active_symbols: &active_symbols,
+            forward_ref_keys: &forward_ref_keys,
+            bytes_per_token: self.ingress.bytes_per_token(),
+            target_tokens,
+            fidelity_multiplier,
+            is_direct_resource_read,
+        };
+
+        if self.ablation.enable_structural_crushing {
+            if let Some(crushed) = crate::transform::route_and_crush(&sanitized, &ctx) {
+                let saved = original_tokens.saturating_sub(crushed.crushed_tokens);
+                if self.ablation.enable_tool_telemetry {
+                    self.tool_telemetry.record_crush(
+                        tool_name,
+                        crushed.kind,
+                        hash.clone(),
+                        original_tokens,
+                        crushed.crushed_tokens,
+                    );
+                }
+                return Ok(CompressedPayloadReport {
+                    artifact_hash: hash,
+                    content_kind: crushed.kind,
+                    was_crushed: true,
+                    lossless: crushed.lossless,
+                    original_tokens,
+                    output_tokens: crushed.crushed_tokens,
+                    tokens_saved: saved,
+                    preserved_signals: crushed.preserved_signals,
+                    output_text: crushed.body,
+                });
+            }
+        }
+
+        Ok(CompressedPayloadReport {
+            artifact_hash: hash,
+            content_kind: detected_kind,
+            was_crushed: false,
+            lossless: true,
+            original_tokens,
+            output_tokens: original_tokens,
+            tokens_saved: 0,
+            preserved_signals: 0,
+            output_text: sanitized,
+        })
     }
 
     /// Returns full live diagnostics snapshot.

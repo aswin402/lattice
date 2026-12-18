@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.3] - 2026-12-18
+
+### Added
+
+#### Drop-In Integration Servers (`lattice/src/server/`)
+- **MCP Stdio JSON-RPC 2.0 Server (`lattice mcp`, `server/mcp.rs`):** Spec-compliant Model Context Protocol server (`2024-11-05`) over stdin/stdout with optional `--state-dir` persistence, exposing **8 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, and `lattice_inspect_state`. Zero external async bloat.
+- **Local HTTP/1.1 Reverse Proxy (`lattice proxy`, `server/proxy.rs`):** Pure-Rust multithreaded reverse proxy intercepting Anthropic `/v1/messages`, OpenAI/DeepSeek `/v1/chat/completions`, and OpenAI `/v1/responses`:
+  - Applies Zone-0 volatile prefix alignment (`PrefixCacheAligner`) hoisting rotating timestamps/UUIDs/JWTs into trailing context.
+  - Applies **memoized live-zone structural compression** (`sha256(raw) -> crushed_text`) so repeated historical turns replay 100% byte-identical prefixes without busting provider KV caches.
+  - Archives raw bytes losslessly in `MerkleStore` + FTS5 (recoverable via `GET /lattice/artifact/<hash>`), supports SSE streaming passthrough, strict fail-open on malformed JSON, live upstream `usage` bytes/token calibration, and diagnostics endpoints (`GET /health`, `GET /lattice/stats`).
+  - Native pure-Rust `TcpStream` client for `http://` upstreams (Ollama, vLLM, SGLang, LiteLLM, local mocks) plus zero-bloat TLS forwarding for `https://` cloud endpoints.
+- **Direct Engine Compression API:** Exposed `LatticeEngine::compress_payload(...)` returning `CompressedPayloadReport` for SDK, MCP, and Proxy consumers.
+
+#### Polyglot Structural AST Skeletonizer (`lattice/src/transform/code_skeleton.rs`, `graph/symbols.rs`)
+- Extended `CodeSkeletonizer` from brace-only languages to **3 structural grammar families**:
+  1. **Python indentation-scoped AST skeletonizer** (`def`/`async def`/`class`, `@decorator` retention, multi-line signatures, concise docstring retention, triple-quote/bracket continuation tracking, and fail-open `verify_python_syntax` suite validator).
+  2. **Ruby keyword-`end` AST skeletonizer** (`module`/`class`/`def`..`end` with fail-open `verify_ruby_balance`).
+  3. **Brace-scoped languages** upgraded with multi-line function header support (Rust, TS/JS, Go, Java, C/C++, C#).
+- Added **information-theoretic intra-file symbol-specificity IDF gating**: filters out ubiquitous file-wide parameter/context types (occurring in >1/3 of functions, e.g. `AuditContext`, `Session`, `Result`) so 1-hop closure preserves truly specific target handlers while folding boilerplate helpers.
+- Upgraded `UniversalSymbolExtractor` with Python `from pkg.mod import Sym`, Ruby `module`, and `.rb`/`.kt`/`.swift`/`.cs`/`.sh`/`.proto`/`.graphql` path support.
+
+#### Layer 4c & 6d: Zero-LLM Semantic Bridging & Proactive Recall (`lattice/src/info/lexical.rs`, `engine.rs`)
+- **Length-Invariant Char-3gram Dice Morphological Expansion** (`prefix3_vocab` inverted index, `Dice >= 0.52`) bridging morphological variants (`authenticate <-> authenticator`, `serialize <-> serialization`) in microseconds with zero stemming dictionaries or LLMs.
+- **Zero-Redundancy Online Corpus NPMI/PPMI Co-Occurrence Expansion** with strict bridge reach criterion (`df_c > co_df`) discovering session-specific domain bridges (`payment <-> ledger_settlement / invoice_reconciler`) directly from trajectory co-occurrence statistics.
+- **Per-Channel Max-Envelope Fusion** (`normalized_scores_hybrid_excluding`) excluding self-matching query nodes so tiny notes never compress long semantic code targets.
+- **Layer 6d Semantic Proactive Recall (`R_unfold_semantic`):** On `UserMessage` focus shifts, proactively re-materializes up to 2 non-killed evicted stubs matched by hybrid BM25+PPMI+Morphology into compact Tier-1 `Crushed` skeletons with ARC T2 / S3-Main ghost-hit promotion.
+
+#### Real-Trace Replay Evaluator (`lattice eval`, `lattice/src/bench/eval.rs`) & Workload `W10_Polyglot`
+- Added **`lattice eval`** replaying recorded OpenAI/Anthropic/SWE-bench JSONL traces (plus built-in polyglot sample trace and optional `--live-url` HTTP probing) across `RawPassthrough` vs `HeadroomLiveCrush` vs `LATTICE(v0.0.3)` with multi-provider USD cost projections (Anthropic, OpenAI, DeepSeek) and needle retention audits.
+- Added **`W10_Polyglot`** benchmark workload (10-workload × 10-strategy arena, 17-variant ablation suite) and **5 new integration tests** (13 total, including live localhost TCP proxy wire tests & full MCP stdio JSON-RPC session tests).
+
+### Changed & Fixed (Empirical Iterations `v11 → v16`)
+- Removed redundant per-function `fetch_artifact(...)` strings from folded skeleton bodies (keeping the SHA-256 pointer once in the file header), turning 5-line function folds into >65% net token reduction.
+- Scoped `active_symbols` in `engine.rs` to task-frontier nodes (`UserMessage` + unresolved errors + latest `Write`) instead of unrelated peripheral reads; paired with intra-file specificity gating, cut `W10_Polyglot` cost by 37% (`$0.65 → $0.41`).
+- Added Zero-Redundancy Bridge Criterion (`df_c > co_df`) + Per-Channel Max-Envelope Fusion + S3-FIFO/ARC ghost-hit promotion on `R_unfold_semantic`, driving `W10_Polyglot` Recall from **`77.4% → 96.8%`** (`+13.7%` vs `v0.0.2`, `+19.4%` vs `v0.0.1`) and Goldilocks from **`86.8 → 93.6`**.
+- **Verified `v0.0.3` Grand Summary (10 Workloads):** **`91.1` Goldilocks (#1 overall, vs `v0.0.2` `90.7`, `v0.0.1` `88.5`, `B4:PureLRU` `79.6`, `B6:HeadroomCrush` `75.1`)**, **`97.6%` Recall**, **`0.7%` Faults**, **`0.54` Rot**, **`$6.78` Total Cost**, **`68.1%` KVHit%**, **`100%` Invariants**, **`6.70ms` p95**, **`0` Crashes**, **13/13 integration tests passing**.
+
+---
+
 ## [0.0.2] - 2026-12-18
 
 ### Added

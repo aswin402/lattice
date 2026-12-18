@@ -31,7 +31,7 @@
     &middot;
     <a href="https://github.com/aswin402/lattice/issues/new?labels=enhancement">Request Feature</a>
     &middot;
-    <a href="CHANGELOG.md">Changelog (v0.0.2)</a>
+    <a href="CHANGELOG.md">Changelog (v0.0.3)</a>
   </p>
 </div>
 
@@ -90,9 +90,10 @@ Synthesized from a deep verified audit of **11 agent harnesses & context engines
 
 * **Zero Separate LLM / SLM:** No summarizer LLM, judge SLM, or neural reranker in the control loop — runs in **~6–7 ms p95 on CPU** with **zero `.unwrap()` / `.expect()`** in production code.
 * **Zero Hardcoded Magic Thresholds:** No `"compact at 80%"`, `"keep last 10 turns"`, or `"max_items = 20"`. Optimal working context $B_t^*$, sweep cadence, cut frontiers $i^*$, Kneedle elbows, MAD/CUSUM anomaly bounds, recency/frequency mix $p_t$, graph restart $\alpha_t$, and signal weights $\mathbf{w}_t$ emerge analytically from model specs, pricing, and closed-loop telemetry.
-* **4-Tier Live-Zone Multi-Resolution Ladder & Prefix-Cache Optimal:** Compresses JSON arrays, CI logs (Drain clustering), git diffs, CSV/Markdown tables, and code skeletons *before* turns freeze into the KV cache, stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting, and decouples logical marking from physical sweeping via **Online Ski-Rental (`LazySweep`)** + native **PORTAL** visibility masks.
+* **4-Tier Live-Zone Multi-Resolution Ladder & Prefix-Cache Optimal:** Compresses JSON arrays, CI logs (Drain clustering), git diffs, CSV/Markdown tables, and polyglot code skeletons (Rust/TS/Go/Python indentation/Ruby `end`) *before* turns freeze into the KV cache, stabilizes volatile Zone-0 timestamps/UUIDs via **`PrefixCacheAligner`** hoisting, and decouples logical marking from physical sweeping via **Online Ski-Rental (`LazySweep`)** + native **PORTAL** visibility masks.
+* **Zero-LLM Semantic Bridging & Proactive Recall:** Length-invariant **Char-3gram Dice morphology** + **Zero-Redundancy Online Corpus NPMI/PPMI** co-occurrence expansion + **Layer 6d `R_unfold_semantic`** recall bridge vocabulary gaps (`authenticate ↔ authenticator`, `payment ↔ ledger_settlement`) without embeddings or separate LLMs.
 * **Formally Lossless, DOX-Scoped & Crash-Proof:** Content-addressed SHA-256 Merkle storage ($H(\mathcal{H}_t \mid \mathcal{D}_t, \mathcal{M}) = 0$), hierarchical **`ContractLattice`** (`AGENTS.md` semilattice + SSA drift tracking), session-typed atomic `ToolSpan` nodes, and confluent algebraic rewrites eliminate HTTP 400 crashes, compaction loops, and irreversible amnesia by construction.
-* **Batteries-Included Harness Suite:** 14 exposed agent context tools, SQLite FTS5 zero-embedding cold recall, zero-baseline progressive BM25 tool/skill routing, TTSR stream rules, Bayesian online TOIN telemetry, causal Failure→Fix lessons, Aider-style PageRank Repo Map, git-like immutable DAG branching, physically isolated subagents, and 6 provider protocol adapters.
+* **Drop-In Production Servers & Batteries-Included Suite:** Built-in **MCP JSON-RPC 2.0 stdio server** (`lattice mcp`, 8 tools), **HTTP/1.1 reverse proxy** (`lattice proxy` for Anthropic `/v1/messages` & OpenAI/DeepSeek `/v1/chat/completions`, `/v1/responses`), **JSONL trace replay evaluator** (`lattice eval`), 14 SDK context tools, SQLite FTS5 cold recall, progressive BM25 tool/skill routing, TTSR stream rules, Bayesian online TOIN, causal Failure→Fix lessons, PageRank Repo Map, DAG branching, physically isolated subagents, and 6 provider adapters.
 
 ### Architecture at a Glance
 
@@ -114,19 +115,20 @@ flowchart LR
 
 ### Benchmark Highlights
 
-Evaluated across **9 multi-turn, structured-data, DOX-monorepo & adversarial workloads (`W1`–`W9`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.1)` (`just bench`):
+Evaluated across **10 multi-turn, structured-data, DOX-monorepo, polyglot-semantic & adversarial workloads (`W1`–`W10`)** against **7 reference baselines** plus frozen `LATTICE(v0.0.2)` and `LATTICE(v0.0.1)` (`just bench`):
 
 | Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | Total Cost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`LATTICE v0.0.2`** | **90.9** | **97.8%** | **0.7%** | **0.57** | **$6.05** | **67.4%** | **16,927** | **100%** | **0** |
-| `LATTICE v0.0.1` | 88.7 | 95.5% | 1.3% | 0.60 | $7.95 | 64.1% | 18,489 | 96% | 0 |
-| `B4:PureLRU` | 79.2 | 79.8% | 20.0% | 0.50 | $19.59 | 31.2% | 20,408 | 100% | 0 |
-| `B2:Fixed80%` | 76.5 | 95.6% | 1.1% | 2.18 | $15.49 | 67.4% | 52,279 | 68% | 1 |
-| `B3:ObsMask(M=10)` | 73.5 | 86.5% | 1.1% | 1.15 | $34.37 | 15.7% | 38,744 | 100% | 8 |
-| `B6:HeadroomCrush` | 72.8 | 97.9% | 0.0% | 1.82 | $15.21 | 71.0% | 44,145 | 100% | 47 |
-| `B5:LossyLLMSum` | 65.8 | 79.4% | 12.0% | 0.61 | $25.35 | 52.1% | 24,447 | 38% | 2 |
-| `B1:SlidingWin(10)` | 58.1 | 84.1% | 1.1% | 1.14 | $35.78 | 10.6% | 38,294 | 23% | 8 |
-| `B0:KeepAll` | 44.5 | 97.9% | 0.0% | 2.93 | $25.38 | 70.0% | 92,465 | 100% | 104 |
+| **`LATTICE v0.0.3`** | **91.1** | **97.6%** | **0.7%** | **0.54** | **$6.78** | **68.1%** | **17,511** | **100%** | **0** |
+| `LATTICE v0.0.2` | 90.7 | 96.1% | 1.1% | 0.53 | $6.44 | 68.7% | 17,158 | 100% | 0 |
+| `LATTICE v0.0.1` | 88.5 | 93.7% | 1.1% | 0.58 | $8.57 | 65.5% | 19,292 | 96% | 0 |
+| `B4:PureLRU` | 79.6 | 79.2% | 18.0% | 0.48 | $21.37 | 32.2% | 20,696 | 100% | 0 |
+| `B2:Fixed80%` | 77.8 | 96.1% | 1.0% | 2.13 | $16.30 | 69.1% | 51,981 | 71% | 1 |
+| `B6:HeadroomCrush` | 75.1 | 98.1% | 0.0% | 1.66 | $15.51 | 72.4% | 41,699 | 100% | 47 |
+| `B3:ObsMask(M=10)` | 74.1 | 85.3% | 1.0% | 1.09 | $37.39 | 16.3% | 37,751 | 100% | 8 |
+| `B5:LossyLLMSum` | 66.8 | 78.9% | 10.8% | 0.57 | $26.74 | 53.5% | 23,927 | 39% | 2 |
+| `B1:SlidingWin(10)` | 58.8 | 83.1% | 1.0% | 1.07 | $38.88 | 11.4% | 37,328 | 24% | 8 |
+| `B0:KeepAll` | 49.0 | 98.1% | 0.0% | 2.80 | $26.19 | 71.4% | 88,149 | 100% | 104 |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -177,16 +179,26 @@ forge --version && just --version
 <!-- USAGE EXAMPLES -->
 ## Usage
 
-### CLI & Justfile Workflows
+### CLI, Drop-In Servers & Justfile Workflows
 
 ```sh
 # List every available recipe
 just
 
-# Run the 9-workload x 9-strategy benchmark arena (LATTICE v0.0.2 vs v0.0.1 vs 7 baselines)
+# Start drop-in MCP JSON-RPC 2.0 stdio server (Claude Code, Codex, Cursor, OpenCode, Hermes)
+just mcp --state-dir ./.lattice_state
+
+# Start drop-in local HTTP/1.1 reverse proxy (then set ANTHROPIC_BASE_URL or OPENAI_BASE_URL=http://127.0.0.1:8787)
+just proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
+
+# Replay a real OpenAI/Anthropic/SWE-bench JSONL trace (or built-in polyglot sample)
+just eval
+just eval --trace ./my_session.jsonl
+
+# Run the 10-workload x 10-strategy benchmark arena (LATTICE v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
 just bench
 
-# Run the 15-variant controlled scientific ablation study
+# Run the 17-variant controlled scientific ablation study
 just ablate
 
 # Run the W6 adversarial bug & protocol torture suite (A1-E3)
@@ -271,10 +283,10 @@ _For complete SDK guides, provider adapter details, and mathematical proofs, see
 - [x] Universal provider protocol adapters (Anthropic, OpenAI, DeepSeek-V3.2, PORTAL, Generic)
 - [x] 7-workload × 6-baseline × 9-metric benchmark arena & controlled `v0 → v5` iterations
 - [x] Live-zone `ContentRouter` & 5 zero-LLM structural compressors (`JsonCrusher`, Drain `LogCompressor`, `DiffCompressor`, `TabularCompressor`, `CodeSkeletonizer`) + `PrefixCacheAligner` + DOX `ContractLattice` + Bayesian TOIN + Causal Failure→Fix ledger (`v0.0.2`, `v6 → v10`, 9 workloads)
-- [ ] Drop-in MCP server & HTTP reverse-proxy sidecar for existing coding agents
+- [x] Drop-in MCP stdio server (`lattice mcp`), HTTP/1.1 reverse proxy (`lattice proxy`), real-trace JSONL replay evaluator (`lattice eval`), polyglot Python/Ruby AST skeletonizer, and zero-LLM PPMI/3-gram semantic bridging + proactive recall (`v0.0.3`, `v11 → v16`, 10 workloads)
 - [ ] Optional `PyO3` Python bindings & C-ABI FFI bindings
 - [ ] Optional `tree-sitter` feature flag for full AST-node SSA intervals
-- [ ] Live SWE-bench / Terminal-Bench end-to-end harness evaluation suite
+- [ ] Live SWE-bench / Terminal-Bench end-to-end LLM pass-rate evaluation suite
 
 See the [open issues](https://github.com/aswin402/lattice/issues) for proposed features and known issues.
 
@@ -331,7 +343,7 @@ LATTICE builds on foundational ideas from open-source harnesses and research lit
 [issues-url]: https://github.com/aswin402/lattice/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/lattice.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/lattice/blob/main/LICENSE
-[version-shield]: https://img.shields.io/badge/version-0.0.2-38BDF8.svg?style=for-the-badge
+[version-shield]: https://img.shields.io/badge/version-0.0.3-38BDF8.svg?style=for-the-badge
 [changelog-url]: https://github.com/aswin402/lattice/blob/main/CHANGELOG.md
 [Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
 [Rust-url]: https://www.rust-lang.org/

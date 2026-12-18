@@ -1,5 +1,5 @@
 use crate::types::NodeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Identifier-aware tokenizer tailored for code, paths, stack traces, and prose.
 /// Splits `camelCase`, `snake_case`, `kebab-case`, and path separators cleanly.
@@ -30,13 +30,35 @@ pub fn tokenize_identifiers(text: &str) -> Vec<String> {
     out
 }
 
-/// Layer 4b: Corpus-Self-Scaled Okapi BM25 Inverted Index.
-/// Adapts IDF and length normalization (`avgdl`) live as session trajectory grows.
+/// Exact character 3-gram Dice coefficient between two ASCII terms (`2*|A∩B| / (|A|+|B|)`).
+/// Length-invariant morphological similarity (e.g. `authenticate` <-> `authenticator` = 0.857).
+pub fn term_trigram_dice(a: &str, b: &str) -> f64 {
+    if a.len() < 4 || b.len() < 4 || !a.is_ascii() || !b.is_ascii() {
+        return 0.0;
+    }
+    let ga: HashSet<&[u8]> = a.as_bytes().windows(3).collect();
+    let gb: HashSet<&[u8]> = b.as_bytes().windows(3).collect();
+    if ga.is_empty() || gb.is_empty() {
+        return 0.0;
+    }
+    let inter = ga.intersection(&gb).count();
+    (2.0 * inter as f64) / ((ga.len() + gb.len()) as f64)
+}
+
+/// Layer 4b + 4c: Corpus-Self-Scaled Okapi BM25 + Length-Invariant Char-3gram Morphological
+/// Expansion + Online Corpus Normalized-PPMI Co-Occurrence Semantic Expansion.
+///
+/// Adapts IDF, `avgdl`, morphological variants, and domain co-occurrence associations live as
+/// the session trajectory grows — with ZERO LLMs, ZERO embeddings, and ZERO hardcoded synonyms.
 #[derive(Debug, Default, Clone)]
 pub struct CorpusBm25 {
     doc_tf: HashMap<NodeId, HashMap<String, u32>>,
     doc_len: HashMap<NodeId, usize>,
     df: HashMap<String, usize>,
+    /// Inverted posting list `term -> set of NodeId` for O(|postings|) online PPMI expansion.
+    term_docs: HashMap<String, BTreeSet<NodeId>>,
+    /// Prefix 3-gram vocabulary bucket (`first_3_chars -> terms`) for O(1)-bucket morphological lookup.
+    prefix3_vocab: HashMap<String, BTreeSet<String>>,
     total_len: usize,
     k1: f64,
     b: f64,
@@ -48,6 +70,8 @@ impl CorpusBm25 {
             doc_tf: HashMap::new(),
             doc_len: HashMap::new(),
             df: HashMap::new(),
+            term_docs: HashMap::new(),
+            prefix3_vocab: HashMap::new(),
             total_len: 0,
             k1: 1.5,
             b: 0.75,
@@ -61,20 +85,34 @@ impl CorpusBm25 {
                 if let Some(cnt) = self.df.get_mut(term) {
                     *cnt = cnt.saturating_sub(1);
                 }
+                if let Some(docs) = self.term_docs.get_mut(term) {
+                    docs.remove(&id);
+                }
             }
             if let Some(old_len) = self.doc_len.remove(&id) {
                 self.total_len = self.total_len.saturating_sub(old_len);
             }
         }
+
         let tokens = tokenize_identifiers(text);
         let len = tokens.len();
         let mut tf: HashMap<String, u32> = HashMap::new();
-        for tok in tokens {
-            *tf.entry(tok).or_insert(0) += 1;
+        for tok in &tokens {
+            *tf.entry(tok.clone()).or_insert(0) += 1;
         }
         for term in tf.keys() {
             *self.df.entry(term.clone()).or_insert(0) += 1;
+            self.term_docs.entry(term.clone()).or_default().insert(id);
+            if term.len() >= 4 && term.is_ascii() {
+                if let Some(pref) = term.get(..3) {
+                    self.prefix3_vocab
+                        .entry(pref.to_string())
+                        .or_default()
+                        .insert(term.clone());
+                }
+            }
         }
+
         self.total_len += len;
         self.doc_len.insert(id, len);
         self.doc_tf.insert(id, tf);
@@ -123,7 +161,163 @@ impl CorpusBm25 {
         score
     }
 
-    /// Scores all indexed documents and normalizes to [0, 1] via max-normalization.
+    /// Computes weighted Okapi BM25 score for `(term, weight)` semantic expansion terms.
+    fn score_doc_weighted(&self, id: NodeId, weighted_terms: &[(String, f64)]) -> f64 {
+        let Some(tf_map) = self.doc_tf.get(&id) else {
+            return 0.0;
+        };
+        let dl = *self.doc_len.get(&id).unwrap_or(&1) as f64;
+        let avgdl = self.avgdl();
+        let mut score = 0.0;
+        for (term, weight) in weighted_terms {
+            if *weight <= 0.0 {
+                continue;
+            }
+            let tf = tf_map.get(term).copied().unwrap_or(0) as f64;
+            if tf <= 0.0 {
+                continue;
+            }
+            let idf = self.idf(term);
+            let denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / avgdl));
+            score += (*weight) * idf * (tf * (self.k1 + 1.0)) / denom.max(1e-9);
+        }
+        score
+    }
+
+    /// Length-Invariant Vocabulary Char-3gram Morphological Expansion (`Dice >= 0.58`).
+    /// Discovers live corpus variants (`authenticate <-> authenticator`, `serialize <-> serialization`)
+    /// in O(prefix-bucket size) with zero stemming tables and zero LLMs.
+    pub fn expand_query_morphology(
+        &self,
+        query_terms: &[String],
+        max_expand: usize,
+    ) -> Vec<(String, f64)> {
+        if max_expand == 0 {
+            return Vec::new();
+        }
+        let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+        let mut best: BTreeMap<String, f64> = BTreeMap::new();
+
+        for &q in &query_set {
+            if q.len() < 4 || !q.is_ascii() {
+                continue;
+            }
+            let Some(pref) = q.get(..3) else {
+                continue;
+            };
+            let Some(bucket) = self.prefix3_vocab.get(pref) else {
+                continue;
+            };
+            for cand in bucket {
+                if query_set.contains(cand.as_str()) {
+                    continue;
+                }
+                if self.df.get(cand).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let dice = term_trigram_dice(q, cand);
+                if dice >= 0.52 {
+                    let entry = best.entry(cand.clone()).or_insert(0.0);
+                    if dice > *entry {
+                        *entry = dice;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = best.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_expand);
+        ranked
+    }
+
+    /// Online Corpus Normalized-PPMI (NPMI) Co-Occurrence Query Expansion.
+    ///
+    /// Discovers session-specific domain associations directly from co-occurrence statistics:
+    /// `PPMI(q, c) = max(0, log2((co_df * N) / (df(q) * df(c))))`,
+    /// normalized by `-log2(co_df / N)` into `[0, 1]` and smoothed by `co_df / (co_df + 1)`.
+    pub fn expand_query_ppmi(&self, query_terms: &[String], max_expand: usize) -> Vec<(String, f64)> {
+        let n_docs = self.num_docs();
+        if n_docs < 4 || max_expand == 0 {
+            return Vec::new();
+        }
+        let n_f = n_docs as f64;
+        let max_df = (n_docs / 2).max(2);
+
+        let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+        let mut informative: Vec<(&str, f64)> = query_set
+            .iter()
+            .filter_map(|&q| {
+                if q.len() < 4 {
+                    return None;
+                }
+                let df = self.df.get(q).copied().unwrap_or(0);
+                if df >= 2 && df <= max_df {
+                    Some((q, self.idf(q)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        informative.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        informative.truncate(8);
+
+        let mut best_npmi: BTreeMap<String, f64> = BTreeMap::new();
+
+        for (q, _) in informative {
+            let Some(q_docs) = self.term_docs.get(q) else {
+                continue;
+            };
+            let df_q = q_docs.len() as f64;
+            let mut co_counts: HashMap<&str, usize> = HashMap::new();
+            for &doc_id in q_docs {
+                if let Some(tf_map) = self.doc_tf.get(&doc_id) {
+                    for cand in tf_map.keys() {
+                        if cand.len() >= 4 && !query_set.contains(cand.as_str()) {
+                            *co_counts.entry(cand.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            for (cand, co_df) in co_counts {
+                if co_df < 2 {
+                    continue;
+                }
+                let df_c = self.df.get(cand).copied().unwrap_or(0);
+                // Strict Zero-Redundancy Bridge Criterion:
+                // An expansion term MUST reach >= 1 document that does NOT already contain `q`
+                // (`df_c > co_df`), otherwise it has zero novel discovery reach and crowds out
+                // genuine cross-document domain bridges!
+                if df_c <= co_df || df_c > max_df {
+                    continue;
+                }
+                let p_qc = (co_df as f64) / n_f;
+                let p_q = df_q / n_f;
+                let p_c = (df_c as f64) / n_f;
+                let ratio = p_qc / (p_q * p_c).max(1e-12);
+                if ratio <= 1.0 {
+                    continue;
+                }
+                let pmi = ratio.log2();
+                let neg_log_pqc = (-p_qc.log2()).max(1e-6);
+                let reliability = (co_df as f64) / (co_df as f64 + 1.0);
+                let npmi = (pmi / neg_log_pqc).clamp(0.0, 1.0) * reliability;
+                if npmi > 0.30 {
+                    let entry = best_npmi.entry(cand.to_string()).or_insert(0.0);
+                    if npmi > *entry {
+                        *entry = npmi;
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = best_npmi.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_expand);
+        ranked
+    }
+
+    /// Scores all indexed documents using pure exact Okapi BM25 normalized to `[0, 1]`.
     pub fn normalized_scores(&self, query_text: &str) -> HashMap<NodeId, f64> {
         let q_terms = tokenize_identifiers(query_text);
         if q_terms.is_empty() {
@@ -144,6 +338,107 @@ impl CorpusBm25 {
             }
         }
         raw
+    }
+
+    /// Layer 4c Hybrid Zero-LLM Semantic Scorer across all indexed documents.
+    pub fn normalized_scores_hybrid(&self, query_text: &str) -> HashMap<NodeId, f64> {
+        let empty = HashSet::new();
+        self.normalized_scores_hybrid_excluding(query_text, &empty)
+    }
+
+    /// Layer 4c Hybrid Zero-LLM Semantic Scorer using **Per-Channel Max-Envelope Fusion**
+    /// excluding self-matching `exclude_ids` from each channel's normalization denominator:
+    /// - Exact Okapi BM25 channel (`[0, 1.0]`, strictly dominant)
+    /// - Char-3gram Dice morphological channel (`[0, 0.78]`, length-invariant)
+    /// - Zero-Redundancy Online Corpus PPMI bridge channel (`[0, 0.72]`)
+    ///
+    /// Prevents tiny exact-match notes from compressing genuine semantic/morphological targets.
+    pub fn normalized_scores_hybrid_excluding(
+        &self,
+        query_text: &str,
+        exclude_ids: &HashSet<NodeId>,
+    ) -> HashMap<NodeId, f64> {
+        let q_terms = tokenize_identifiers(query_text);
+        if q_terms.is_empty() {
+            return HashMap::new();
+        }
+        let morph_expanded = self.expand_query_morphology(&q_terms, 6);
+        let ppmi_expanded = self.expand_query_ppmi(&q_terms, 6);
+
+        let mut exact_map: HashMap<NodeId, f64> = HashMap::with_capacity(self.doc_tf.len());
+        let mut morph_map: HashMap<NodeId, f64> = HashMap::new();
+        let mut ppmi_map: HashMap<NodeId, f64> = HashMap::new();
+
+        let mut max_exact = 0.0_f64;
+        let mut max_morph = 0.0_f64;
+        let mut max_ppmi = 0.0_f64;
+
+        for &id in self.doc_tf.keys() {
+            let se = self.score_doc(id, &q_terms);
+            if se > 0.0 {
+                if !exclude_ids.contains(&id) {
+                    max_exact = max_exact.max(se);
+                }
+                exact_map.insert(id, se);
+            }
+            if !morph_expanded.is_empty() {
+                let sm = self.score_doc_weighted(id, &morph_expanded);
+                if sm > 0.0 {
+                    if !exclude_ids.contains(&id) {
+                        max_morph = max_morph.max(sm);
+                    }
+                    morph_map.insert(id, sm);
+                }
+            }
+            if !ppmi_expanded.is_empty() {
+                let sp = self.score_doc_weighted(id, &ppmi_expanded);
+                if sp > 0.0 {
+                    if !exclude_ids.contains(&id) {
+                        max_ppmi = max_ppmi.max(sp);
+                    }
+                    ppmi_map.insert(id, sp);
+                }
+            }
+        }
+
+        if max_exact <= 0.0 {
+            max_exact = exact_map.values().copied().fold(0.0_f64, f64::max);
+        }
+        if max_morph <= 0.0 {
+            max_morph = morph_map.values().copied().fold(0.0_f64, f64::max);
+        }
+        if max_ppmi <= 0.0 {
+            max_ppmi = ppmi_map.values().copied().fold(0.0_f64, f64::max);
+        }
+
+        let mut combined: HashMap<NodeId, f64> = HashMap::with_capacity(self.doc_tf.len());
+        for &id in self.doc_tf.keys() {
+            let e_norm = if max_exact > 0.0 {
+                (exact_map.get(&id).copied().unwrap_or(0.0) / max_exact).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let m_norm = if max_morph > 0.0 {
+                (morph_map.get(&id).copied().unwrap_or(0.0) / max_morph).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let p_norm = if max_ppmi > 0.0 {
+                (ppmi_map.get(&id).copied().unwrap_or(0.0) / max_ppmi).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sem = (0.78 * m_norm).max(0.72 * p_norm);
+            let score = if e_norm > 0.0 {
+                (e_norm + 0.12 * sem).clamp(0.0, 1.0)
+            } else {
+                sem
+            };
+            if score > 0.0 {
+                combined.insert(id, score);
+            }
+        }
+        combined
     }
 
     /// Computes cosine / Jaccard-like lexical similarity between two indexed nodes for distractor detection.
@@ -195,7 +490,7 @@ impl CorpusBm25 {
                 }
             })
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored.truncate(k);
         scored
     }
@@ -281,7 +576,6 @@ impl PhaseShiftDetector {
             // Detect genuine statistical outlier spike via robust Median + MAD (requires >= 4 samples).
             if self.jsd_history.len() >= 4 && turn_index.saturating_sub(self.last_shift_turn) >= 3 {
                 let (median, mad) = median_and_mad(&self.jsd_history);
-                // Robust z-score = 0.6745 * (x - median) / mad; threshold ~ 2.5 sigma + minimum meaningful divergence.
                 let scale = (mad / 0.6745).max(0.025);
                 let z = (jsd - median) / scale;
                 if z > 2.2 && jsd > (0.55 * std::f64::consts::LN_2) {

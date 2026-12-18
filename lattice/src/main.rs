@@ -1,10 +1,12 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lattice::bench::{
-    format_results_table, generate_all_workloads, run_ablation_suite, run_full_benchmark_suite,
-    run_lattice_on_workload,
+    built_in_sample_trace_jsonl, evaluate_trace_file, evaluate_trace_jsonl, format_results_table,
+    format_trace_eval_report, generate_all_workloads, probe_live_http_endpoint,
+    run_ablation_suite, run_full_benchmark_suite, run_lattice_on_workload,
 };
 use lattice::features::{StreamRuleSpec, SubagentAccessMode, SubagentHandoff};
+use lattice::server::{LatticeProxy, McpServer, ProxyConfig};
 use lattice::store::{CatalogEntry, MerkleStore};
 use lattice::{
     AblationConfig, HarnessToolCall, HarnessToolOutput, LatticeEngine, ModelSpec, ResourceKey,
@@ -12,12 +14,13 @@ use lattice::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "lattice",
-    version = "0.0.2",
-    about = "LATTICE: Universal Zero-LLM Mathematical Context Management Engine & Benchmark Arena"
+    version = env!("CARGO_PKG_VERSION"),
+    about = "LATTICE: Universal Zero-LLM Mathematical Context Management Engine, MCP Server & HTTP Proxy"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 9-workload x 9-strategy benchmark arena (LATTICE v0.0.2 vs v0.0.1 vs 7 baselines)
+    /// Run full 10-workload x 10-strategy benchmark arena (LATTICE v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -42,6 +45,39 @@ enum Command {
     Stress,
     /// Exercise every LATTICE context tool (Merkle fetch, FTS5 search, BM25 tool router, TTSR, RepoMap, DAG branch/rewind, Subagent isolation)
     DemoTools,
+    /// Run drop-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Optional persistent state directory (Merkle store + DAG WAL + SQLite FTS5)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Run drop-in local HTTP/1.1 reverse proxy for Anthropic (/v1/messages) and OpenAI/DeepSeek (/v1/chat/completions, /v1/responses)
+    Proxy {
+        /// Local listen address (default: 127.0.0.1:8787)
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Upstream provider base URL (e.g., https://api.anthropic.com, https://api.openai.com, http://127.0.0.1:11434)
+        #[arg(long, default_value = "https://api.anthropic.com")]
+        upstream: String,
+        /// Optional persistent state directory for lossless Merkle recovery across restarts
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Evaluate LATTICE against a recorded OpenAI/Anthropic/SWE-bench JSONL conversation trace (or built-in sample)
+    Eval {
+        /// Path to a JSONL transcript or recorded API request log (uses built-in SWE-bench-style sample if omitted)
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Emit raw JSON report
+        #[arg(long)]
+        json: bool,
+        /// Optional live HTTP endpoint to probe (e.g. http://127.0.0.1:8787/v1/chat/completions)
+        #[arg(long)]
+        live_url: Option<String>,
+        /// Model name used when --live-url is provided
+        #[arg(long, default_value = "claude-sonnet-4")]
+        model: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -76,6 +112,69 @@ fn main() -> Result<()> {
         }
         Command::DemoTools => {
             run_tools_demo()?;
+        }
+        Command::Mcp { state_dir } => {
+            let mut server = match state_dir {
+                Some(dir) => McpServer::open_persistent(dir, ModelSpec::anthropic_200k())?,
+                None => McpServer::in_memory(ModelSpec::anthropic_200k())?,
+            };
+            server.run_stdio()?;
+        }
+        Command::Proxy {
+            listen,
+            upstream,
+            state_dir,
+        } => {
+            let proxy = LatticeProxy::bind(ProxyConfig {
+                listen_addr: listen,
+                upstream_base_url: upstream.clone(),
+                state_dir,
+                model: ModelSpec::anthropic_200k(),
+            })?;
+            eprintln!(
+                "LATTICE proxy v{} listening on http://{} -> {}",
+                env!("CARGO_PKG_VERSION"),
+                proxy.local_addr(),
+                upstream
+            );
+            eprintln!(
+                "  Health: http://{}/health  |  Stats: http://{}/lattice/stats",
+                proxy.local_addr(),
+                proxy.local_addr()
+            );
+            proxy.serve()?;
+        }
+        Command::Eval {
+            trace,
+            json: as_json,
+            live_url,
+            model,
+        } => {
+            let sample_jsonl = built_in_sample_trace_jsonl();
+            let (report, raw_jsonl) = match &trace {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(path)?;
+                    let rep = evaluate_trace_file(path, ModelSpec::anthropic_200k())?;
+                    (rep, raw)
+                }
+                None => {
+                    let rep = evaluate_trace_jsonl(
+                        "builtin_swe_polyglot_sample.jsonl",
+                        &sample_jsonl,
+                        ModelSpec::anthropic_200k(),
+                    )?;
+                    (rep, sample_jsonl)
+                }
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_trace_eval_report(&report));
+            }
+            if let Some(url) = live_url {
+                let live_res = probe_live_http_endpoint(&url, &model, &raw_jsonl)?;
+                println!("=== Live Endpoint Probe ===\n{}", serde_json::to_string_pretty(&live_res)?);
+            }
         }
     }
     Ok(())

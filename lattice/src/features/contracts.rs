@@ -16,7 +16,39 @@ use crate::types::ArtifactHash;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Structured representation of one directory-scoped DOX contract (`AGENTS.md`).
+/// OKF v0.3 structured Attested Computation check bound to a scoped contract.
+/// Cleanly separates static doc-level verification from per-call runtime attestation receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedCheck {
+    pub runtime: String,
+    pub command: String,
+    pub expected_exit_code: i32,
+    #[serde(default)]
+    pub required_receipt_fields: Vec<String>,
+}
+
+/// Ephemeral runtime attestation receipt emitted by an executor and verified deterministically
+/// for both provenance (exact sanctioned command/scope ran) and fidelity (exit code + fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationReceipt {
+    pub scope_path: String,
+    pub command: String,
+    pub exit_code: i32,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    pub verified_at_turn: u64,
+}
+
+/// Result of deterministic runtime receipt verification against a registered `AttestedCheck`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationVerdict {
+    pub provenance_ok: bool,
+    pub fidelity_ok: bool,
+    pub passed: bool,
+    pub reason: String,
+}
+
+/// Structured representation of one directory-scoped DOX / OKF contract (`AGENTS.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedContract {
     /// Normalized directory scope prefix (`""` for repo root, `"crates/auth"` for `crates/auth/AGENTS.md`).
@@ -30,10 +62,24 @@ pub struct ScopedContract {
     /// Declared immediate child scopes (DOX Child Index).
     pub child_index: BTreeSet<String>,
     pub content_hash: ArtifactHash,
+    /// Optional OKF v0.3 YAML frontmatter fields (preserved cleanly; unknown `x-*` retained!).
+    #[serde(default)]
+    pub okf_type: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub stale_after: Option<String>,
+    #[serde(default)]
+    pub attested_check: Option<AttestedCheck>,
+    #[serde(default)]
+    pub extensions_x: BTreeMap<String, String>,
 }
 
 impl ScopedContract {
-    /// Parses a DOX-formatted `AGENTS.md` document deterministically without any LLM.
+    /// Parses a DOX-formatted `AGENTS.md` (with optional OKF v0.3 YAML frontmatter) deterministically
+    /// without any LLM, preserving unknown `x-*` extension keys.
     pub fn parse_dox_markdown(scope_path: impl Into<String>, markdown: &str) -> Self {
         let norm_scope = normalize_scope_dir(&scope_path.into());
         let content_hash = MerkleStore::hash_bytes(markdown.as_bytes());
@@ -42,6 +88,57 @@ impl ScopedContract {
         let mut non_weakening_rules = Vec::new();
         let mut verification_cmd = None;
         let mut child_index = BTreeSet::new();
+        let mut okf_type = None;
+        let mut status = None;
+        let mut superseded_by = None;
+        let mut stale_after = None;
+        let mut attested_runtime: Option<String> = None;
+        let mut attested_fields: Vec<String> = Vec::new();
+        let mut extensions_x: BTreeMap<String, String> = BTreeMap::new();
+
+        // Parse optional leading YAML frontmatter (`---\n...\n---`) cleanly.
+        let body = if let Some(rest) = markdown.strip_prefix("---\n").or_else(|| markdown.strip_prefix("---\r\n")) {
+            if let Some(end_idx) = rest.find("\n---") {
+                let fm = &rest[..end_idx];
+                for raw in fm.lines() {
+                    let line = raw.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                        match key {
+                            "type" if !val.is_empty() => okf_type = Some(val.to_string()),
+                            "status" if !val.is_empty() => status = Some(val.to_string()),
+                            "superseded_by" if !val.is_empty() => {
+                                superseded_by = Some(normalize_scope_dir(val));
+                            }
+                            "stale_after" if !val.is_empty() => stale_after = Some(val.to_string()),
+                            "runtime" if !val.is_empty() => {
+                                attested_runtime = Some(val.to_string());
+                            }
+                            "receipt" if val.starts_with('[') && val.ends_with(']') => {
+                                attested_fields = val[1..val.len() - 1]
+                                    .split(',')
+                                    .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                            }
+                            _ if key.starts_with("x-") => {
+                                extensions_x.insert(key.to_string(), val.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                &rest[end_idx + 4..]
+            } else {
+                markdown
+            }
+        } else {
+            markdown
+        };
 
         #[derive(Clone, Copy)]
         enum Section {
@@ -54,7 +151,7 @@ impl ScopedContract {
         }
         let mut sec = Section::None;
 
-        for raw_line in markdown.lines() {
+        for raw_line in body.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
@@ -123,6 +220,16 @@ impl ScopedContract {
             }
         }
 
+        let attested_check = match (&attested_runtime, &verification_cmd) {
+            (Some(rt), Some(cmd)) => Some(AttestedCheck {
+                runtime: rt.clone(),
+                command: cmd.clone(),
+                expected_exit_code: 0,
+                required_receipt_fields: attested_fields,
+            }),
+            _ => None,
+        };
+
         Self {
             scope_path: norm_scope,
             purpose,
@@ -131,6 +238,12 @@ impl ScopedContract {
             verification_cmd,
             child_index,
             content_hash,
+            okf_type,
+            status,
+            superseded_by,
+            stale_after,
+            attested_check,
+            extensions_x,
         }
     }
 }
@@ -366,6 +479,97 @@ impl ContractLattice {
         } else {
             Some(lines.join("\n"))
         }
+    }
+
+    /// Cycle-guarded resolution of a scope contract following OKF v0.3 `superseded_by` forward pointers.
+    pub fn resolve_active_contract(&self, scope_path: &str) -> Option<&ScopedContract> {
+        let mut curr = normalize_scope_dir(scope_path);
+        let mut visited = BTreeSet::new();
+        while visited.insert(curr.clone()) {
+            let contract = self.contracts.get(&curr)?;
+            if let Some(next_scope) = &contract.superseded_by {
+                if self.contracts.contains_key(next_scope) {
+                    curr = next_scope.clone();
+                    continue;
+                }
+            }
+            return Some(contract);
+        }
+        self.contracts.get(&curr)
+    }
+
+    /// Deterministically validates an ephemeral runtime `AttestationReceipt` against a registered
+    /// scoped contract's `AttestedCheck` (or `verification_cmd`), checking BOTH provenance
+    /// (sanctioned command executed) and fidelity (expected exit code + required receipt fields),
+    /// clearing dirty contract state only when both pass!
+    pub fn verify_attested_receipt(&mut self, receipt: &AttestationReceipt) -> AttestationVerdict {
+        let norm_scope = normalize_scope_dir(&receipt.scope_path);
+        let Some(contract) = self.contracts.get(&norm_scope).cloned() else {
+            return AttestationVerdict {
+                provenance_ok: false,
+                fidelity_ok: false,
+                passed: false,
+                reason: format!("no registered contract for scope '{norm_scope}'"),
+            };
+        };
+
+        let (expected_cmd, expected_exit, req_fields) = match &contract.attested_check {
+            Some(ac) => (
+                ac.command.as_str(),
+                ac.expected_exit_code,
+                ac.required_receipt_fields.as_slice(),
+            ),
+            None => (
+                contract.verification_cmd.as_deref().unwrap_or(""),
+                0,
+                &[][..],
+            ),
+        };
+
+        let provenance_ok = !expected_cmd.is_empty()
+            && (receipt.command.trim() == expected_cmd.trim()
+                || receipt.command.contains(expected_cmd.trim()));
+        let missing_fields: Vec<&str> = req_fields
+            .iter()
+            .filter(|f| {
+                receipt
+                    .fields
+                    .get(f.as_str())
+                    .is_none_or(|v| v.trim().is_empty())
+            })
+            .map(String::as_str)
+            .collect();
+        let fidelity_ok = receipt.exit_code == expected_exit && missing_fields.is_empty();
+        let passed = provenance_ok && fidelity_ok;
+
+        if passed {
+            self.dirty_scopes.remove(&norm_scope);
+        }
+        let reason = if passed {
+            format!("attested_ok(scope={norm_scope}, turn={})", receipt.verified_at_turn)
+        } else if !provenance_ok {
+            format!(
+                "provenance_mismatch(expected='{}', got='{}')",
+                expected_cmd, receipt.command
+            )
+        } else {
+            format!(
+                "fidelity_mismatch(exit={}, expected_exit={}, missing_fields={:?})",
+                receipt.exit_code, expected_exit, missing_fields
+            )
+        };
+
+        AttestationVerdict {
+            provenance_ok,
+            fidelity_ok,
+            passed,
+            reason,
+        }
+    }
+
+    /// Returns all registered contracts (used by OKF v0.3 bundle export).
+    pub fn all_contracts(&self) -> Vec<&ScopedContract> {
+        self.contracts.values().collect()
     }
 }
 

@@ -5,6 +5,7 @@
 //! compressors, SQLite FTS5 cold search, progressive BM25 tool catalog, DOX `ContractLattice`,
 //! and Personalized PageRank Repo Map.
 
+use crate::compiler::{GlossaryLink, GlossaryLinkKind};
 use crate::engine::LatticeEngine;
 use crate::error::Result;
 use crate::features::{HarnessToolCall, HarnessToolOutput};
@@ -646,6 +647,115 @@ impl McpServer {
                 }
             }
 
+            "lattice_register_glossary_links" => {
+                let raw_links = args
+                    .get("links")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "missing required array parameter 'links'".to_string())?;
+                let mut links = Vec::with_capacity(raw_links.len());
+                for item in raw_links {
+                    let source = item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "each link requires string 'source'".to_string())?;
+                    let target = item
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "each link requires string 'target'".to_string())?;
+                    let kind = match item
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("synonym_of")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "defines" => GlossaryLinkKind::Defines,
+                        "related_to" | "related" => GlossaryLinkKind::RelatedTo,
+                        _ => GlossaryLinkKind::SynonymOf,
+                    };
+                    links.push(GlossaryLink {
+                        source: source.to_string(),
+                        target: target.to_string(),
+                        kind,
+                    });
+                }
+                let out = engine
+                    .execute_tool(HarnessToolCall::RegisterGlossaryLinks { links })
+                    .map_err(|e| format!("register_glossary_links failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({
+                        "status": "ok",
+                        "message": msg,
+                        "total_glossary_links": engine.glossary().len()
+                    })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_validate_okf_bundle" => {
+                let bundle_dir = args
+                    .get("bundle_dir")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'bundle_dir'".to_string())?;
+                let at_date = args
+                    .get("at_date")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let out = engine
+                    .execute_tool(HarnessToolCall::ValidateOkfBundle {
+                        bundle_dir: bundle_dir.to_string(),
+                        at_date,
+                    })
+                    .map_err(|e| format!("validate_okf_bundle failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::OkfValidationReport(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_ingest_okf_bundle" => {
+                let bundle_dir = args
+                    .get("bundle_dir")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'bundle_dir'".to_string())?;
+                let at_date = args
+                    .get("at_date")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let out = engine
+                    .execute_tool(HarnessToolCall::IngestOkfBundle {
+                        bundle_dir: bundle_dir.to_string(),
+                        at_date,
+                    })
+                    .map_err(|e| format!("ingest_okf_bundle failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::OkfIngestReport(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_export_okf_bundle" => {
+                let output_dir = args
+                    .get("output_dir")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'output_dir'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::ExportOkfBundle {
+                        output_dir: output_dir.to_string(),
+                    })
+                    .map_err(|e| format!("export_okf_bundle failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::OkfExportReport(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
             other => Err(format!("unknown LATTICE MCP tool: '{other}'")),
         }
     }
@@ -816,6 +926,67 @@ fn tool_definitions() -> Vec<Value> {
                     "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
                 },
                 "required": ["valid_at"]
+            }
+        }),
+        json!({
+            "name": "lattice_register_glossary_links",
+            "description": "Registers deterministic GlossaryGraph links (synonym_of, defines, related_to) for zero-LLM NoLiMa lexical-gap canonicalization across BM25, FTS5, WardTree, and DecisionLedger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": { "type": "string" },
+                                "target": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["synonym_of", "defines", "related_to"], "default": "synonym_of" }
+                            },
+                            "required": ["source", "target"]
+                        }
+                    },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["links"]
+            }
+        }),
+        json!({
+            "name": "lattice_validate_okf_bundle",
+            "description": "Deterministically validates a local OKF v0.3 knowledge bundle (hard errors for symlink escapes, broken §6.2 links, malformed frontmatter, superseded_by cycles; soft warnings for stale_after, deprecated, unverified_after_edit; skips untyped Markdown).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle_dir": { "type": "string", "description": "Path to OKF v0.3 bundle directory" },
+                    "at_date": { "type": "string", "description": "Optional ISO date YYYY-MM-DD for soft stale_after warning evaluation" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["bundle_dir"]
+            }
+        }),
+        json!({
+            "name": "lattice_ingest_okf_bundle",
+            "description": "Validates and ingests a local OKF v0.3 bundle into LATTICE's MerkleStore, FTS5, BM25, ContractLattice, GlossaryGraph, TrustLattice (verified.at >= generated.at), and DRed TMS footnotes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bundle_dir": { "type": "string", "description": "Path to OKF v0.3 bundle directory" },
+                    "at_date": { "type": "string", "description": "Optional ISO date YYYY-MM-DD for staleness checks" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["bundle_dir"]
+            }
+        }),
+        json!({
+            "name": "lattice_export_okf_bundle",
+            "description": "Exports LATTICE contracts, decisions, glossary synonyms, and resolved failure lessons into a Git-diffable OKF v0.3 Markdown bundle (index.md, log.md, concepts/, decisions/, contracts/).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_dir": { "type": "string", "description": "Target directory for the exported OKF v0.3 bundle" },
+                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                },
+                "required": ["output_dir"]
             }
         }),
     ]

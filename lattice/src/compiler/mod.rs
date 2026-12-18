@@ -11,6 +11,7 @@ pub use ssa::{
 };
 pub use temporal::{classify_allen, AllenRelation, BitemporalIndex, BitemporalRecord, TimeInterval};
 pub use tms::{
-    classify_span_relation, DerivedArtifact, LineSpan, RelationKind, TruthMaintenanceGraph,
+    classify_span_relation, extract_markdown_footnote_ids, DerivedArtifact, GlossaryGraph,
+    GlossaryLink, GlossaryLinkKind, LineSpan, RelationKind, TruthMaintenanceGraph,
     TypedRelationEdge, ValidityPolicy,
 };

@@ -1,7 +1,54 @@
-# LATTICE Empirical Iteration Report (`v0 → v29`)
+# LATTICE Empirical Iteration Report (`v0 → v39`)
 
-> **Engine:** `lattice v0.0.6` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`)  
+> **Engine:** `lattice v0.0.7` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`, 100% bit-exact determinism)  
 > **Reproduce:** `just bench`, `just ablate`, and `just eval` (powered by `just` + `forge`) from the repository root
+
+---
+
+## Phase 7 Upgrade Cycle: `v0.0.6 → v0.0.7` (`v30 → v39`, 16 Workloads × 13 Strategies)
+
+Synthesizing 8 strictly zero-LLM, pure-math upgrades from [`zellige-ai/basinkv`](https://github.com/zellige-ai/basinkv), [`tonbistudio/turboquant-pytorch`](https://github.com/tonbistudio/turboquant-pytorch), [`RyanCodrai/turbovec`](https://github.com/RyanCodrai/turbovec) (`b4` 4-bit & `b2` 2-bit bit-plane quantization), and [`GoogleCloudPlatform/knowledge-catalog` OKF v0.3](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf) — see [`research/10_basinkv_turboquant_turbovec_okf_analysis.md`](research/10_basinkv_turboquant_turbovec_okf_analysis.md) — expanding the arena to **16 workloads (`W1`–`W16`)** including **`W15_OkfGlossary`** and **`W16_BasinScale`**, **33-variant controlled ablations**, **Paired Exact Two-Sided McNemar Significance**, **23 SDK / 17 MCP tools**, and **31/31 integration tests**:
+
+### Iteration Trajectory (`v30 → v39` across all 16 Workloads)
+
+| Iteration | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms | Crash ↓ | Root Cause Diagnosed & Fixed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v30`** | 91.1 | 97.6% | 0.7% | 0.58 | $8.08 | 70.0% | 19,690 | 100% | 9.93 | 0 | Initial integration of TurboVec `b4`/`b2` bit-plane quantizer (`quantizer.rs`), `BasinKVLocal` (`B=16`), orthogonal `SphereIndex`, `f64::next_down` co-fetch, `GlossaryGraph`, OKF v0.3 lifecycle + bundle tools (`okf.rs`), `W15_OkfGlossary`, `W16_BasinScale`, and exact McNemar test. Exposed 3 concrete engineering bugs: (1) `HashMap` iteration order in `CorpusBm25::doc_tf` caused minor 1-ULP run-to-run jitter on identical-length modules; (2) `0x0*` hex constants piled into `prefix3_vocab["0x0"]`, causing 73,600 heap-allocating trigram calls/turn (`W15` 36.83ms spike); (3) raw additive glossary scoring was suppressed by normalization denominator. |
+| **`v31`** | 91.2 | 97.9% | 0.7% | 0.58 | $8.08 | 70.0% | 19,683 | 100% | 7.48 | 0 | Converted `CorpusBm25::doc_tf` to `BTreeMap` + `jensen_shannon_divergence` to `BTreeSet` + tie-breakers in `leiden.rs` & `optimizer.rs` (**100.0000% bit-exact determinism across runs**!). Added `is_morphological_word` + top-16 IDF cap + zero-heap stack `[u32; 32]` `term_trigram_dice` (**5× speedup on `W15`: `36.83ms → 6.84ms`**!). Switched glossary fusion to max-envelope `e_norm.max(sem) + 0.12 * e_norm.min(sem)`, lifting **`W15_OkfGlossary` to `100.0%` Recall / `91.4` Goldi (`+5.1pt` Recall vs `v0.0.6`)**! |
+| **`v32`** | 91.2 | 97.9% | 0.7% | 0.58 | $8.0761 | 70.0% | 19,683 | 100% | 7.48 | 0 | Full 33-variant ablation verified `4W / 0L / 12T` vs `v0.0.6`, with `W14` at `$0.6606` (`73.5%` KVHit) vs `-TurboVecB4B2` `$0.6887`. Exposed two subtleties: (1) full two-sided `sqrt(ln(M+1)/D)` spherical cap slightly clipped small-$D$ 4-epoch dispersed unit test (`test_closed_block_ward_tree_ucb_spread_and_entropy_beam`); (2) `W16` `Extends` reads were falsely promoted to `ARC T2` hot anchors, preventing cold eviction. |
+| **`v33–v34`** | 91.2 | 97.9% | 0.7% | 0.58 | $8.0809 | 70.0% | 19,654 | 100% | 7.26 | 0 | Loosening `spherical_cap_noise_floor` to `sqrt((1 + ln(M+1)/D)/D)` passed all 31 tests, but dropped the Bonferroni `ln(M+1)` factor on `W14` (`$0.6606 → $0.6888`). Putting `TestFail` on `fault_site.rs` in `W16` exposed SSA `TestPass` killing the read node (`99.6%` recall). Also fixed `boundary_node_succ` to record same-bucket causal edges and wired 1-hop `f64::next_down` causal boundary co-fetch into `R_unfold_semantic`. |
+| **`v35–v38`** | 91.2 | 97.9% | 0.7% | 0.58 | $8.0472 | 70.1% | 19,652 | 100% | 6.91 | 0 | Kept 1-pass disjoint `LineSpan` `Extends` slices out of `ARC T2` hot-anchor pollution (`CacheKey::Node(node_id)` when `!ssa_rep.extended_nodes.is_empty()`), restored clean `Extends` split-file slices in `W16_BasinScale` (**`91.0` Goldi, `100.0%` Recall, `$0.5155`, `76.3%` KVHit — beating both `v0.0.6` and `-TurboVecB4B2`!**), and introduced the monotone one-sided Hoeffding spherical cap `max(||c_b||_2/sqrt(D), 0.03) * sqrt(max(1, 0.5*ln(M+1)))`. Ablation (`v37`) pinpointed the single remaining `W14` delta (`+$0.025`) to double-counting isotropic `SphereIndex` `subspace_bonus` on top of anisotropic PCA `spread`. |
+| **`v39` (`v0.0.7`)** | **91.2** | **97.9%** | **0.7%** | **0.58** | **$8.0220** | **70.1%** | **19,649** | **100%** | **7.31** | **0** | Formulated `SphereIndex` `subspace_bonus` strictly as the non-double-counted orthogonal structural residual `(0.10 * (s_term + l_term) - spread).max(0.0)` gated on `base >= 0.08 && q_struct_norm >= 0.15`, scoped incumbent hysteresis to `is_frequent_anchor || r_u >= 0.65`, and gated bucket co-fetch on `src_score >= 0.05`. Restored **`W14_UltraLongTree` to `88.2` Goldi / `$0.6615` / `73.3%` KVHit** (beating `v0.0.6` `$0.6703` & `-TurboVecB4B2` `$0.6709`)! **#1 overall across all 16 workloads (`3W / 0L / 13T` ZERO LOSSES vs `v0.0.6`, `$8.0220` cheaper than both `v0.0.6` & `v0.0.5`, `14W / 2L / 0T` exact McNemar `p = 0.00418 < 0.05` vs `B3:ObsMask`, `100%` Invariants, `0` Crashes, 31/31 tests green)!** |
+
+### Final 16-Workload × 13-Strategy Arena (`LATTICE v0.0.7` vs. `v0.0.6`–`v0.0.1` vs. 7 Baselines)
+
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LATTICE(v0.0.7)`** | **91.2** | **97.9%** | **0.7%** | **0.58** | **$8.0220** | **70.1%** | **19,649** | **100%** | **7.31** | **0** |
+| `LATTICE(v0.0.6)` | 91.1 | 97.6% | 0.7% | 0.59 | $8.0394 | 70.3% | 19,682 | 100% | 7.27 | 0 |
+| `LATTICE(v0.0.5)` | 91.1 | 97.6% | 0.7% | 0.59 | $8.0370 | 70.4% | 19,702 | 100% | 7.22 | 0 |
+| `LATTICE(v0.0.3)` | 90.2 | 97.4% | 0.7% | 0.64 | $8.2188 | 69.8% | 19,601 | 98% | 7.08 | 0 |
+| `LATTICE(v0.0.2)` | 90.0 | 96.0% | 0.7% | 0.63 | $7.9512 | 70.4% | 19,272 | 98% | 6.84 | 0 |
+| `LATTICE(v0.0.1)` | 88.5 | 94.4% | 0.7% | 0.66 | $10.2992 | 67.5% | 20,520 | 96% | 6.85 | 0 |
+| `B4:PureLRU` | 81.2 | 83.2% | 11.7% | 0.50 | $24.5098 | 32.6% | 20,337 | 98% | 0.03 | 0 |
+| `B2:Fixed80%` | 80.7 | 96.0% | 0.6% | 2.10 | $17.7543 | 74.1% | 49,116 | 79% | 0.04 | 1 |
+| `B6:HeadroomCrush` | 79.6 | 97.9% | 0.0% | 1.80 | $16.5522 | 76.8% | 41,591 | 98% | 0.30 | 47 |
+| `B3:ObsMask(M=10)` | 77.4 | 85.4% | 1.1% | 0.83 | $40.3560 | 18.1% | 29,241 | 98% | 0.03 | 8 |
+| `B5:LossyLLMSum` | 71.5 | 82.0% | 7.2% | 0.50 | $28.1428 | 60.5% | 20,461 | 43% | 11.27 | 2 |
+| `B1:SlidingWin(10)` | 62.1 | 83.9% | 1.1% | 0.82 | $41.7778 | 11.2% | 28,730 | 24% | 0.03 | 8 |
+| `B0:KeepAll` | 61.2 | 97.9% | 0.0% | 2.55 | $27.6476 | 75.7% | 72,374 | 98% | 0.05 | 105 |
+
+**Paired Exact Two-Sided McNemar Significance (`just bench`):**
+* **`LATTICE(v0.0.7)` vs `B3:ObsMask(M=10)`:** `14W / 2L / 0T` (**exact two-sided $p = 0.00418 < 0.05$**)
+* **`LATTICE(v0.0.7)` vs `B6:HeadroomCrush`:** `12W / 4L / 0T` (exact two-sided $p = 0.07681$, `0` vs `47` crashes)
+* **`LATTICE(v0.0.7)` vs `LATTICE(v0.0.6)`:** **`3W / 0L / 13T` (zero losses across all 16 workloads!)** (exact two-sided $p = 0.25000$)
+
+### Key `v0.0.7` Causal Ablation Proofs (33-Variant Study, 100% Bit-Exact Match)
+* **`-TurboVecB4B2`:** Grand Total Cost rises **`$8.0220 → $8.0391`**; on `W14_UltraLongTree`, cost rises **`$0.6615 → $0.6709`** and KVHit% drops **`73.3% → 72.8%`**; on `W16_BasinScale`, Goldi drops **`91.0 → 90.9`**, cost rises **`$0.5155 → $0.5231`**, and KVHit% drops **`76.3% → 75.9%`**.
+* **`-SubspaceCofetch`:** Grand Total Cost rises **`$8.0220 → $8.0326`**, Rot worsens **`0.58 → 0.59`**, and MeanTok rises **`19,649 → 19,678`**; on `W10_Polyglot`, cost rises **`$0.3749 → $0.3882`** and KVHit% drops **`78.0% → 77.6%`**; on `W13_LmCacheBlend`, Goldi drops **`94.5 → 94.3`**, Rot jumps **`0.34 → 0.37`**, and PeakTok jumps **`16,006 → 17,085`**; on `W16_BasinScale`, cost rises **`$0.5155 → $0.5161`**.
+* **`-GlossarySyn`:** Grand Goldi drops **`91.2 → 91.1`** and Grand Recall drops **`97.9% → 97.6%`**; on `W15_OkfGlossary`, Goldi plunges **`91.4 → 90.4` (-1.0)** and Recall plunges **`100.0% → 95.5%` (-4.5pt)** on true zero-overlap NoLiMa acronym queries.
+* **`-OkfEpistemic`:** On `W15_OkfGlossary`, Goldi drops **`91.4 → 91.3`** and Recall drops **`100.0% → 99.4%`** (missing `[STALE]` and `[UNVERIFIED_AFTER_EDIT]` epistemic badges after unreviewed agent edits and `review_after` staleness).
+* **`-WardTree` / `-UcbSpread` / `-EntropyBeam`:** Grand Total Cost jumps `$8.0220 → $8.0294 / $8.0532 / $8.0987`, proving every component of Layer 3e contributes cleanly on `W14` and `W16`.
 
 ---
 

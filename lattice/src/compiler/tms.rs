@@ -24,6 +24,332 @@ pub enum RelationKind {
     Extends,
     /// Provenance-bound derivation (e.g. `FoldNode`, `ResolvedLesson`, `DecisionRecord`, PPMI bridge).
     Derives,
+    /// OKF v0.3 explicit supersession pointer (`superseded_by`) linking deprecated items to replacements.
+    SupersededBy,
+}
+
+/// Knowledge Catalog `EntryLink`-inspired deterministic glossary relation kind (zero LLM, local only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum GlossaryLinkKind {
+    /// Symmetric equivalence class (`k8s <-> kubernetes`, `wal <-> write_ahead_log`) via union-find.
+    SynonymOf,
+    /// Directed definitional link (`concept -> definition`).
+    Defines,
+    /// Directed weak association (`concept -> related_concept`).
+    RelatedTo,
+}
+
+/// Deterministic local glossary edge bridging zero-overlap domain aliases (attacks NoLiMa gap!).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GlossaryLink {
+    pub source: String,
+    pub target: String,
+    pub kind: GlossaryLinkKind,
+}
+
+/// Deterministic Union-Find Glossary Graph for zero-LLM, zero-embedding synonym canonicalization.
+/// Bridges zero-lexical-overlap aliases (`k8s <-> kubernetes`, `jwt <-> bearer_token`) inside
+/// `CorpusBm25`, `FtsIndex`, `ClosedBlockWardTree`, and `DecisionLedger::find_precedents`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct GlossaryGraph {
+    links: BTreeSet<GlossaryLink>,
+    /// Union-find parent table for `SynonymOf` equivalence classes (rebuilt cleanly on load/scrub).
+    #[serde(skip)]
+    syn_parent: BTreeMap<String, String>,
+    /// Canonical representative -> sorted member terms in the synonym equivalence class.
+    #[serde(skip)]
+    syn_classes: BTreeMap<String, BTreeSet<String>>,
+    /// Directed `Defines` / `RelatedTo` neighbors (normalized lowercase terms).
+    #[serde(skip)]
+    assoc: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl GlossaryGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.links.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    pub fn links(&self) -> &BTreeSet<GlossaryLink> {
+        &self.links
+    }
+
+    /// Registers one glossary link (`SynonymOf`, `Defines`, or `RelatedTo`) and rebuilds indices.
+    pub fn register_link(
+        &mut self,
+        source: impl Into<String>,
+        target: impl Into<String>,
+        kind: GlossaryLinkKind,
+    ) -> bool {
+        let s = normalize_glossary_term(&source.into());
+        let t = normalize_glossary_term(&target.into());
+        if s.is_empty() || t.is_empty() || s == t {
+            return false;
+        }
+        let inserted = self.links.insert(GlossaryLink {
+            source: s,
+            target: t,
+            kind,
+        });
+        if inserted {
+            self.rebuild_indices();
+        }
+        inserted
+    }
+
+    /// Registers a batch of glossary links atomically, returning count inserted.
+    pub fn register_links(&mut self, batch: Vec<GlossaryLink>) -> usize {
+        let mut added = 0usize;
+        for link in batch {
+            let s = normalize_glossary_term(&link.source);
+            let t = normalize_glossary_term(&link.target);
+            if !s.is_empty()
+                && !t.is_empty()
+                && s != t
+                && self.links.insert(GlossaryLink {
+                    source: s,
+                    target: t,
+                    kind: link.kind,
+                })
+            {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.rebuild_indices();
+        }
+        added
+    }
+
+    /// Rebuilds union-find `SynonymOf` equivalence classes and `Defines`/`RelatedTo` adjacency.
+    pub fn rebuild_indices(&mut self) {
+        self.syn_parent.clear();
+        self.syn_classes.clear();
+        self.assoc.clear();
+
+        let snapshot: Vec<GlossaryLink> = self.links.iter().cloned().collect();
+        for link in &snapshot {
+            match link.kind {
+                GlossaryLinkKind::SynonymOf => {
+                    self.uf_union(&link.source, &link.target);
+                }
+                GlossaryLinkKind::Defines | GlossaryLinkKind::RelatedTo => {
+                    self.assoc
+                        .entry(link.source.clone())
+                        .or_default()
+                        .insert(link.target.clone());
+                    self.assoc
+                        .entry(link.target.clone())
+                        .or_default()
+                        .insert(link.source.clone());
+                }
+            }
+        }
+
+        let all_keys: Vec<String> = self.syn_parent.keys().cloned().collect();
+        for k in all_keys {
+            let root = self.uf_find(&k);
+            self.syn_classes.entry(root).or_default().insert(k);
+        }
+    }
+
+    /// Returns the deterministic canonical representative of `term` if present in a `SynonymOf` class.
+    pub fn canonical_term(&self, term: &str) -> String {
+        let norm = normalize_glossary_term(term);
+        if !self.syn_parent.contains_key(&norm) {
+            return norm;
+        }
+        let mut curr = norm;
+        let mut steps = 0usize;
+        while let Some(p) = self.syn_parent.get(&curr) {
+            if p == &curr || steps > 64 {
+                break;
+            }
+            curr = p.clone();
+            steps += 1;
+        }
+        curr
+    }
+
+    /// Expands query tokens via exact `SynonymOf` equivalence classes (weight `0.90`) and 1-hop
+    /// `Defines`/`RelatedTo` terms (weight `0.55`), returning only newly added alias terms!
+    pub fn expand_terms(&self, query_terms: &[String], max_expand: usize) -> Vec<(String, f64)> {
+        if self.links.is_empty() || query_terms.is_empty() || max_expand == 0 {
+            return Vec::new();
+        }
+        let orig_set: HashSet<String> = query_terms
+            .iter()
+            .map(|t| normalize_glossary_term(t))
+            .collect();
+        let mut out: BTreeMap<String, f64> = BTreeMap::new();
+
+        for q in &orig_set {
+            // 1. Exact SynonymOf equivalence class members (including multi-token split sub-identifiers!).
+            if self.syn_parent.contains_key(q) {
+                let root = self.canonical_term(q);
+                if let Some(members) = self.syn_classes.get(&root) {
+                    for m in members {
+                        if !orig_set.contains(m) {
+                            let entry = out.entry(m.clone()).or_insert(0.0);
+                            if 0.90 > *entry {
+                                *entry = 0.90;
+                            }
+                            // Also expose underscore-split parts (`write_ahead_log` -> `write`, `ahead`, `log`)
+                            for sub in m.split('_').filter(|s| s.len() >= 2) {
+                                if !orig_set.contains(sub) {
+                                    let se = out.entry(sub.to_string()).or_insert(0.0);
+                                    if 0.72 > *se {
+                                        *se = 0.72;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. 1-hop Defines / RelatedTo terms.
+            if let Some(rel) = self.assoc.get(q) {
+                for r in rel {
+                    if !orig_set.contains(r) {
+                        let entry = out.entry(r.clone()).or_insert(0.0);
+                        if 0.55 > *entry {
+                            *entry = 0.55;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, f64)> = out.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_expand);
+        ranked
+    }
+
+    /// Expands a raw query string by appending deterministic synonym aliases (for FTS5 / WardTree).
+    pub fn expand_query_string(&self, query: &str, max_expand: usize) -> String {
+        if self.links.is_empty() {
+            return query.to_string();
+        }
+        let toks = crate::info::lexical::tokenize_identifiers(query);
+        let expanded = self.expand_terms(&toks, max_expand);
+        if expanded.is_empty() {
+            return query.to_string();
+        }
+        let extra: Vec<&str> = expanded.iter().map(|(t, _)| t.as_str()).collect();
+        format!("{query} {}", extra.join(" "))
+    }
+
+    /// Scrubs any glossary link mentioning `needle` (called by `ErasureCoordinator`).
+    pub fn remove_matching(&mut self, needle: &str) -> usize {
+        let q = needle.to_ascii_lowercase();
+        if q.is_empty() {
+            return 0;
+        }
+        let before = self.links.len();
+        self.links
+            .retain(|l| !l.source.contains(&q) && !l.target.contains(&q));
+        let removed = before.saturating_sub(self.links.len());
+        if removed > 0 {
+            self.rebuild_indices();
+        }
+        removed
+    }
+
+    fn uf_find(&mut self, x: &str) -> String {
+        if !self.syn_parent.contains_key(x) {
+            self.syn_parent.insert(x.to_string(), x.to_string());
+            return x.to_string();
+        }
+        let mut root = x.to_string();
+        let mut steps = 0usize;
+        while let Some(p) = self.syn_parent.get(&root) {
+            if p == &root || steps > 64 {
+                break;
+            }
+            root = p.clone();
+            steps += 1;
+        }
+        // Path compression
+        let mut curr = x.to_string();
+        steps = 0;
+        while let Some(p) = self.syn_parent.get(&curr).cloned() {
+            if p == root || steps > 64 {
+                break;
+            }
+            self.syn_parent.insert(curr, root.clone());
+            curr = p;
+            steps += 1;
+        }
+        root
+    }
+
+    fn uf_union(&mut self, a: &str, b: &str) {
+        let ra = self.uf_find(a);
+        let rb = self.uf_find(b);
+        if ra != rb {
+            // Deterministic lexicographically smallest canonical representative.
+            if ra < rb {
+                self.syn_parent.insert(rb, ra);
+            } else {
+                self.syn_parent.insert(ra, rb);
+            }
+        }
+    }
+}
+
+fn normalize_glossary_term(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .trim_matches('_')
+        .to_string()
+}
+
+/// Deterministically extracts OKF/CommonMark footnote reference IDs (`[^id]`) from Markdown text
+/// (excluding footnote definitions `[^id]:` at line start) for DRed TMS premise grounding!
+pub fn extract_markdown_footnote_ids(markdown: &str) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let scan = if trimmed.starts_with("[^") && trimmed.contains("]:") {
+            // Skip the definition header itself so only body citations count, or scan after `]:`
+            match trimmed.split_once("]:") {
+                Some((_, rest)) => rest,
+                None => continue,
+            }
+        } else {
+            line
+        };
+        let bytes = scan.as_bytes();
+        let mut i = 0usize;
+        while i + 3 < bytes.len() {
+            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+                if let Some(rel_end) = scan[i + 2..].find(']') {
+                    let candidate = &scan[i + 2..i + 2 + rel_end];
+                    if !candidate.is_empty()
+                        && candidate.len() <= 64
+                        && candidate
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        ids.insert(candidate.to_string());
+                    }
+                    i += 2 + rel_end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    ids.into_iter().collect()
 }
 
 /// Typed directed edge inside the Truth Maintenance Graph.

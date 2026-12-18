@@ -10,7 +10,7 @@ pub use eval::{
     format_trace_eval_report, probe_live_http_endpoint, ReplayTurn, TraceEvalReport,
     TraceEvalSummary,
 };
-pub use metrics::{StrategyMetrics, TurnSample};
+pub use metrics::{mcnemar_exact_p, McNemarReport, StrategyMetrics, TurnSample};
 pub use runner::{
     format_results_table, run_ablation_suite, run_full_benchmark_suite, run_lattice_on_workload,
 };

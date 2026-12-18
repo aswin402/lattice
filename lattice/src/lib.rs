@@ -20,20 +20,31 @@ pub mod store;
 pub mod transform;
 pub mod types;
 
+pub use bench::{mcnemar_exact_p, McNemarReport};
 pub use compiler::{
-    AllenRelation, BitemporalIndex, BitemporalRecord, RelationKind, TimeInterval,
+    extract_markdown_footnote_ids, AllenRelation, BitemporalIndex, BitemporalRecord,
+    GlossaryGraph, GlossaryLink, GlossaryLinkKind, RelationKind, TimeInterval,
     TruthMaintenanceGraph, ValidityPolicy,
 };
 pub use engine::{CompressedPayloadReport, LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
-    compute_rolling_chunk_chain, diff_rolling_chunk_chains, hmac_sha256_hex, ChunkChainReport,
+    compute_rolling_chunk_chain, diff_rolling_chunk_chains, export_okf_bundle, hmac_sha256_hex,
+    parse_okf_bundle, parse_okf_frontmatter, resolve_okf_link, validate_okf_bundle, ActorKind,
+    ActorStamp, AttestationReceipt, AttestationVerdict, AttestedCheck, ChunkChainReport,
     ConflictResolution, ContextStateSnapshot, ContractLattice, DecisionLedger, DecisionRecord,
-    DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
-    PrefixCacheAligner, ProfileSnapshot, ScopedContract, SubagentAccessMode, SubagentBrief,
-    SubagentHandoff, ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
+    DecisionStatus, DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput,
+    MaterializedPrompt, OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport,
+    OkfTrustTier, OkfValidationIssue, OkfValidationReport, PrefixCacheAligner, ProfileSnapshot,
+    ScopedContract, SourceRef, SubagentAccessMode, SubagentBrief, SubagentHandoff,
+    ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
 };
 pub use graph::{ClosedBlockWardTree, TreeRetrievalReport};
+pub use info::{
+    compute_beta_lloyd_max, fwht_inplace_orthonormal, project_sparse_to_dense,
+    spherical_cap_noise_floor, BitPlaneQuantizedVec, FeatureInterner, InternedSparseVec,
+    QuantBits, TurboVecCodebook, ZeroFnBitSignature,
+};
 pub use invariants::PinLease;
 pub use server::{LatticeProxy, McpServer, ProxyConfig, ProxyStats};
 pub use transform::ContentKind;

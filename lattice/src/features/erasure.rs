@@ -11,11 +11,25 @@
 //!    `BitemporalIndex`, `TrustLattice`, and `DualTimescaleProfile`, emitting a verifiable
 //!    SHA-256 `ErasureReceipt` guaranteeing zero verbatim secret/PII residue.
 
+use crate::compiler::GlossaryGraph;
 use crate::info::lexical::tokenize_identifiers;
 use crate::store::MerkleStore;
 use crate::types::{ArtifactHash, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// OKF v0.3 formal lifecycle status for a `DecisionRecord`, supporting cycle-guarded `superseded_by` chains.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecisionStatus {
+    Draft,
+    #[default]
+    Active,
+    Deprecated,
+    Superseded {
+        by: String,
+    },
+    Retracted,
+}
 
 /// First-class agent decision record with explicit premise set and `Option<f64>` confidence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +43,10 @@ pub struct DecisionRecord {
     pub premises: BTreeSet<NodeId>,
     pub confidence: Option<f64>,
     pub retracted: bool,
+    #[serde(default)]
+    pub status: DecisionStatus,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
 }
 
 /// First-class decision & zero-LLM precedent ledger.
@@ -66,6 +84,8 @@ impl DecisionLedger {
             premises,
             confidence,
             retracted: false,
+            status: DecisionStatus::Active,
+            superseded_by: None,
         };
         self.decisions.insert(id, rec.clone());
         rec
@@ -75,11 +95,62 @@ impl DecisionLedger {
     pub fn mark_retracted(&mut self, decision_id: &str) {
         if let Some(d) = self.decisions.get_mut(decision_id) {
             d.retracted = true;
+            d.status = DecisionStatus::Retracted;
         }
     }
 
+    /// OKF v0.3 `superseded_by` transition: links `old_id -> new_id` so precedent searches
+    /// automatically forward queries matching the deprecated decision to its active successor!
+    pub fn supersede_decision(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id == new_id || !self.decisions.contains_key(new_id) {
+            return false;
+        }
+        if let Some(old) = self.decisions.get_mut(old_id) {
+            old.superseded_by = Some(new_id.to_string());
+            old.status = DecisionStatus::Superseded {
+                by: new_id.to_string(),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cycle-guarded resolution of a `superseded_by` chain to the latest non-retracted successor.
+    pub fn resolve_supersession_chain<'a>(&'a self, decision_id: &str) -> Option<&'a DecisionRecord> {
+        let mut curr = decision_id;
+        let mut seen = HashSet::new();
+        while seen.insert(curr.to_string()) {
+            let rec = self.decisions.get(curr)?;
+            if let Some(next_id) = &rec.superseded_by {
+                if let Some(next_rec) = self.decisions.get(next_id) {
+                    if !next_rec.retracted {
+                        curr = next_id.as_str();
+                        continue;
+                    }
+                }
+            }
+            return Some(rec);
+        }
+        self.decisions.get(curr)
+    }
+
+    pub fn superseded_pairs(&self) -> Vec<(String, String)> {
+        self.decisions
+            .values()
+            .filter_map(|d| d.superseded_by.as_ref().map(|by| (d.id.clone(), by.clone())))
+            .collect()
+    }
+
     pub fn active_decisions(&self) -> Vec<&DecisionRecord> {
-        self.decisions.values().filter(|d| !d.retracted).collect()
+        self.decisions
+            .values()
+            .filter(|d| !d.retracted && d.superseded_by.is_none())
+            .collect()
+    }
+
+    pub fn all_decisions(&self) -> Vec<&DecisionRecord> {
+        self.decisions.values().collect()
     }
 
     pub fn retracted_count(&self) -> usize {
@@ -93,34 +164,64 @@ impl DecisionLedger {
     /// Zero-LLM precedent retrieval over active (non-retracted) decisions using
     /// identifier-token Jaccard + overlap scoring (deterministic tie-break by id).
     pub fn find_precedents(&self, query: &str, limit: usize) -> Vec<(DecisionRecord, f64)> {
+        self.find_precedents_with_glossary(query, limit, None)
+    }
+
+    /// Full v0.0.7 precedent retrieval with deterministic `GlossaryGraph` `SynonymOf` expansion
+    /// AND cycle-guarded `superseded_by` forwarding to active rulings!
+    pub fn find_precedents_with_glossary(
+        &self,
+        query: &str,
+        limit: usize,
+        glossary: Option<&GlossaryGraph>,
+    ) -> Vec<(DecisionRecord, f64)> {
         if limit == 0 {
             return Vec::new();
         }
-        let q_toks: HashSet<String> = tokenize_identifiers(query).into_iter().collect();
+        let base_q = tokenize_identifiers(query);
+        let mut q_toks: HashSet<String> = base_q.iter().cloned().collect();
+        if let Some(g) = glossary {
+            for (syn, _) in g.expand_terms(&base_q, 16) {
+                q_toks.insert(syn);
+            }
+        }
         if q_toks.is_empty() {
             return Vec::new();
         }
-        let mut scored: Vec<(f64, DecisionRecord)> = self
-            .decisions
-            .values()
-            .filter(|d| !d.retracted)
-            .filter_map(|d| {
-                let text = format!("{} {} {}", d.scenario, d.choice, d.rationale);
-                let d_toks: HashSet<String> = tokenize_identifiers(&text).into_iter().collect();
-                if d_toks.is_empty() {
-                    return None;
+        let mut best_by_resolved: BTreeMap<String, (f64, DecisionRecord)> = BTreeMap::new();
+        for d in self.decisions.values().filter(|d| !d.retracted) {
+            let text = format!("{} {} {}", d.scenario, d.choice, d.rationale);
+            let base_d = tokenize_identifiers(&text);
+            let mut d_toks: HashSet<String> = base_d.iter().cloned().collect();
+            if let Some(g) = glossary {
+                for (syn, _) in g.expand_terms(&base_d, 16) {
+                    d_toks.insert(syn);
                 }
-                let inter = q_toks.intersection(&d_toks).count();
-                if inter == 0 {
-                    return None;
-                }
-                let union = q_toks.union(&d_toks).count().max(1);
-                let jaccard = inter as f64 / union as f64;
-                let recall = inter as f64 / q_toks.len().max(1) as f64;
-                let score = 0.5 * jaccard + 0.5 * recall;
-                Some((score, d.clone()))
-            })
-            .collect();
+            }
+            if d_toks.is_empty() {
+                continue;
+            }
+            let inter = q_toks.intersection(&d_toks).count();
+            if inter == 0 {
+                continue;
+            }
+            let union = q_toks.union(&d_toks).count().max(1);
+            let jaccard = inter as f64 / union as f64;
+            let recall = inter as f64 / q_toks.len().max(1) as f64;
+            let score = 0.5 * jaccard + 0.5 * recall;
+            // Follow `superseded_by` chain to active successor so evolved rulings surface!
+            let resolved = self.resolve_supersession_chain(&d.id).unwrap_or(d);
+            if resolved.retracted {
+                continue;
+            }
+            let entry = best_by_resolved
+                .entry(resolved.id.clone())
+                .or_insert_with(|| (score, resolved.clone()));
+            if score > entry.0 {
+                *entry = (score, resolved.clone());
+            }
+        }
+        let mut scored: Vec<(f64, DecisionRecord)> = best_by_resolved.into_values().collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
         scored.truncate(limit);
         scored.into_iter().map(|(s, d)| (d, s)).collect()

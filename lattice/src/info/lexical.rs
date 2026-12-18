@@ -32,17 +32,63 @@ pub fn tokenize_identifiers(text: &str) -> Vec<String> {
 
 /// Exact character 3-gram Dice coefficient between two ASCII terms (`2*|A∩B| / (|A|+|B|)`).
 /// Length-invariant morphological similarity (e.g. `authenticate` <-> `authenticator` = 0.857).
+/// Zero heap allocations via compact stack-packed sorted 24-bit trigram arrays!
 pub fn term_trigram_dice(a: &str, b: &str) -> f64 {
     if a.len() < 4 || b.len() < 4 || !a.is_ascii() || !b.is_ascii() {
         return 0.0;
     }
-    let ga: HashSet<&[u8]> = a.as_bytes().windows(3).collect();
-    let gb: HashSet<&[u8]> = b.as_bytes().windows(3).collect();
-    if ga.is_empty() || gb.is_empty() {
+    #[inline]
+    fn extract_sorted_trigrams(s: &[u8]) -> ([u32; 32], usize) {
+        let mut buf = [0u32; 32];
+        let mut len = 0usize;
+        for w in s.windows(3) {
+            if len >= 32 {
+                break;
+            }
+            buf[len] = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | (w[2] as u32);
+            len += 1;
+        }
+        buf[..len].sort_unstable();
+        // Deduplicate in-place
+        let mut uniq = 0usize;
+        for i in 0..len {
+            if uniq == 0 || buf[i] != buf[uniq - 1] {
+                buf[uniq] = buf[i];
+                uniq += 1;
+            }
+        }
+        (buf, uniq)
+    }
+    let (ga, la) = extract_sorted_trigrams(a.as_bytes());
+    let (gb, lb) = extract_sorted_trigrams(b.as_bytes());
+    if la == 0 || lb == 0 {
         return 0.0;
     }
-    let inter = ga.intersection(&gb).count();
-    (2.0 * inter as f64) / ((ga.len() + gb.len()) as f64)
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < la && j < lb {
+        match ga[i].cmp(&gb[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    (2.0 * inter as f64) / ((la + lb) as f64)
+}
+
+#[inline]
+fn is_morphological_word(term: &str) -> bool {
+    if term.len() < 4 || !term.is_ascii() || term.starts_with("0x") {
+        return false;
+    }
+    let bytes = term.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 3
 }
 
 /// Layer 4b + 4c: Corpus-Self-Scaled Okapi BM25 + Length-Invariant Char-3gram Morphological
@@ -52,7 +98,7 @@ pub fn term_trigram_dice(a: &str, b: &str) -> f64 {
 /// the session trajectory grows — with ZERO LLMs, ZERO embeddings, and ZERO hardcoded synonyms.
 #[derive(Debug, Default, Clone)]
 pub struct CorpusBm25 {
-    doc_tf: HashMap<NodeId, HashMap<String, u32>>,
+    doc_tf: HashMap<NodeId, BTreeMap<String, u32>>,
     doc_len: HashMap<NodeId, usize>,
     df: HashMap<String, usize>,
     /// Inverted posting list `term -> set of NodeId` for O(|postings|) online PPMI expansion.
@@ -96,19 +142,19 @@ impl CorpusBm25 {
 
         let tokens = tokenize_identifiers(text);
         let len = tokens.len();
-        let mut tf: HashMap<String, u32> = HashMap::new();
+        let mut tf: BTreeMap<String, u32> = BTreeMap::new();
         for tok in &tokens {
             *tf.entry(tok.clone()).or_insert(0) += 1;
         }
         for term in tf.keys() {
             *self.df.entry(term.clone()).or_insert(0) += 1;
             self.term_docs.entry(term.clone()).or_default().insert(id);
-            if term.len() >= 4 && term.is_ascii() {
+            if is_morphological_word(term) {
                 if let Some(pref) = term.get(..3) {
-                    self.prefix3_vocab
-                        .entry(pref.to_string())
-                        .or_default()
-                        .insert(term.clone());
+                    let bucket = self.prefix3_vocab.entry(pref.to_string()).or_default();
+                    if bucket.len() < 96 {
+                        bucket.insert(term.clone());
+                    }
                 }
             }
         }
@@ -221,20 +267,29 @@ impl CorpusBm25 {
         if max_expand == 0 {
             return Vec::new();
         }
-        let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+        let query_set: BTreeSet<&str> = query_terms.iter().map(String::as_str).collect();
+        let mut informative: Vec<(&str, f64)> = query_set
+            .iter()
+            .filter_map(|&q| {
+                if !is_morphological_word(q) {
+                    return None;
+                }
+                Some((q, self.idf(q)))
+            })
+            .collect();
+        informative.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        informative.truncate(16);
+
         let mut best: BTreeMap<String, f64> = BTreeMap::new();
 
-        for &q in &query_set {
-            if q.len() < 4 || !q.is_ascii() {
-                continue;
-            }
+        for (q, _) in informative {
             let Some(pref) = q.get(..3) else {
                 continue;
             };
             let Some(bucket) = self.prefix3_vocab.get(pref) else {
                 continue;
             };
-            for cand in bucket {
+            for cand in bucket.iter().take(64) {
                 if query_set.contains(cand.as_str()) {
                     continue;
                 }
@@ -396,12 +451,28 @@ impl CorpusBm25 {
         exclude_ids: &HashSet<NodeId>,
         allowed_ids: Option<&HashSet<NodeId>>,
     ) -> HashMap<NodeId, f64> {
+        self.normalized_scores_hybrid_with_glossary(query_text, exclude_ids, allowed_ids, None)
+    }
+
+    /// Full v0.0.7 hybrid BM25 + Char-3gram Morphology + Online Corpus PPMI + Deterministic
+    /// `GlossaryGraph` `SynonymOf` Canonicalization (zero LLMs, zero embeddings — directly bridges
+    /// NoLiMa zero-lexical-overlap aliases like `k8s <-> kubernetes`, `wal <-> write_ahead_log`!).
+    pub fn normalized_scores_hybrid_with_glossary(
+        &self,
+        query_text: &str,
+        exclude_ids: &HashSet<NodeId>,
+        allowed_ids: Option<&HashSet<NodeId>>,
+        glossary: Option<&crate::compiler::GlossaryGraph>,
+    ) -> HashMap<NodeId, f64> {
         let q_terms = tokenize_identifiers(query_text);
         if q_terms.is_empty() {
             return HashMap::new();
         }
         let morph_expanded = self.expand_query_morphology(&q_terms, 6);
         let ppmi_expanded = self.expand_query_ppmi(&q_terms, 6);
+        let syn_expanded = glossary
+            .map(|g| g.expand_terms(&q_terms, 12))
+            .unwrap_or_default();
 
         let target_ids: Vec<NodeId> = match allowed_ids {
             Some(subset) => subset
@@ -415,10 +486,12 @@ impl CorpusBm25 {
         let mut exact_map: HashMap<NodeId, f64> = HashMap::with_capacity(target_ids.len());
         let mut morph_map: HashMap<NodeId, f64> = HashMap::new();
         let mut ppmi_map: HashMap<NodeId, f64> = HashMap::new();
+        let mut syn_map: HashMap<NodeId, f64> = HashMap::new();
 
         let mut max_exact = 0.0_f64;
         let mut max_morph = 0.0_f64;
         let mut max_ppmi = 0.0_f64;
+        let mut max_syn = 0.0_f64;
 
         for &id in &target_ids {
             let se = self.score_doc(id, &q_terms);
@@ -446,6 +519,15 @@ impl CorpusBm25 {
                     ppmi_map.insert(id, sp);
                 }
             }
+            if !syn_expanded.is_empty() {
+                let ss = self.score_doc_weighted(id, &syn_expanded);
+                if ss > 0.0 {
+                    if !exclude_ids.contains(&id) {
+                        max_syn = max_syn.max(ss);
+                    }
+                    syn_map.insert(id, ss);
+                }
+            }
         }
 
         if max_exact <= 0.0 {
@@ -456,6 +538,9 @@ impl CorpusBm25 {
         }
         if max_ppmi <= 0.0 {
             max_ppmi = ppmi_map.values().copied().fold(0.0_f64, f64::max);
+        }
+        if max_syn <= 0.0 {
+            max_syn = syn_map.values().copied().fold(0.0_f64, f64::max);
         }
 
         let mut combined: HashMap<NodeId, f64> = HashMap::with_capacity(target_ids.len());
@@ -475,12 +560,13 @@ impl CorpusBm25 {
             } else {
                 0.0
             };
-            let sem = (0.78 * m_norm).max(0.72 * p_norm);
-            let score = if e_norm > 0.0 {
-                (e_norm + 0.12 * sem).clamp(0.0, 1.0)
+            let s_norm = if max_syn > 0.0 {
+                (syn_map.get(&id).copied().unwrap_or(0.0) / max_syn).clamp(0.0, 1.0)
             } else {
-                sem
+                0.0
             };
+            let sem = (0.78 * m_norm).max(0.72 * p_norm).max(0.92 * s_norm);
+            let score = (e_norm.max(sem) + 0.12 * e_norm.min(sem)).clamp(0.0, 1.0);
             if score > 0.0 {
                 combined.insert(id, score);
             }
@@ -581,7 +667,7 @@ pub fn jensen_shannon_divergence(
     if dist_a.is_empty() || dist_b.is_empty() {
         return 0.0;
     }
-    let mut keys: HashSet<&str> = HashSet::with_capacity(dist_a.len() + dist_b.len());
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
     for k in dist_a.keys() {
         keys.insert(k.as_str());
     }

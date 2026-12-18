@@ -4,7 +4,7 @@
 //! turn-by-turn through:
 //! 1. **Raw Passthrough** (unmodified baseline wire tokens & invoice)
 //! 2. **Headroom-Style Stateless Crush** (live-zone crushing without frozen-prefix alignment or SSA/LazySweep)
-//! 3. **LATTICE (v0.0.6)** (Zone-0 volatile hoisting + chunk-aligned memoized frozen prefix + polyglot AST
+//! 3. **LATTICE (v0.0.7)** (Zone-0 volatile hoisting + chunk-aligned memoized frozen prefix + polyglot AST
 //!    skeletonizer + JSON/Log/Diff/Tabular crushing + Closed-Block Ward Tree + SSA/PDG/Goldilocks/LazySweep)
 //!
 //! Also supports optional `--live-url <http://...>` probing against a live proxy or local LLM endpoint.
@@ -499,7 +499,7 @@ fn eval_lattice_v003(
     }
 
     Ok(build_summary(
-        "LATTICE(v0.0.6)",
+        "LATTICE(v0.0.7)",
         turns.len(),
         total_toks,
         raw_baseline_tokens,

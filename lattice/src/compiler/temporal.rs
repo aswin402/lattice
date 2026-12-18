@@ -126,6 +126,10 @@ pub struct BitemporalRecord {
     pub validity: TimeInterval,
     /// Optional explicit turn-horizon TTL (`forget_after`) after which validity auto-closes.
     pub ttl_turn: Option<u64>,
+    /// v0.0.7 (OKF `stale_after`): optional explicit soft review horizon (advisory freshness warning;
+    /// orthogonal to hard `ttl_turn` DRed closure — never auto-fabricated with magic defaults!).
+    #[serde(default)]
+    pub review_after: Option<u64>,
 }
 
 /// Layer 1e Bitemporal Index tracking orthogonal `(valid_at, known_at)` state across the trajectory.
@@ -162,12 +166,27 @@ impl BitemporalIndex {
         valid_from: u64,
         ttl_turn: Option<u64>,
     ) {
+        self.record_node_with_review(node_id, resource, known_at, valid_from, ttl_turn, None);
+    }
+
+    /// Full v0.0.7 bitemporal registration supporting orthogonal soft `review_after` (`stale_after`)
+    /// warnings alongside hard `ttl_turn` expiration.
+    pub fn record_node_with_review(
+        &mut self,
+        node_id: NodeId,
+        resource: Option<ResourceKey>,
+        known_at: u64,
+        valid_from: u64,
+        ttl_turn: Option<u64>,
+        review_after: Option<u64>,
+    ) {
         let rec = BitemporalRecord {
             node_id,
             resource: resource.clone(),
             known_at,
             validity: TimeInterval::open_from(valid_from),
             ttl_turn,
+            review_after,
         };
         if let Some(rk) = resource {
             let list = self.by_resource.entry(rk).or_default();
@@ -176,6 +195,27 @@ impl BitemporalIndex {
             }
         }
         self.records.insert(node_id, rec);
+    }
+
+    /// Returns true if an open record has crossed its explicitly authored soft `review_after` horizon.
+    pub fn is_stale_at(&self, node_id: NodeId, current_turn: u64) -> bool {
+        self.records.get(&node_id).is_some_and(|rec| {
+            rec.validity.end.is_none()
+                && rec.review_after.is_some_and(|ra| current_turn >= ra)
+        })
+    }
+
+    /// Returns all currently open records whose explicitly authored `review_after` (`stale_after`)
+    /// horizon has been crossed (non-blocking advisory warning — records remain queryable!).
+    pub fn stale_nodes_at(&self, current_turn: u64) -> Vec<NodeId> {
+        self.records
+            .values()
+            .filter(|rec| {
+                rec.validity.end.is_none()
+                    && rec.review_after.is_some_and(|ra| current_turn >= ra)
+            })
+            .map(|rec| rec.node_id)
+            .collect()
     }
 
     /// Closes the real-world validity interval `[valid_from, closed_at)` on SSA kill,

@@ -124,3 +124,59 @@ impl StrategyMetrics {
         }
     }
 }
+
+/// Exact two-sided paired McNemar statistical test summary over discordant per-turn outcomes
+/// `(n10 = A passes & B fails, n01 = A fails & B passes)` (BasinKV statistical methodology).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct McNemarReport {
+    pub a_wins: usize,
+    pub b_wins: usize,
+    pub total_discordant: usize,
+    pub exact_p_value: f64,
+    pub significant_at_005: bool,
+}
+
+/// Computes the exact two-sided McNemar binomial p-value for discordant pair counts `(a_wins, b_wins)`:
+/// `p = min(1.0, 2 * sum_{k=0}^{min(a,b)} C(n, k) * 0.5^n)` using exact log-space factorials (overflow-safe).
+pub fn mcnemar_exact_p(a_wins: usize, b_wins: usize) -> McNemarReport {
+    let n = a_wins + b_wins;
+    if n == 0 {
+        return McNemarReport {
+            a_wins,
+            b_wins,
+            total_discordant: 0,
+            exact_p_value: 1.0,
+            significant_at_005: false,
+        };
+    }
+    let k_max = a_wins.min(b_wins);
+    let ln_n_fact = ln_factorial(n);
+    let ln_half_n = -(n as f64) * std::f64::consts::LN_2;
+
+    let mut tail = 0.0_f64;
+    for k in 0..=k_max {
+        let log_pmf = ln_n_fact - ln_factorial(k) - ln_factorial(n - k) + ln_half_n;
+        tail += log_pmf.exp();
+    }
+    let p = (2.0 * tail).clamp(0.0, 1.0);
+    McNemarReport {
+        a_wins,
+        b_wins,
+        total_discordant: n,
+        exact_p_value: p,
+        significant_at_005: p < 0.05,
+    }
+}
+
+fn ln_factorial(n: usize) -> f64 {
+    if n <= 1 {
+        return 0.0;
+    }
+    // Exact sum for small/moderate n (fast and zero approximation error); Stirling for very large n.
+    if n <= 2048 {
+        (2..=n).map(|i| (i as f64).ln()).sum()
+    } else {
+        let x = n as f64;
+        x * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI * x).ln() + 1.0 / (12.0 * x)
+    }
+}

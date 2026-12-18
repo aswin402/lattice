@@ -1,16 +1,18 @@
 use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
 use crate::compiler::{
-    extract_causal_micro_pools, find_sese_fold_candidates, BitemporalIndex, LineSpan,
-    PageFaultKind, PdgEdgeKind, ProgramDependenceGraph, RelationKind, SsaTracker,
-    TruthMaintenanceGraph, ValidityPolicy,
+    extract_causal_micro_pools, extract_markdown_footnote_ids, find_sese_fold_candidates,
+    BitemporalIndex, GlossaryGraph, GlossaryLink, LineSpan, PageFaultKind, PdgEdgeKind,
+    ProgramDependenceGraph, RelationKind, SsaTracker, TruthMaintenanceGraph, ValidityPolicy,
 };
 use crate::control::{OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
-    hmac_sha256_hex, ContextStateSnapshot, ContractLattice, DecisionLedger, DualTimescaleProfile,
-    ErasureReceipt, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, PrefixCacheAligner,
-    PrefixStabilityMonitor, ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter,
-    ToolTelemetryMatrix, TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
+    export_okf_bundle, hmac_sha256_hex, parse_okf_bundle, validate_okf_bundle, ActorKind,
+    ActorStamp, AttestationReceipt, AttestationVerdict, ContextStateSnapshot, ContractLattice,
+    DecisionLedger, DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput,
+    MaterializedPrompt, OkfIngestReport, OkfTrustTier, PrefixCacheAligner, PrefixStabilityMonitor,
+    ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter, ToolTelemetryMatrix,
+    TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
 };
 use crate::graph::{
     build_contextualized_ast_header, build_query_sparse_vec, build_repo_map,
@@ -20,7 +22,7 @@ use crate::graph::{
 use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
 use crate::ingress::IngressGate;
 use crate::invariants::InvariantGuard;
-use crate::optimizer::{solve_goldilocks_context_with_tree, OptimizationResult};
+use crate::optimizer::{solve_goldilocks_context_v7, OptimizationResult};
 use crate::rewrite::{RewriteAudit, RewriteEngine};
 use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
 use crate::types::{
@@ -41,6 +43,8 @@ struct EpistemicStateDisk {
     trust: TrustLatticeSnapshot,
     profile: DualTimescaleProfile,
     decisions: DecisionLedger,
+    #[serde(default)]
+    glossary: GlossaryGraph,
     erasure_seq: u64,
     erasure_receipts: Vec<ErasureReceipt>,
 }
@@ -91,12 +95,15 @@ pub struct LatticeEngine {
     fts: FtsIndex,
     ingress: IngressGate,
 
-    // Layer 1: Compiler IR, Dataflow, DRed Truth Maintenance & Bitemporal Allen Algebra
+    // Layer 1: Compiler IR, Dataflow, DRed Truth Maintenance, Glossary & Bitemporal Allen Algebra
     ssa: SsaTracker,
     pdg: ProgramDependenceGraph,
     tms: TruthMaintenanceGraph,
+    glossary: GlossaryGraph,
     bitemporal: BitemporalIndex,
     killed_registry: BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
+    causal_boundary_edges: Vec<(NodeId, NodeId)>,
+    last_frontier_query_vec: Vec<(String, f64)>,
 
     // Layer 2: Formal Logic Invariants, DOX ContractLattice, Epistemic Trust Lattice & Decisions
     invariants: InvariantGuard,
@@ -259,6 +266,7 @@ impl LatticeEngine {
             })
             .unwrap_or_default();
         persisted_epistemic.bitemporal.rebuild_indices();
+        persisted_epistemic.glossary.rebuild_indices();
         let restored_trust = TrustLattice::from_snapshot(persisted_epistemic.trust);
 
         let session_cache_salt = hmac_sha256_hex(
@@ -284,8 +292,11 @@ impl LatticeEngine {
             ssa: SsaTracker::new(),
             pdg,
             tms: persisted_epistemic.tms,
+            glossary: persisted_epistemic.glossary,
             bitemporal: persisted_epistemic.bitemporal,
             killed_registry: BTreeMap::new(),
+            causal_boundary_edges: Vec::new(),
+            last_frontier_query_vec: Vec::new(),
             invariants: InvariantGuard::new(),
             contract_lattice: ContractLattice::new(),
             trust: restored_trust,
@@ -338,6 +349,7 @@ impl LatticeEngine {
             trust: self.trust.export_snapshot(),
             profile: self.profile.clone(),
             decisions: self.decisions.clone(),
+            glossary: self.glossary.clone(),
             erasure_seq: self.erasure_seq,
             erasure_receipts: self.erasure_receipts.clone(),
         };
@@ -528,7 +540,14 @@ impl LatticeEngine {
             } => {
                 self.user_turn_epoch += 1;
                 let clean = IngressGate::sanitize_utf8(&text);
-                self.latest_user_query_terms = crate::transform::extract_query_terms(&clean);
+                let mut q_terms = crate::transform::extract_query_terms(&clean);
+                if self.ablation.enable_glossary_synonyms && !self.glossary.is_empty() {
+                    let raw_toks: Vec<String> = q_terms.iter().cloned().collect();
+                    for (syn, _) in self.glossary.expand_terms(&raw_toks, 10) {
+                        q_terms.insert(syn);
+                    }
+                }
+                self.latest_user_query_terms = q_terms;
                 let hash = self.merkle.put(&clean)?;
                 let ex = self.symbol_extractor.extract(&clean);
                 let syms: BTreeSet<String> = ex
@@ -615,6 +634,7 @@ impl LatticeEngine {
                     &syms,
                     &resources,
                     false,
+                    false,
                     None,
                     &causal_parents,
                     toks,
@@ -680,6 +700,7 @@ impl LatticeEngine {
                     &clean,
                     &syms,
                     &resources,
+                    false,
                     false,
                     None,
                     &causal_parents,
@@ -831,6 +852,8 @@ impl LatticeEngine {
                     });
 
                 // Layer 1a: Run O(1) Interval-Aware SSA Reaching Definitions & Exact Page-Fault Discrimination.
+                let pre_unresolved_errs: BTreeSet<NodeId> =
+                    self.ssa.unresolved_error_nodes().into_iter().collect();
                 let prev_lessons_len = self.ssa.resolved_lessons().len();
                 let ssa_rep = self.ssa.apply_effects_with_spans(
                     node_id,
@@ -854,15 +877,39 @@ impl LatticeEngine {
                     }
                 }
 
-                // Layer 1d/1e: Register base fact in DRed TMS + Bitemporal Index (with optional `ttl_turns`)
-                // & expire any elapsed TTLs deterministically.
+                // Layer 1d/1e: Register base fact in DRed TMS + Bitemporal Index (with optional `ttl_turns`
+                // and orthogonal soft `review_after_turns` / OKF `stale_after`) & expire elapsed TTLs.
                 let primary_res_key = resources.iter().next().cloned();
                 let ttl_turn = args_json
                     .get("ttl_turns")
                     .and_then(serde_json::Value::as_u64)
                     .map(|dt| turn_idx.saturating_add(dt));
+                let review_after_turn = args_json
+                    .get("review_after_turns")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|dt| turn_idx.saturating_add(dt));
                 let is_extends_slice = !ssa_rep.extended_nodes.is_empty()
                     || args_json.get("extends_interval").is_some();
+                // Record explicit causal boundary edges for BasinKV `f64::next_down` 1-hop co-fetch!
+                for &ext_id in &ssa_rep.extended_nodes {
+                    self.causal_boundary_edges.push((ext_id, node_id));
+                }
+                for &dp_id in &ssa_rep.data_producers {
+                    self.causal_boundary_edges.push((dp_id, node_id));
+                }
+                if is_write && !pre_unresolved_errs.is_empty() {
+                    for &err_id in &pre_unresolved_errs {
+                        self.causal_boundary_edges.push((err_id, node_id));
+                    }
+                }
+                if let Some(prev_head) = self.ledger.head() {
+                    let prev_was_err = self.ledger.get(prev_head).is_some_and(|n| {
+                        matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.is_error)
+                    });
+                    if prev_was_err && (is_write || !is_error) {
+                        self.causal_boundary_edges.push((prev_head, node_id));
+                    }
+                }
                 if self.ablation.enable_dred_tms {
                     self.tms.register_base_fact(node_id);
                     for ext_id in &ssa_rep.extended_nodes {
@@ -872,6 +919,53 @@ impl LatticeEngine {
                     if is_extends_slice && ssa_rep.extended_nodes.is_empty() {
                         if let Some(prev_id) = ssa_rep.data_producers.first().copied() {
                             self.tms.record_relation(node_id, prev_id, RelationKind::Extends);
+                        }
+                    }
+                    // OKF v0.3 footnote citation premise grounding (`[^id]` -> DRed TMS DerivedArtifact):
+                    // When an upstream premise node is overwritten/killed, footnote-backed claims retract!
+                    if self.ablation.enable_okf_epistemic {
+                        let fn_ids = extract_markdown_footnote_ids(&sanitized_out);
+                        if !fn_ids.is_empty() {
+                            let explicit_map = args_json
+                                .get("footnote_premises")
+                                .and_then(serde_json::Value::as_object);
+                            for fid in fn_ids {
+                                let mut premises: BTreeSet<NodeId> = BTreeSet::new();
+                                if let Some(obj) = explicit_map {
+                                    if let Some(val) = obj.get(&fid) {
+                                        if let Some(id_u64) = val.as_u64() {
+                                            premises.insert(NodeId(id_u64));
+                                        } else if let Some(arr) = val.as_array() {
+                                            for elem in arr {
+                                                if let Some(id_u64) = elem.as_u64() {
+                                                    premises.insert(NodeId(id_u64));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if premises.is_empty() {
+                                    // Match footnote label against live SSA resources by stem/path containment.
+                                    let fid_low = fid.to_ascii_lowercase();
+                                    for (rk, st) in self.ssa.resources() {
+                                        if rk.to_string().to_ascii_lowercase().contains(&fid_low) {
+                                            premises.insert(
+                                                st.last_write_node.unwrap_or(st.writer_or_reader_node),
+                                            );
+                                        }
+                                    }
+                                }
+                                if !premises.is_empty() {
+                                    let art_id = format!("footnote:{}:{fid}", node_id.0);
+                                    self.tms.register_derived_artifact(
+                                        art_id,
+                                        Some(node_id),
+                                        "okf_footnote",
+                                        premises,
+                                        ValidityPolicy::Dependencies,
+                                    );
+                                }
+                            }
                         }
                     }
                     // Register any newly distilled ResolvedLessons as DRed-tracked derived artifacts
@@ -910,12 +1004,13 @@ impl LatticeEngine {
                             ValidityPolicy::Dependencies,
                         );
                     }
-                    self.bitemporal.record_node(
+                    self.bitemporal.record_node_with_review(
                         node_id,
                         primary_res_key.clone(),
                         turn_idx,
                         turn_idx,
                         ttl_turn,
+                        review_after_turn,
                     );
                     let expired_ids = self.bitemporal.expire_ttls(turn_idx);
                     for exp_id in expired_ids {
@@ -961,6 +1056,59 @@ impl LatticeEngine {
                             );
                             self.retract_killed_node_dependents(loser_id);
                         }
+                    }
+                }
+                // OKF v0.3 structured authorship / verification stamps via tool args (`verified.at >= generated.at`).
+                if self.ablation.enable_okf_epistemic {
+                    if let Some(gen_by) = args_json
+                        .get("okf_generated_by")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let (ak, aid) = ActorKind::parse_prefixed(gen_by);
+                        self.trust.record_generation(
+                            node_id,
+                            ActorStamp {
+                                actor_kind: ak,
+                                actor_id: aid,
+                                at_turn: turn_idx,
+                                at_iso: args_json
+                                    .get("okf_generated_at")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(ToString::to_string),
+                            },
+                        );
+                    }
+                    if let Some(ver_by) = args_json
+                        .get("okf_verified_by")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let (ak, aid) = ActorKind::parse_prefixed(ver_by);
+                        self.trust.record_verification(
+                            node_id,
+                            ActorStamp {
+                                actor_kind: ak,
+                                actor_id: aid,
+                                at_turn: turn_idx,
+                                at_iso: args_json
+                                    .get("okf_verified_at")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(ToString::to_string),
+                            },
+                        );
+                    }
+                    if let Some(edited_target) = args_json
+                        .get("okf_edits_node")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        self.trust.record_generation(
+                            NodeId(edited_target),
+                            ActorStamp {
+                                actor_kind: ActorKind::Agent,
+                                actor_id: tool_name.clone(),
+                                at_turn: turn_idx,
+                                at_iso: None,
+                            },
+                        );
                     }
                 }
 
@@ -1154,6 +1302,7 @@ impl LatticeEngine {
                 };
                 let active_text_for_c = node.searchable_text();
                 self.ledger.append(node)?;
+                let is_disjoint_extends = !ssa_rep.extended_nodes.is_empty();
                 self.index_ingested_node(
                     node_id,
                     turn_idx,
@@ -1164,6 +1313,7 @@ impl LatticeEngine {
                     &syms,
                     &resources,
                     is_write,
+                    is_disjoint_extends,
                     error_signature.as_deref(),
                     &causal_parents,
                     toks,
@@ -1203,6 +1353,7 @@ impl LatticeEngine {
         syms: &BTreeSet<String>,
         resources: &BTreeSet<ResourceKey>,
         is_write: bool,
+        is_disjoint_extends: bool,
         error_sig: Option<&str>,
         causal_parents: &[NodeId],
         tokens: usize,
@@ -1255,25 +1406,33 @@ impl LatticeEngine {
         );
 
         // Update Resource-Aware OS cache prior (ARC + S3-FIFO + LIRS + Denning stack).
+        // Disjoint paginated `LineSpan` `Extends` slices represent a 1-pass sequential file scan,
+        // NOT a repeated hot working-set re-read, so they stay in T1/Small without polluting T2!
         if self.ablation.enable_arc_s3fifo {
-            let ckey = resources
-                .iter()
-                .next()
-                .cloned()
-                .map(CacheKey::Resource)
-                .unwrap_or(CacheKey::Node(node_id));
+            let ckey = if is_disjoint_extends {
+                CacheKey::Node(node_id)
+            } else {
+                resources
+                    .iter()
+                    .next()
+                    .cloned()
+                    .map(CacheKey::Resource)
+                    .unwrap_or(CacheKey::Node(node_id))
+            };
             self.cache_prior.record_access(ckey, tokens);
-            for &cp in causal_parents {
-                if let Some(pn) = self.ledger.get(cp) {
-                    let pkey = pn
-                        .referenced_resources
-                        .iter()
-                        .next()
-                        .cloned()
-                        .map(CacheKey::Resource)
-                        .unwrap_or(CacheKey::Node(cp));
-                    self.cache_prior
-                        .record_access(pkey, pn.active_token_count());
+            if !is_disjoint_extends {
+                for &cp in causal_parents {
+                    if let Some(pn) = self.ledger.get(cp) {
+                        let pkey = pn
+                            .referenced_resources
+                            .iter()
+                            .next()
+                            .cloned()
+                            .map(CacheKey::Resource)
+                            .unwrap_or(CacheKey::Node(cp));
+                        self.cache_prior
+                            .record_access(pkey, pn.active_token_count());
+                    }
                 }
             }
         }
@@ -1406,12 +1565,22 @@ impl LatticeEngine {
                             exclude_denom.insert(n.id);
                         }
                     }
-                    let user_hybrid = self
-                        .bm25
-                        .normalized_scores_hybrid_excluding(&user_text, &exclude_denom);
+                    let glossary_opt = if self.ablation.enable_glossary_synonyms
+                        && !self.glossary.is_empty()
+                    {
+                        Some(&self.glossary)
+                    } else {
+                        None
+                    };
+                    let user_hybrid = self.bm25.normalized_scores_hybrid_with_glossary(
+                        &user_text,
+                        &exclude_denom,
+                        None,
+                        glossary_opt,
+                    );
                     // Layer 3e + 6d synergy: when Closed-Block Ward Tree is populated, also score
-                    // evicted stubs inside UCB+Entropy-selected closed blocks so outlier specs
-                    // buried in distant epochs are rescued ahead of repetitive centroid workers!
+                    // evicted stubs inside UCB+SphereIndex+Entropy-selected closed blocks so outlier specs
+                    // buried in distant epochs (and boundary causal successors) are rescued cleanly!
                     let ward_recall_scores = if self.ablation.enable_ward_tree
                         && self.ward_tree.closed_blocks_count() >= 1
                     {
@@ -1425,13 +1594,25 @@ impl LatticeEngine {
                             .get(nid)
                             .map(|n| n.referenced_resources.iter().map(ToString::to_string).collect())
                             .unwrap_or_default();
-                        let qv = build_query_sparse_vec(&user_text, &user_syms, &user_res, &self.bm25);
-                        self.ward_tree.score_candidate_nodes(
+                        let expanded_user = glossary_opt
+                            .map(|g| g.expand_query_string(&user_text, 8))
+                            .unwrap_or_else(|| user_text.clone());
+                        let qv = build_query_sparse_vec(
+                            &expanded_user,
+                            &user_syms,
+                            &user_res,
+                            &self.bm25,
+                        );
+                        self.ward_tree.score_candidate_nodes_v7(
                             &qv,
                             self.bm25.vocab_size(),
                             self.controller.ucb_spread_z(),
+                            self.controller.ucb_struct_z(),
+                            self.controller.ucb_lex_z(),
                             self.ablation.enable_ucb_spread,
                             self.ablation.enable_entropy_beam,
+                            self.ablation.enable_turbovec_b4_b2,
+                            self.ablation.enable_subspace_cofetch,
                         )
                     } else {
                         HashMap::new()
@@ -1470,19 +1651,80 @@ impl LatticeEngine {
                         HashMap::new()
                     };
                     let live_res_now = self.materialized_live_resources();
-                    let mut recall_cands: Vec<(f64, NodeId)> = self
-                        .ledger
-                        .active_nodes()
-                        .into_iter()
-                        .filter_map(|n| {
-                            if killed_set.contains(&n.id) {
-                                return None;
+                    let mut direct_anchor_hits: HashMap<NodeId, f64> = HashMap::new();
+                    let mut recall_map: HashMap<NodeId, f64> = HashMap::new();
+                    for n in self.ledger.active_nodes() {
+                        if killed_set.contains(&n.id) {
+                            continue;
+                        }
+                        let NodeKind::ToolSpan(ts) = &n.kind else {
+                            continue;
+                        };
+                        let lex_score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
+                        let aa_score = struct_aff.get(&n.id).copied().unwrap_or(0.0);
+                        let ward_score = ward_recall_scores.get(&n.id).copied().unwrap_or(0.0);
+                        // Exact path/resource mention in user prompt breaks ties across numbered
+                        // sibling docs (e.g. `docs/rfc_cache_4.md`, `crates/storage/src/spec_core.rs`)!
+                        let exact_path_hit = ts.effects.iter().any(|e| match e {
+                            ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
+                                let raw_key = key.to_string();
+                                let path_only =
+                                    raw_key.strip_prefix("file:").unwrap_or(&raw_key);
+                                path_only.len() >= 4 && user_text.contains(path_only)
                             }
-                            let NodeKind::ToolSpan(ts) = &n.kind else {
-                                return None;
+                            _ => false,
+                        });
+                        let mut score = if aa_score >= 0.45 {
+                            lex_score.max(aa_score)
+                        } else {
+                            lex_score
+                        };
+                        if ward_score >= 0.22 {
+                            // Rescues high-specificity outlier specs inside UCB+Entropy closed buckets!
+                            score = score.max((0.55 + ward_score).min(1.15));
+                        }
+                        if exact_path_hit {
+                            score = (score + 0.65).min(1.50);
+                        }
+                        if score >= 0.30 {
+                            direct_anchor_hits.insert(n.id, score);
+                        }
+                        if ts.is_full() {
+                            continue;
+                        }
+                        let has_missing_res = ts.effects.iter().any(|e| match e {
+                            ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
+                                !live_res_now.contains(key)
+                            }
+                            _ => false,
+                        });
+                        if has_missing_res && score >= 0.30 {
+                            recall_map.insert(n.id, score);
+                        }
+                    }
+
+                    // BasinKV Zero-Parameter 1-Hop Causal Boundary Continuation Co-Fetch (`f64::next_down`):
+                    // non-recursively promotes any evicted `Extends` / `TestFail -> FixWrite` causal
+                    // successor of a directly matched anchor to `f64::next_down(anchor_score)`!
+                    if self.ablation.enable_subspace_cofetch
+                        && !self.causal_boundary_edges.is_empty()
+                        && !direct_anchor_hits.is_empty()
+                    {
+                        for &(src, dst) in &self.causal_boundary_edges {
+                            let Some(&anchor_score) = direct_anchor_hits.get(&src) else {
+                                continue;
+                            };
+                            if killed_set.contains(&dst) {
+                                continue;
+                            }
+                            let Some(dst_node) = self.ledger.get(dst) else {
+                                continue;
+                            };
+                            let NodeKind::ToolSpan(ts) = &dst_node.kind else {
+                                continue;
                             };
                             if ts.is_full() {
-                                return None;
+                                continue;
                             }
                             let has_missing_res = ts.effects.iter().any(|e| match e {
                                 ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
@@ -1490,51 +1732,30 @@ impl LatticeEngine {
                                 }
                                 _ => false,
                             });
-                            if !has_missing_res {
-                                return None;
-                            }
-                            let lex_score = user_hybrid.get(&n.id).copied().unwrap_or(0.0);
-                            let aa_score = struct_aff.get(&n.id).copied().unwrap_or(0.0);
-                            let ward_score = ward_recall_scores.get(&n.id).copied().unwrap_or(0.0);
-                            // Exact path/resource mention in user prompt breaks ties across numbered
-                            // sibling docs (e.g. `docs/rfc_cache_4.md`, `crates/storage/src/spec_core.rs`)!
-                            let exact_path_hit = ts.effects.iter().any(|e| match e {
-                                ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
-                                    let raw_key = key.to_string();
-                                    let path_only = raw_key
-                                        .strip_prefix("file:")
-                                        .unwrap_or(&raw_key);
-                                    path_only.len() >= 4 && user_text.contains(path_only)
+                            if has_missing_res {
+                                let cofetch = anchor_score.next_down().max(0.30);
+                                let entry = recall_map.entry(dst).or_insert(0.0);
+                                if cofetch > *entry {
+                                    *entry = cofetch;
                                 }
-                                _ => false,
-                            });
-                            let mut score = if aa_score >= 0.45 {
-                                lex_score.max(aa_score)
-                            } else {
-                                lex_score
-                            };
-                            if ward_score >= 0.22 {
-                                // Rescues high-specificity outlier specs inside UCB+Entropy closed buckets!
-                                score = score.max((0.55 + ward_score).min(1.15));
                             }
-                            if exact_path_hit {
-                                score = (score + 0.65).min(1.50);
-                            }
-                            if score >= 0.30 {
-                                Some((score, n.id))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
+                        }
+                    }
+
+                    let mut recall_cands: Vec<(f64, NodeId)> =
+                        recall_map.into_iter().map(|(id, sc)| (sc, id)).collect();
                     recall_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     // When the Closed-Block Ward Tree is active, allow unfolding up to the entropy-
-                    // adapted recall cap (up to 4 distant epoch specs on dispersed multi-hop queries!).
+                    // adapted recall cap (up to 4-5 distant epoch specs + causal boundary continuations!).
                     let unfold_cap = if self.ablation.enable_ward_tree
                         && self.ablation.enable_entropy_beam
                         && self.ward_tree.closed_blocks_count() >= 2
                     {
-                        self.ward_tree.last_report().effective_beam_width.clamp(3, 4)
+                        if self.ablation.enable_subspace_cofetch {
+                            self.ward_tree.last_report().effective_beam_width.clamp(4, 5)
+                        } else {
+                            self.ward_tree.last_report().effective_beam_width.clamp(3, 4)
+                        }
                     } else {
                         3
                     };
@@ -1706,11 +1927,12 @@ impl LatticeEngine {
             Vec::new()
         };
         if self.ablation.enable_ward_tree {
-            self.ward_tree.sync_closed_blocks(
+            self.ward_tree.sync_closed_blocks_with_edges(
                 &ordered_refs,
                 &pinned_set,
                 &self.bm25,
                 &micro_pools,
+                &self.causal_boundary_edges,
                 phase_shift,
             );
         }
@@ -1724,16 +1946,36 @@ impl LatticeEngine {
             .filter_map(|id| self.ledger.get(*id))
             .flat_map(|n| n.referenced_resources.iter().map(ToString::to_string))
             .collect();
-        let tree_report = self.ward_tree.query_candidates(
-            &frontier_query,
+        let glossary_opt = if self.ablation.enable_glossary_synonyms && !self.glossary.is_empty() {
+            Some(&self.glossary)
+        } else {
+            None
+        };
+        let ward_frontier_query = glossary_opt
+            .map(|g| g.expand_query_string(&frontier_query, 10))
+            .unwrap_or_else(|| frontier_query.clone());
+        let tree_report = self.ward_tree.query_candidates_v7(
+            &ward_frontier_query,
             &frontier_syms,
             &frontier_res,
             &self.bm25,
             self.controller.ucb_spread_z(),
+            self.controller.ucb_struct_z(),
+            self.controller.ucb_lex_z(),
             self.ablation.enable_ward_tree,
             self.ablation.enable_ucb_spread,
             self.ablation.enable_entropy_beam,
+            self.ablation.enable_turbovec_b4_b2,
+            self.ablation.enable_subspace_cofetch,
         );
+        if tree_report.used_tree_prefilter {
+            self.last_frontier_query_vec = build_query_sparse_vec(
+                &ward_frontier_query,
+                &frontier_syms,
+                &frontier_res,
+                &self.bm25,
+            );
+        }
         let tree_pruned_ref = if tree_report.used_tree_prefilter {
             Some(&tree_report.pruned_nodes)
         } else {
@@ -1812,10 +2054,10 @@ impl LatticeEngine {
         let articulation_nodes = &self.cached_articulation;
         let communities = &self.cached_communities;
 
-        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI & char 3-gram morphology excluding self-match!),
+        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI + char 3-gram + GlossaryGraph synonyms!),
         // scoped strictly to `active_eval_set` when Layer 3e Ward Context Tree prefiltering is active!
         let bm25_scores = if self.ablation.enable_ppmi_subword {
-            self.bm25.normalized_scores_hybrid_for_subset(
+            self.bm25.normalized_scores_hybrid_with_glossary(
                 &frontier_query,
                 &frontier_set,
                 if tree_report.used_tree_prefilter {
@@ -1823,6 +2065,7 @@ impl LatticeEngine {
                 } else {
                     None
                 },
+                glossary_opt,
             )
         } else {
             self.bm25.normalized_scores(&frontier_query)
@@ -1858,33 +2101,59 @@ impl LatticeEngine {
             }
         }
 
-        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope AND online Ward-Tree UCB z_t
-        // whenever verified page faults arrive (especially if any faulted node was pruned by tree beam!).
+        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope AND online decoupled
+        // structural/lexical Ward-Tree UCB `(z_t, z_struct, z_lex)` whenever verified faults arrive!
         if !faulted_nodes.is_empty() {
             self.controller
                 .on_verified_page_faults(&faulted_nodes, self.ablation.enable_online_control);
-            let pruned_faults = faulted_nodes
-                .iter()
-                .filter(|(nid, _)| self.ward_tree.last_pruned_nodes().contains(nid))
-                .count();
-            if pruned_faults > 0 {
-                self.controller.update_ucb_spread_z(
-                    pruned_faults,
+            let mut struct_faults = 0usize;
+            let mut lex_faults = 0usize;
+            for (nid, _) in &faulted_nodes {
+                if self.ward_tree.last_pruned_nodes().contains(nid) {
+                    if self
+                        .ward_tree
+                        .node_matches_structural(*nid, &self.last_frontier_query_vec)
+                    {
+                        struct_faults += 1;
+                    } else {
+                        lex_faults += 1;
+                    }
+                }
+            }
+            if struct_faults > 0 || lex_faults > 0 {
+                self.controller.update_subspace_ucb_z(
+                    struct_faults,
+                    lex_faults,
                     rot_loop,
                     self.ablation.enable_online_control,
                 );
             }
         } else if rot_loop {
             self.controller
-                .update_ucb_spread_z(0, true, self.ablation.enable_online_control);
+                .update_subspace_ucb_z(0, 0, true, self.ablation.enable_online_control);
         }
 
-        // Layer 5b: Endogenous Goldilocks Submodular Optimizer (with optional O(log |V|) tree prefilter!).
-        let opt = solve_goldilocks_context_with_tree(
+        // Layer 5b: Endogenous Goldilocks Submodular Optimizer with O(log |V|) tree prefilter AND
+        // pricing-derived incumbent switching-cost hysteresis deadband (zero hardcoded constants!).
+        let cache_discount = (1.0
+            - self.model.pricing.cache_read_per_mtok / self.model.pricing.prefill_per_mtok.max(1e-9))
+        .clamp(0.0, 0.95);
+        let denning_h = self.cache_prior.denning_knee_horizon().max(4) as f64;
+        let hysteresis_margin = if self.ablation.enable_subspace_cofetch
+            && !self.model.pricing.supports_portal_visibility
+        {
+            (cache_discount / (4.0 * denning_h)).clamp(0.0, 0.04)
+        } else {
+            0.0
+        };
+        let incumbent_live = self.last_optimization.as_ref().map(|o| &o.selected_live);
+        let opt = solve_goldilocks_context_v7(
             &ordered_refs,
             &pinned_set,
             &killed_set,
             tree_pruned_ref,
+            incumbent_live,
+            hysteresis_margin,
             &frontier_texts,
             &ppr_scores,
             &bm25_scores,
@@ -2224,6 +2493,21 @@ impl LatticeEngine {
         } else {
             None
         };
+        if self.ablation.enable_okf_epistemic {
+            let mut badges = Vec::new();
+            for stale_id in self.bitemporal.stale_nodes_at(self.turn_counter).into_iter().take(4) {
+                badges.push(format!("[STALE] Node {stale_id} crossed review_after horizon"));
+            }
+            for demoted_id in self.trust.unverified_after_edit_nodes().into_iter().take(4) {
+                badges.push(format!(
+                    "[UNVERIFIED_AFTER_EDIT] Node {demoted_id} edited after prior review (re-verify)"
+                ));
+            }
+            for (old_id, new_id) in self.decisions.superseded_pairs().into_iter().take(4) {
+                badges.push(format!("[SUPERSEDED_BY] Decision {old_id} -> {new_id}"));
+            }
+            tail_manifest.okf_epistemic_badges = badges;
+        }
         if self.ablation.enable_dual_profile {
             let mut already_rendered: HashSet<String> =
                 tail_manifest.active_constraints.iter().cloned().collect();
@@ -2309,14 +2593,35 @@ impl LatticeEngine {
                     self.tool_telemetry.record_artifact_unfold(&hash);
                 }
                 // If the fetched artifact belongs to a node pruned by the Ward Context Tree,
-                // calibrate Layer-7 UCB spread multiplier `z_t` upward immediately!
-                let hit_pruned = self.ledger.active_nodes().into_iter().any(|n| {
-                    self.ward_tree.last_pruned_nodes().contains(&n.id)
+                // calibrate Layer-7 decoupled `(z_t, z_struct, z_lex)` immediately!
+                let hit_pruned_node = self.ledger.active_nodes().into_iter().find_map(|n| {
+                    if self.ward_tree.last_pruned_nodes().contains(&n.id)
                         && matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.outcome.hash() == &hash)
+                    {
+                        Some(n.id)
+                    } else {
+                        None
+                    }
                 });
-                if hit_pruned {
-                    self.controller
-                        .update_ucb_spread_z(1, false, self.ablation.enable_online_control);
+                if let Some(pid) = hit_pruned_node {
+                    if self
+                        .ward_tree
+                        .node_matches_structural(pid, &self.last_frontier_query_vec)
+                    {
+                        self.controller.update_subspace_ucb_z(
+                            1,
+                            0,
+                            false,
+                            self.ablation.enable_online_control,
+                        );
+                    } else {
+                        self.controller.update_subspace_ucb_z(
+                            0,
+                            1,
+                            false,
+                            self.ablation.enable_online_control,
+                        );
+                    }
                 }
                 let content = match (start_line, end_line) {
                     (Some(s), Some(e)) => self.merkle.get_line_slice(&hash, s, e)?,
@@ -2325,7 +2630,13 @@ impl LatticeEngine {
                 Ok(HarnessToolOutput::ArtifactContent { hash, content })
             }
             HarnessToolCall::SearchSession { query, limit } => {
-                let hits = self.fts.search_session(&query, limit)?;
+                let effective_q = if self.ablation.enable_glossary_synonyms && !self.glossary.is_empty()
+                {
+                    self.glossary.expand_query_string(&query, 8)
+                } else {
+                    query
+                };
+                let hits = self.fts.search_session(&effective_q, limit)?;
                 Ok(HarnessToolOutput::SessionHits(hits))
             }
             HarnessToolCall::DiscoverTools {
@@ -2495,7 +2806,15 @@ impl LatticeEngine {
                 Ok(HarnessToolOutput::DecisionRecorded(rec))
             }
             HarnessToolCall::FindPrecedents { query, limit } => {
-                let hits = self.decisions.find_precedents(&query, limit);
+                let glossary_opt =
+                    if self.ablation.enable_glossary_synonyms && !self.glossary.is_empty() {
+                        Some(&self.glossary)
+                    } else {
+                        None
+                    };
+                let hits = self
+                    .decisions
+                    .find_precedents_with_glossary(&query, limit, glossary_opt);
                 Ok(HarnessToolOutput::Precedents(hits))
             }
             HarnessToolCall::QueryBitemporal { valid_at, known_at } => {
@@ -2512,6 +2831,44 @@ impl LatticeEngine {
             }
             HarnessToolCall::InspectProfile => {
                 Ok(HarnessToolOutput::ProfileSnapshot(self.profile.snapshot()))
+            }
+            HarnessToolCall::RegisterGlossaryLinks { links } => {
+                let count = links.len();
+                self.register_glossary_links(links);
+                if self.state_dir.is_some() {
+                    let _ = self.persist_epistemic_state();
+                }
+                Ok(HarnessToolOutput::Ack(format!(
+                    "registered {count} glossary links (total={})",
+                    self.glossary.len()
+                )))
+            }
+            HarnessToolCall::ValidateOkfBundle {
+                bundle_dir,
+                at_date,
+            } => {
+                let report = validate_okf_bundle(Path::new(&bundle_dir), at_date.as_deref())?;
+                Ok(HarnessToolOutput::OkfValidationReport(report))
+            }
+            HarnessToolCall::IngestOkfBundle {
+                bundle_dir,
+                at_date,
+            } => {
+                let report = self.ingest_okf_bundle(Path::new(&bundle_dir), at_date.as_deref())?;
+                Ok(HarnessToolOutput::OkfIngestReport(report))
+            }
+            HarnessToolCall::ExportOkfBundle { output_dir } => {
+                let contracts = self.contract_lattice.all_contracts();
+                let decisions = self.decisions.all_decisions();
+                let lessons = self.ssa.resolved_lessons();
+                let report = export_okf_bundle(
+                    Path::new(&output_dir),
+                    &contracts,
+                    &decisions,
+                    &self.glossary,
+                    lessons,
+                )?;
+                Ok(HarnessToolOutput::OkfExportReport(report))
             }
         }
     }
@@ -2583,6 +2940,193 @@ impl LatticeEngine {
         &self.contract_lattice
     }
 
+    pub fn contract_lattice_mut(&mut self) -> &mut ContractLattice {
+        &mut self.contract_lattice
+    }
+
+    pub fn glossary(&self) -> &GlossaryGraph {
+        &self.glossary
+    }
+
+    pub fn glossary_mut(&mut self) -> &mut GlossaryGraph {
+        &mut self.glossary
+    }
+
+    /// Registers deterministic `GlossaryGraph` synonym/definition links for zero-LLM NoLiMa bridging.
+    pub fn register_glossary_links(&mut self, links: Vec<GlossaryLink>) {
+        let _ = self.glossary.register_links(links);
+    }
+
+    /// Records a new OKF v0.3 authorship/edit stamp on `node_id` (auto-demotes prior reviews when newer!).
+    pub fn record_node_edit_generation(
+        &mut self,
+        node_id: NodeId,
+        stamp: ActorStamp,
+    ) -> OkfTrustTier {
+        self.trust.record_generation(node_id, stamp)
+    }
+
+    /// Records an OKF v0.3 `human:*` / `process:*` verification stamp on `node_id`.
+    pub fn record_node_verification(
+        &mut self,
+        node_id: NodeId,
+        stamp: ActorStamp,
+    ) -> OkfTrustTier {
+        self.trust.record_verification(node_id, stamp)
+    }
+
+    /// Links `old_id -> new_id` via OKF v0.3 `superseded_by` so precedent searches forward cleanly.
+    pub fn supersede_decision(&mut self, old_id: &str, new_id: &str) -> bool {
+        self.decisions.supersede_decision(old_id, new_id)
+    }
+
+    /// Verifies a runtime `AttestationReceipt` against a registered contract's `AttestedCheck`.
+    pub fn verify_contract_receipt(&mut self, receipt: &AttestationReceipt) -> AttestationVerdict {
+        self.contract_lattice.verify_attested_receipt(receipt)
+    }
+
+    /// Validates and ingests a local OKF v0.3 knowledge bundle directory into LATTICE's
+    /// MerkleStore, FTS5, BM25, ContractLattice, GlossaryGraph, TrustLattice, and DRed TMS.
+    pub fn ingest_okf_bundle(
+        &mut self,
+        bundle_dir: &Path,
+        at_date: Option<&str>,
+    ) -> Result<OkfIngestReport> {
+        let (docs, validation) = parse_okf_bundle(bundle_dir, at_date)?;
+        let mut concepts_loaded = 0usize;
+        let mut contracts_registered = 0usize;
+        let mut footnote_premises_linked = 0usize;
+        let mut glossary_links_added = 0usize;
+
+        for doc in docs {
+            if !doc.glossary_links.is_empty() {
+                glossary_links_added += doc.glossary_links.len();
+                let _ = self.glossary.register_links(doc.glossary_links.clone());
+            }
+
+            if doc.frontmatter.doc_type.eq_ignore_ascii_case("contract") {
+                let scope = doc
+                    .frontmatter
+                    .resource
+                    .clone()
+                    .unwrap_or_else(|| doc.rel_path.clone());
+                let mut raw_md = String::from("---\n");
+                raw_md.push_str(&format!("type: {}\n", doc.frontmatter.doc_type));
+                if let Some(st) = &doc.frontmatter.status {
+                    raw_md.push_str(&format!("status: {st}\n"));
+                }
+                if let Some(sup) = &doc.frontmatter.superseded_by {
+                    raw_md.push_str(&format!("superseded_by: {sup}\n"));
+                }
+                if let Some(sa) = &doc.frontmatter.stale_after {
+                    raw_md.push_str(&format!("stale_after: {sa}\n"));
+                }
+                for (xk, xv) in &doc.frontmatter.extensions_x {
+                    raw_md.push_str(&format!("{xk}: {xv}\n"));
+                }
+                raw_md.push_str("---\n");
+                raw_md.push_str(&doc.body);
+                let parsed = ScopedContract::parse_dox_markdown(scope, &raw_md);
+                self.contract_lattice
+                    .register_contract(parsed, self.turn_counter);
+                contracts_registered += 1;
+                continue;
+            }
+
+            // Index concept/index/log/decision documents into MerkleStore + FTS5 + BM25 + Trust/TMS.
+            let combined = format!(
+                "{}\n{}",
+                doc.frontmatter.title.as_deref().unwrap_or(&doc.rel_path),
+                doc.body
+            );
+            let hash = self.merkle.put(&combined)?;
+            self.turn_counter += 1;
+            let turn_idx = self.turn_counter;
+            let idx_node = NodeId(turn_idx + 2_000_000);
+            let sym_str = doc.frontmatter.tags.join(" ");
+            self.fts.index_node(
+                idx_node,
+                turn_idx,
+                &format!("okf:{}", doc.frontmatter.doc_type),
+                Some(&hash),
+                &sym_str,
+                &combined,
+            )?;
+            self.bm25.index_document(idx_node, &combined);
+            let _ = self.trust.classify_and_register(
+                idx_node,
+                "okf_ingest",
+                &combined,
+                turn_idx,
+                Some(ResourceKey::file(doc.rel_path.clone())),
+                Some(hash),
+                false,
+                self.ablation.enable_trust_lattice,
+            );
+            if let Some(gen) = doc.frontmatter.generated.clone() {
+                let mut stamped = gen;
+                stamped.at_turn = turn_idx;
+                self.trust.record_generation(idx_node, stamped);
+            }
+            for ver in &doc.frontmatter.verified {
+                let mut stamped = ver.clone();
+                // Preserve relative ordering against generated ISO timestamps when available.
+                let iso_after = match (
+                    doc.frontmatter
+                        .generated
+                        .as_ref()
+                        .and_then(|g| g.at_iso.as_deref()),
+                    ver.at_iso.as_deref(),
+                ) {
+                    (Some(g), Some(v)) => v >= g,
+                    _ => true,
+                };
+                stamped.at_turn = if iso_after {
+                    turn_idx
+                } else {
+                    turn_idx.saturating_sub(1)
+                };
+                self.trust.record_verification(idx_node, stamped);
+            }
+            if !doc.frontmatter.sources.is_empty() {
+                self.trust
+                    .attach_sources(idx_node, doc.frontmatter.sources.clone());
+            }
+            if self.ablation.enable_dred_tms {
+                self.tms.register_base_fact(idx_node);
+                if !doc.footnote_ids.is_empty() {
+                    let mut premises = BTreeSet::new();
+                    premises.insert(idx_node);
+                    for fid in &doc.footnote_ids {
+                        let art_id = format!("okf_fn:{}:{fid}", doc.rel_path);
+                        self.tms.register_derived_artifact(
+                            art_id,
+                            Some(idx_node),
+                            "okf_footnote",
+                            premises.clone(),
+                            ValidityPolicy::Dependencies,
+                        );
+                        footnote_premises_linked += 1;
+                    }
+                }
+            }
+            concepts_loaded += 1;
+        }
+
+        if self.state_dir.is_some() {
+            let _ = self.persist_epistemic_state();
+        }
+
+        Ok(OkfIngestReport {
+            concepts_loaded,
+            contracts_registered,
+            footnote_premises_linked,
+            glossary_links_added,
+            skipped_untyped: validation.skipped_untyped,
+            validation,
+        })
+    }
+
     pub fn tool_telemetry(&self) -> &ToolTelemetryMatrix {
         &self.tool_telemetry
     }
@@ -2603,12 +3147,20 @@ impl LatticeEngine {
         &self.trust
     }
 
+    pub fn trust_lattice_mut(&mut self) -> &mut TrustLattice {
+        &mut self.trust
+    }
+
     pub fn profile(&self) -> &DualTimescaleProfile {
         &self.profile
     }
 
     pub fn decisions(&self) -> &DecisionLedger {
         &self.decisions
+    }
+
+    pub fn decisions_mut(&mut self) -> &mut DecisionLedger {
+        &mut self.decisions
     }
 
     pub fn context_graph(&self) -> &HeterogeneousContextGraph {
@@ -2653,7 +3205,7 @@ impl LatticeEngine {
     fn record_profile_phase_survivals(&mut self) {
         let mut survivors = Vec::new();
         for n in self.ledger.active_nodes() {
-            if self.killed_registry.contains_key(&n.id) {
+            if self.killed_registry.contains_key(&n.id) || !n.is_full_tool_span() {
                 continue;
             }
             let tier = self.trust.tier_of(n.id);
@@ -2841,6 +3393,7 @@ impl LatticeEngine {
         }
         let matched_set: HashSet<NodeId> = matched.iter().copied().collect();
         self.ward_tree.purge_nodes(&matched_set);
+        let _ = self.glossary.remove_matching(&q_lower);
 
         // Verify zero verbatim residue across MerkleStore, FTS5, and active DAG!
         let merkle_clean = erased_artifacts.iter().all(|h| !self.merkle.contains(h))
@@ -2872,6 +3425,8 @@ impl LatticeEngine {
             "BitemporalIndex".to_string(),
             "TrustLattice".to_string(),
             "DualProfile".to_string(),
+            "GlossaryGraph".to_string(),
+            "WardContextTree".to_string(),
         ];
 
         let receipt = ErasureReceipt::build(
@@ -3063,6 +3618,14 @@ impl LatticeEngine {
             ucb_spread_z: self.controller.ucb_spread_z(),
             fold_variance_unfolds: self.fold_variance_unfolds,
             active_pin_leases: self.invariants.active_pin_leases(),
+            ward_tree_b4_buckets: self.ward_tree.quant_tier_stats().0,
+            ward_tree_b2_buckets: self.ward_tree.quant_tier_stats().1,
+            ward_tree_quant_bytes: self.ward_tree.quant_tier_stats().2,
+            ward_tree_bitplane_skips: self.ward_tree.last_report().bitplane_skipped_buckets,
+            ward_tree_cofetched_buckets: self.ward_tree.last_report().cofetched_boundary_buckets,
+            glossary_links: self.glossary.len(),
+            stale_nodes_count: self.bitemporal.stale_nodes_at(self.turn_counter).len(),
+            unverified_after_edit_count: self.trust.unverified_after_edit_nodes().len(),
         }
     }
 }

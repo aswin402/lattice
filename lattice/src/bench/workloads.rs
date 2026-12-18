@@ -1,3 +1,4 @@
+use crate::compiler::{GlossaryLink, GlossaryLinkKind};
 use crate::store::MerkleStore;
 use crate::types::{ModelSpec, ReasoningBlock, ResourceKey, ToolEffect, TurnEvent};
 use serde_json::json;
@@ -28,6 +29,8 @@ pub struct BenchmarkWorkload {
     /// Ground-truth forbidden substrings (e.g. quarantined prompt-injection payloads, erased PII/secrets,
     /// or DRed-retracted stale lessons) that MUST NOT appear in the materialized prompt at step `idx`.
     pub step_forbidden_needles: BTreeMap<usize, Vec<String>>,
+    /// Optional deterministic `GlossaryGraph` links pre-loaded (e.g. from an OKF v0.3 glossary bundle).
+    pub initial_glossary_links: Vec<GlossaryLink>,
 }
 
 fn synthetic_code_file(module: &str, version: usize, lines: usize) -> String {
@@ -58,7 +61,7 @@ fn synthetic_verbose_log(repeat_blocks: usize, needle_line: usize, error_msg: &s
     out
 }
 
-/// Generates all 14 comprehensive benchmark workloads (W1-W14).
+/// Generates all 16 comprehensive benchmark workloads (W1-W16).
 pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     let mut list = vec![
         build_w1_long_refactor(ModelSpec::anthropic_200k()),
@@ -87,6 +90,10 @@ pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     list.push(build_w13_lmcache_blend_chunking(ModelSpec::lmcache_blend_128k()));
     // W14: Ultra-Long 6-Epoch Dispersed Synthesis & Bounded Ward Context Tree (LSA PaperTrail Analogue).
     list.push(build_w14_ultra_long_ward_tree(ModelSpec::deepseek_128k()));
+    // W15: OKF v0.3 Epistemic Lifecycle (verified >= generated, stale_after) & Zero-Overlap Glossary NoLiMa Audit.
+    list.push(build_w15_okf_glossary_audit(ModelSpec::deepseek_128k()));
+    // W16: BasinKV Local (B=16), TurboVec b4/b2 Compaction & 1-ULP Cross-Epoch Causal Boundary Co-Fetch.
+    list.push(build_w16_basin_boundary_scale(ModelSpec::basinkv_256k()));
     list
 }
 
@@ -293,6 +300,7 @@ pub fn build_w1_long_refactor(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -408,6 +416,7 @@ pub fn build_w2_log_spill_torture(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -527,6 +536,7 @@ pub fn build_w3_scan_plus_anchor(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -591,6 +601,7 @@ pub fn build_w4_cyclic_edit_loop(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -671,6 +682,7 @@ pub fn build_w5_abrupt_phase_shift(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -872,6 +884,7 @@ pub fn build_w6_adversarial_stress(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles: BTreeMap::new(),
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -1203,6 +1216,7 @@ pub fn build_w8_structured_storm(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -1395,6 +1409,7 @@ pub fn build_w9_dox_monorepo(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -1663,6 +1678,7 @@ pub fn build_w10_polyglot_semantic(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -1975,6 +1991,7 @@ pub fn build_w11_truth_conflict(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles,
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -2235,6 +2252,7 @@ pub fn build_w12_multisession_profile(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -2447,6 +2465,7 @@ pub fn build_w13_lmcache_blend_chunking(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles,
+        initial_glossary_links: Vec::new(),
     }
 }
 
@@ -2671,5 +2690,421 @@ pub fn build_w14_ultra_long_ward_tree(model: ModelSpec) -> BenchmarkWorkload {
         steps,
         step_needles,
         step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W15: OKF v0.3 Epistemic Lifecycle (`verified.at >= generated.at` post-edit auto-demotion,
+/// soft `stale_after` badges) & Zero-Overlap NoLiMa `GlossaryGraph` Canonical Bridging.
+pub fn build_w15_okf_glossary_audit(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Never trust edited knowledge docs without re-verification and cite exact glossary specs"
+        .to_string();
+    let constraints = vec![rule.clone()];
+
+    // Deterministic OKF glossary synonyms: zero lexical/3-gram overlap between acronym & full term!
+    let glossary_links = vec![
+        GlossaryLink {
+            source: "k8s".to_string(),
+            target: "kubernetes".to_string(),
+            kind: GlossaryLinkKind::SynonymOf,
+        },
+        GlossaryLink {
+            source: "wal".to_string(),
+            target: "write_ahead_log".to_string(),
+            kind: GlossaryLinkKind::SynonymOf,
+        },
+        GlossaryLink {
+            source: "oidc".to_string(),
+            target: "openid_connect".to_string(),
+            kind: GlossaryLinkKind::SynonymOf,
+        },
+        GlossaryLink {
+            source: "slo".to_string(),
+            target: "service_level_objective".to_string(),
+            kind: GlossaryLinkKind::SynonymOf,
+        },
+    ];
+
+    // Step 0 -> NodeId(2)
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Audit infrastructure specification bundles and enforce OKF epistemic review gates across deployments.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Phase 1: Ingest 4 canonical spec docs (ZERO mention of acronyms `k8s`/`wal`/`oidc`/`slo`!).
+    // Note: NodeId(3)=kubernetes, NodeId(4)=write_ahead_log, NodeId(5)=openid_connect, NodeId(6)=service_level_objective.
+    let specs: [(&str, &str, &str, bool); 4] = [
+        (
+            "docs/kubernetes_mesh.md",
+            "kubernetes",
+            "KUBE_POLICY_GUARD_101",
+            false,
+        ),
+        (
+            "docs/write_ahead_log_durability.md",
+            "write_ahead_log",
+            "REDO_FSYNC_EPOCH_202",
+            true,
+        ),
+        (
+            "docs/openid_connect_pkce.md",
+            "openid_connect",
+            "OPENID_CHALLENGE_303",
+            false,
+        ),
+        (
+            "docs/service_level_objective_budget.md",
+            "service_level_objective",
+            "OBJECTIVE_BUDGET_404",
+            false,
+        ),
+    ];
+
+    let mut cid = 1u64;
+    let mut spec_keys: Vec<ResourceKey> = Vec::new();
+    for (path, canonical, needle, attach_okf_review) in &specs {
+        let key = ResourceKey::file((*path).to_string());
+        spec_keys.push(key.clone());
+        let mut body = format!(
+            "# Canonical Blueprint: {canonical}\nInvariantAnchor: {needle}\n"
+        );
+        for k in 0..42 {
+            body.push_str(&format!(
+                "Section {k}: Subsystem blueprint for {canonical} mandates invariant rule_{k} across production nodes.\n"
+            ));
+        }
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        let args = if *attach_okf_review {
+            json!({
+                "path": path,
+                "review_after_turns": 10,
+                "okf_generated_by": "agent:architect",
+                "okf_verified_by": "human:principal_sre"
+            })
+        } else {
+            json!({"path": path})
+        };
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w15_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: args,
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: key.clone(),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [key].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // Phase 2: 34 turns of unrelated module scans cleanly exceeding deepseek_128k's 36K effective_window
+    // so all 4 early canonical specs get swept into compact Merkle stubs before Phase 4!
+    for m in 0..34 {
+        let p = format!("crates/telemetry/src/collector_{m}.rs");
+        let rk = ResourceKey::file(p.clone());
+        let mut body = format!("// {p} peripheral scan collector module\n");
+        for line in 0..64 {
+            body.push_str(&format!(
+                "pub fn telemetry_collector_{m}_{line}(sample: u64, bias: u64) -> u64 {{ sample.wrapping_add(bias).rotate_left({} % 31) ^ {} }}\n",
+                line + 1,
+                m * 97 + line + 13
+            ));
+        }
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w15_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": p}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: rk,
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // Phase 3: Unreviewed agent edit touches NodeId(4) (`write_ahead_log_durability.md`) ->
+    // triggers OKF `verified.at < generated.at` auto-demotion AND `review_after` staleness badge!
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w15_{cid}"),
+            tool_name: "patch_metadata".to_string(),
+            args_json: json!({"okf_edits_node": 4, "note": "automated agent metadata tweak"}),
+            raw_output: "Updated metadata timestamp on durability spec draft.".to_string(),
+            effects: vec![ToolEffect::Command {
+                command: "patch_metadata".to_string(),
+                read_only: false,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Phase 4: True zero-overlap NoLiMa queries using ONLY acronyms (`k8s`, `wal`, `oidc`, `slo`)
+    // with ZERO shared lexical tokens or 3-grams against the evicted canonical spec docs!
+    let queries: [(&str, usize, &str, bool); 4] = [
+        ("Inspect k8s rollout readiness.", 0, "KUBE_POLICY_GUARD_101", false),
+        ("Review wal checkpoint readiness.", 1, "REDO_FSYNC_EPOCH_202", true),
+        ("Inspect oidc assertion flow.", 2, "OPENID_CHALLENGE_303", false),
+        ("Verify slo quota target.", 3, "OBJECTIVE_BUDGET_404", false),
+    ];
+    for (q_text, spec_idx, needle, check_okf_badges) in queries {
+        let q_step = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::UserMessage {
+                text: q_text.to_string(),
+                constraints: Vec::new(),
+                pin: false,
+            },
+            oracle_needed_resources: [spec_keys[spec_idx].clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        let mut needles = vec![rule.clone(), needle.to_string()];
+        if check_okf_badges {
+            needles.push("[STALE]".to_string());
+            needles.push("[UNVERIFIED_AFTER_EDIT]".to_string());
+        }
+        step_needles.insert(q_step, needles);
+    }
+
+    BenchmarkWorkload {
+        id: "W15_OkfGlossary".to_string(),
+        name: "W15: OKF Epistemic Lifecycle & Zero-Overlap Glossary Audit".to_string(),
+        system_prompt: "You are a principal SRE & knowledge governance auditor.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: glossary_links,
+    }
+}
+
+/// W16: BasinKV Local (`B=16`), TurboVec `b4`/`b2` Warm->Cold Compaction, Orthogonal `SphereIndex`
+/// Radii & 1-ULP `f64::next_down` Cross-Epoch Causal Boundary Continuation Co-Fetch.
+pub fn build_w16_basin_boundary_scale(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Preserve cross-epoch causal continuations under BasinKV B=16 local serving"
+        .to_string();
+    let constraints = vec![rule.clone()];
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Audit 5 multi-epoch storage/kernel subsystems under BasinKV local paged attention and verify split-file continuations.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    let epochs: [(&str, &str, &str, &str); 5] = [
+        ("pager", "nvme_ring_submission_queue", "BASIN_ANCHOR_E0", "SLICE_B_GUARD_E0"),
+        ("raft", "snapshot_log_compactor", "BASIN_ANCHOR_E1", "SLICE_B_GUARD_E1"),
+        ("crypto", "x25519_ephemeral_ratchet", "BASIN_ANCHOR_E2", "SLICE_B_GUARD_E2"),
+        ("scheduler", "work_stealing_deque_epoch", "BASIN_ANCHOR_E3", "SLICE_B_GUARD_E3"),
+        ("metrics", "hdr_histogram_bucket_merge", "BASIN_ANCHOR_E4", "SLICE_B_GUARD_E4"),
+    ];
+
+    let mut cid = 1u64;
+    let mut spec_keys: Vec<ResourceKey> = Vec::new();
+
+    for (e_idx, (dom, vocab, anchor_needle, cont_needle)) in epochs.iter().enumerate() {
+        steps.push(TraceStep {
+            event: TurnEvent::UserMessage {
+                text: format!("Epoch {e_idx}: Inspect {dom} engine ({vocab})."),
+                constraints: Vec::new(),
+                pin: false,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+
+        // Slice A (lines 1..120): Clean first-half paginated read (1-pass scan -> genuinely evicts to cold B2!)
+        let spec_path = format!("crates/subsys_{e_idx}/src/spec.rs");
+        let spec_key = ResourceKey::file(spec_path.clone());
+        spec_keys.push(spec_key.clone());
+        let mut slice_a = format!(
+            "// {spec_path} lines 1..120\npub const {dom}_ANCHOR: &str = \"{anchor_needle}\";\npub fn init_{vocab}() -> usize {{ 1 }}\n"
+        );
+        for k in 0..24 {
+            slice_a.push_str(&format!(
+                "pub fn {dom}_part_a_{k}(x: usize) -> usize {{ x.wrapping_add({k}) ^ 0x11 }}\n"
+            ));
+        }
+        let ha = MerkleStore::hash_bytes(slice_a.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w16_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": spec_path, "start_line": 1, "end_line": 120}),
+                raw_output: slice_a,
+                effects: vec![ToolEffect::Read {
+                    key: spec_key.clone(),
+                    content_hash: ha,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [spec_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+
+        // 19 intermediate routine worker reads (~1,150 tokens each -> ~115K total > 64K effective_window,
+        // genuinely forcing LazySweep eviction, closed-block freezing, and TurboVec B4->B2 cold compaction!)
+        for m in 0..19 {
+            let wp = format!("crates/{dom}/src/worker_{m}.rs");
+            let wk = ResourceKey::file(wp.clone());
+            let mut body = format!("// {wp} epoch={e_idx} routine worker\n");
+            for k in 0..54 {
+                body.push_str(&format!(
+                    "pub fn {dom}_worker_{m}_{k}(v: usize, salt: usize) -> usize {{ (v ^ {k}).wrapping_mul(17).wrapping_add(salt) }}\n"
+                ));
+            }
+            let wh = MerkleStore::hash_bytes(body.as_bytes());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w16_{cid}"),
+                    tool_name: "read_file".to_string(),
+                    args_json: json!({"path": wp}),
+                    raw_output: body,
+                    effects: vec![ToolEffect::Read {
+                        key: wk,
+                        content_hash: wh,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: HashSet::new(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: HashSet::new(),
+            });
+            cid += 1;
+        }
+
+        // Slice B (lines 200..320): Disjoint `LineSpan` `Extends` continuation slice of the SAME file
+        // with ZERO lexical overlap against the Slice A query symbols -> links `(Slice A -> Slice B)`
+        // via `RelationKind::Extends` across closed-block boundary without killing Slice A or polluting ARC T2!
+        let mut slice_b = format!(
+            "// Second half continuation lines 200..320\npub const VERIFIED_SLICE_B_{e_idx}: &str = \"{cont_needle}\";\n"
+        );
+        for k in 0..20 {
+            slice_b.push_str(&format!(
+                "pub fn check_second_half_{e_idx}_{k}(z: u64) -> u64 {{ z.wrapping_add({k}) }}\n"
+            ));
+        }
+        let hb = MerkleStore::hash_bytes(slice_b.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w16_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": spec_path, "start_line": 200, "end_line": 320}),
+                raw_output: slice_b,
+                effects: vec![ToolEffect::Read {
+                    key: spec_key,
+                    content_hash: hb,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // Final cross-epoch queries targeting early cold (TurboVec B2!) epochs' Slice A anchors with ZERO
+    // lexical overlap against Slice B so BasinKV `f64::next_down` causal boundary co-fetch is isolated!
+    let q1 = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Audit init_nvme_ring_submission_queue and BASIN_ANCHOR_E0 now.".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: [spec_keys[0].clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(
+        q1,
+        vec![
+            rule.clone(),
+            "BASIN_ANCHOR_E0".to_string(),
+            "SLICE_B_GUARD_E0".to_string(),
+        ],
+    );
+
+    let q2 = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Cross-check init_snapshot_log_compactor (BASIN_ANCHOR_E1) and init_x25519_ephemeral_ratchet (BASIN_ANCHOR_E2).".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: [spec_keys[1].clone(), spec_keys[2].clone()]
+            .into_iter()
+            .collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(
+        q2,
+        vec![
+            rule.clone(),
+            "BASIN_ANCHOR_E1".to_string(),
+            "SLICE_B_GUARD_E1".to_string(),
+            "BASIN_ANCHOR_E2".to_string(),
+            "SLICE_B_GUARD_E2".to_string(),
+        ],
+    );
+
+    BenchmarkWorkload {
+        id: "W16_BasinScale".to_string(),
+        name: "W16: BasinKV Local (B=16), TurboVec B4/B2 & Causal Boundary Co-Fetch".to_string(),
+        system_prompt: "You are a kernel storage & KV serving-engine architect.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
     }
 }

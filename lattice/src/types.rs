@@ -510,6 +510,8 @@ pub enum ProviderKind {
     LmCachePrefix,
     /// LMCache CacheBlend non-prefix segment reuse with HKVD selective recomputation fraction r.
     LmCacheBlend,
+    /// BasinKV bounded-VRAM local/RAM/NVMe sparse KV serving (`OKVP1`/`OKVS1`, 16-token blocks).
+    BasinKVLocal,
     Generic,
 }
 
@@ -662,6 +664,23 @@ impl ProviderPricing {
         }
     }
 
+    /// BasinKV bounded-VRAM local serving (`llama.cpp` / SGLang / vLLM Mode-1/2, 16-token OKVP1/OKVS1 blocks).
+    pub fn basinkv_local() -> Self {
+        Self {
+            prefill_per_mtok: 0.40,
+            cache_write_per_mtok: 0.40,
+            cache_read_per_mtok: 0.032,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 16,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 7200,
+        }
+    }
+
     /// Cost per single token for prefill, cache write, and cache read.
     pub fn c_prefill(&self) -> f64 {
         self.prefill_per_mtok / 1_000_000.0
@@ -777,6 +796,18 @@ impl ModelSpec {
             max_output_tokens: 8_192,
             effective_window: 24_576,
             pricing: ProviderPricing::lmcache_blend(),
+        }
+    }
+
+    /// BasinKV bounded-VRAM 256K local serving profile (`OKVP1`/`OKVS1` 16-token blocks).
+    pub fn basinkv_256k() -> Self {
+        Self {
+            model_id: "basinkv-local-256k".to_string(),
+            provider: ProviderKind::BasinKVLocal,
+            nominal_window: 256_000,
+            max_output_tokens: 8_192,
+            effective_window: 32_768,
+            pricing: ProviderPricing::basinkv_local(),
         }
     }
 
@@ -901,6 +932,14 @@ pub struct AblationConfig {
     pub enable_entropy_beam: bool,
     /// v0.0.6 Layer 3c/6b (N-LSA): Within-fold dispersion sigma^2(C), query-conditioned error R_unfold & SESE/PDG causal micro-pools.
     pub enable_fold_variance: bool,
+    /// v0.0.7 Layer 3e (TurboVec/TurboQuant): Interned TermId(u32) CSR + b4/b2 bit-plane sketches + zero-FN [u64;4] signatures + Beta spherical floor.
+    pub enable_turbovec_b4_b2: bool,
+    /// v0.0.7 Layer 3e/5b (BasinKV): Orthogonal structural/lexical SphereIndex radii + zero-param f64::next_down causal boundary co-fetch + incumbent hysteresis.
+    pub enable_subspace_cofetch: bool,
+    /// v0.0.7 Layer 1d/4b (Knowledge Catalog EntryLink): Deterministic union-find SynonymOf glossary canonicalization across BM25/FTS5/WardTree/DecisionLedger.
+    pub enable_glossary_synonyms: bool,
+    /// v0.0.7 Layer 2b/2c/1d (OKF v0.3): Monotone `verified >= generated` auto-demotion, `superseded_by` chains, soft `stale_after` warnings, `AttestedCheck` & `[^id]` footnote DRed grounding.
+    pub enable_okf_epistemic: bool,
 }
 
 impl Default for AblationConfig {
@@ -931,12 +970,16 @@ impl Default for AblationConfig {
             enable_ucb_spread: true,
             enable_entropy_beam: true,
             enable_fold_variance: true,
+            enable_turbovec_b4_b2: true,
+            enable_subspace_cofetch: true,
+            enable_glossary_synonyms: true,
+            enable_okf_epistemic: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.6 layers disabled).
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.7 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -953,11 +996,15 @@ impl AblationConfig {
             enable_ucb_spread: false,
             enable_entropy_beam: false,
             enable_fold_variance: false,
+            enable_turbovec_b4_b2: false,
+            enable_subspace_cofetch: false,
+            enable_glossary_synonyms: false,
+            enable_okf_epistemic: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.6 layers disabled).
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.7 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
@@ -970,11 +1017,15 @@ impl AblationConfig {
             enable_ucb_spread: false,
             enable_entropy_beam: false,
             enable_fold_variance: false,
+            enable_turbovec_b4_b2: false,
+            enable_subspace_cofetch: false,
+            enable_glossary_synonyms: false,
+            enable_okf_epistemic: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.6 layers disabled).
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.7 layers disabled).
     pub fn v0_0_3_reference() -> Self {
         Self {
             enable_dred_tms: false,
@@ -986,11 +1037,15 @@ impl AblationConfig {
             enable_ucb_spread: false,
             enable_entropy_beam: false,
             enable_fold_variance: false,
+            enable_turbovec_b4_b2: false,
+            enable_subspace_cofetch: false,
+            enable_glossary_synonyms: false,
+            enable_okf_epistemic: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6 LMCache/LSA layers disabled).
+    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.7 layers disabled).
     pub fn v0_0_5_reference() -> Self {
         Self {
             enable_chunk_alignment: false,
@@ -998,6 +1053,21 @@ impl AblationConfig {
             enable_ucb_spread: false,
             enable_entropy_beam: false,
             enable_fold_variance: false,
+            enable_turbovec_b4_b2: false,
+            enable_subspace_cofetch: false,
+            enable_glossary_synonyms: false,
+            enable_okf_epistemic: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7 BasinKV/TurboVec/OKF layers disabled).
+    pub fn v0_0_6_reference() -> Self {
+        Self {
+            enable_turbovec_b4_b2: false,
+            enable_subspace_cofetch: false,
+            enable_glossary_synonyms: false,
+            enable_okf_epistemic: false,
             ..Self::default()
         }
     }

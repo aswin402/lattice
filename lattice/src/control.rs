@@ -58,6 +58,10 @@ pub struct OnlineController {
     /// v0.0.6 (LSA UCB spread sketch): online-calibrated spread multiplier z_t for anisotropic
     /// bucket scoring `c_b · q + z_t * ||S_b^T q||_2` (zero hardcoded z!).
     ucb_spread_z: f64,
+    /// v0.0.7 (BasinKV SphereIndex geometry): decoupled online-calibrated orthogonal subspace
+    /// radius weights `(z_struct, z_lex)` so noisy lexical prose never masks sharp symbol/resource needles!
+    ucb_struct_z: f64,
+    ucb_lex_z: f64,
 }
 
 impl OnlineController {
@@ -75,6 +79,8 @@ impl OnlineController {
             total_cache_read_tokens: 0,
             history: Vec::new(),
             ucb_spread_z: 1.0,
+            ucb_struct_z: 0.35,
+            ucb_lex_z: 0.12,
         }
     }
 
@@ -82,23 +88,55 @@ impl OnlineController {
         self.ucb_spread_z
     }
 
-    /// Online closed-loop calibration of the Ward Context Tree UCB spread multiplier `z_t`:
-    /// expands `z_t` immediately whenever a verified SSA page fault or cold `FetchArtifact` hits
-    /// a node pruned by hierarchical beam descent, and decays gently on rot loops.
+    pub fn ucb_struct_z(&self) -> f64 {
+        self.ucb_struct_z
+    }
+
+    pub fn ucb_lex_z(&self) -> f64 {
+        self.ucb_lex_z
+    }
+
+    /// Online closed-loop calibration of the Ward Context Tree UCB spread multiplier `z_t` and
+    /// decoupled orthogonal subspace radii `(z_struct, z_lex)`:
+    /// expands immediately on pruned-bucket faults and decays gently on rot loops.
     pub fn update_ucb_spread_z(
         &mut self,
         pruned_bucket_faults: usize,
         rot_loop_detected: bool,
         enable_online_control: bool,
     ) {
+        self.update_subspace_ucb_z(pruned_bucket_faults, pruned_bucket_faults, rot_loop_detected, enable_online_control);
+    }
+
+    /// Attribute pruned-bucket faults separately to Structural (`sym:/res:/err:`) vs Lexical matches.
+    pub fn update_subspace_ucb_z(
+        &mut self,
+        struct_faults: usize,
+        lex_faults: usize,
+        rot_loop_detected: bool,
+        enable_online_control: bool,
+    ) {
         if !enable_online_control {
             return;
         }
-        if pruned_bucket_faults > 0 {
-            let boost = (0.28 * pruned_bucket_faults as f64).clamp(0.0, 0.80).exp();
+        let total = struct_faults.max(lex_faults);
+        if total > 0 {
+            let boost = (0.28 * total as f64).clamp(0.0, 0.80).exp();
             self.ucb_spread_z = (self.ucb_spread_z * boost).clamp(0.25, 3.5);
         } else if rot_loop_detected {
             self.ucb_spread_z = (self.ucb_spread_z * 0.90).clamp(0.25, 3.5);
+        }
+        if struct_faults > 0 {
+            let b = (0.24 * struct_faults as f64).clamp(0.0, 0.60).exp();
+            self.ucb_struct_z = (self.ucb_struct_z * b).clamp(0.10, 1.0);
+        } else if rot_loop_detected {
+            self.ucb_struct_z = (self.ucb_struct_z * 0.92).clamp(0.10, 1.0);
+        }
+        if lex_faults > 0 {
+            let b = (0.18 * lex_faults as f64).clamp(0.0, 0.45).exp();
+            self.ucb_lex_z = (self.ucb_lex_z * b).clamp(0.05, 0.65);
+        } else if rot_loop_detected {
+            self.ucb_lex_z = (self.ucb_lex_z * 0.90).clamp(0.05, 0.65);
         }
     }
 

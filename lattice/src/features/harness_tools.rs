@@ -1,4 +1,6 @@
+use crate::compiler::GlossaryLink;
 use crate::features::erasure::{DecisionRecord, ErasureReceipt};
+use crate::features::okf::{OkfExportReport, OkfIngestReport, OkfValidationReport};
 use crate::features::profile::ProfileSnapshot;
 use crate::features::subagents::{SubagentAccessMode, SubagentBrief, SubagentHandoff};
 use crate::store::{CatalogEntry, SessionSearchHit};
@@ -99,6 +101,26 @@ pub enum HarnessToolCall {
     },
     /// v0.0.4: Inspects dual-timescale Static vs. Dynamic Profile state.
     InspectProfile,
+    /// v0.0.7: Registers deterministic `GlossaryGraph` links (`SynonymOf`, `Defines`, `RelatedTo`)
+    /// for zero-LLM NoLiMa lexical-gap canonicalization.
+    RegisterGlossaryLinks {
+        links: Vec<GlossaryLink>,
+    },
+    /// v0.0.7: Validates and ingests a local OKF v0.3 knowledge bundle (`index.md`, `concepts/`,
+    /// contracts, footnotes, glossary synonyms) with strict symlink containment.
+    IngestOkfBundle {
+        bundle_dir: String,
+        at_date: Option<String>,
+    },
+    /// v0.0.7: Deterministically validates an OKF v0.3 bundle (hard errors vs soft staleness warnings).
+    ValidateOkfBundle {
+        bundle_dir: String,
+        at_date: Option<String>,
+    },
+    /// v0.0.7: Exports LATTICE contracts, decisions, glossary concepts, and lessons into a Git-diffable OKF v0.3 bundle.
+    ExportOkfBundle {
+        output_dir: String,
+    },
 }
 
 /// Typed tool execution results returned to the agent harness.
@@ -118,6 +140,9 @@ pub enum HarnessToolOutput {
     BitemporalSlice(Vec<NodeId>),
     ErasureReceipt(ErasureReceipt),
     ProfileSnapshot(ProfileSnapshot),
+    OkfIngestReport(OkfIngestReport),
+    OkfValidationReport(OkfValidationReport),
+    OkfExportReport(OkfExportReport),
     Ack(String),
 }
 
@@ -176,4 +201,20 @@ pub struct ContextStateSnapshot {
     pub fold_variance_unfolds: u64,
     #[serde(default)]
     pub active_pin_leases: usize,
+    #[serde(default)]
+    pub ward_tree_b4_buckets: usize,
+    #[serde(default)]
+    pub ward_tree_b2_buckets: usize,
+    #[serde(default)]
+    pub ward_tree_quant_bytes: usize,
+    #[serde(default)]
+    pub ward_tree_bitplane_skips: usize,
+    #[serde(default)]
+    pub ward_tree_cofetched_buckets: usize,
+    #[serde(default)]
+    pub glossary_links: usize,
+    #[serde(default)]
+    pub stale_nodes_count: usize,
+    #[serde(default)]
+    pub unverified_after_edit_count: usize,
 }

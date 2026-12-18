@@ -29,6 +29,10 @@ pub struct TailArtifactManifest {
     pub static_profile_block: Option<String>,
     pub dynamic_profile_block: Option<String>,
     pub active_subtask_goal: Option<String>,
+    /// v0.0.7 (OKF v0.3): compact Zone-3 advisory trust/freshness/supersession badges (`[STALE]`,
+    /// `[UNVERIFIED_AFTER_EDIT]`, `[SUPERSEDED_BY]`) with zero Zone-0 KV-cache mutation!
+    #[serde(default)]
+    pub okf_epistemic_badges: Vec<String>,
 }
 
 impl TailArtifactManifest {
@@ -112,6 +116,17 @@ impl TailArtifactManifest {
         }
         if let Some(dp) = &self.dynamic_profile_block {
             lines.push(dp.clone());
+        }
+        if !self.okf_epistemic_badges.is_empty() {
+            lines.push(format!(
+                "EpistemicStatusBadges: {}",
+                self.okf_epistemic_badges
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
         }
         lines.join("\n")
     }

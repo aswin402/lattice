@@ -59,6 +59,69 @@ pub struct SecurityScreeningReport {
     pub matched_signals: Vec<String>,
 }
 
+/// OKF v0.3 typed actor prefix separating human review, automated process verification, and agent edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ActorKind {
+    Human,
+    Process,
+    Agent,
+}
+
+impl ActorKind {
+    pub fn parse_prefixed(raw: &str) -> (Self, String) {
+        let trimmed = raw.trim();
+        if let Some(id) = trimmed.strip_prefix("human:") {
+            (Self::Human, id.trim().to_string())
+        } else if let Some(id) = trimmed.strip_prefix("process:") {
+            (Self::Process, id.trim().to_string())
+        } else if let Some(id) = trimmed.strip_prefix("agent:") {
+            (Self::Agent, id.trim().to_string())
+        } else {
+            (Self::Agent, trimmed.to_string())
+        }
+    }
+
+    pub fn prefix_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Process => "process",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// OKF v0.3 authorship / verification timestamp stamp (`generated` or `verified[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorStamp {
+    pub actor_kind: ActorKind,
+    pub actor_id: String,
+    pub at_turn: u64,
+    #[serde(default)]
+    pub at_iso: Option<String>,
+}
+
+/// OKF v0.3 derived trust tier (evaluates ONLY current verifications where `verified.at >= generated.at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum OkfTrustTier {
+    /// Zero current verifications (or invalidated by a newer edit `generated.at > verified.at`).
+    Unverified = 0,
+    /// At least one current verification, all from automated `process:*` / non-human actors.
+    MachineConfirmed = 1,
+    /// At least one current verification from a `human:*` actor (`verified.at >= generated.at`).
+    HumanReviewed = 2,
+}
+
+/// Structured OKF v0.3 claim-level source provenance reference (`sources[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub id: String,
+    pub resource: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+}
+
 /// Per-node epistemic metadata (never fabricates `1.0` confidence; uses `Option<f64>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrustRecord {
@@ -69,6 +132,49 @@ pub struct TrustRecord {
     pub turn_index: u64,
     pub corroborating_sources: BTreeSet<String>,
     pub screening: SecurityScreeningReport,
+    /// OKF v0.3 authorship stamp (`generated`); any newer edit auto-demotes prior reviews!
+    #[serde(default)]
+    pub generated: Option<ActorStamp>,
+    /// OKF v0.3 confirmation log (`verified[]`); only stamps with `at_turn >= generated.at_turn` are current.
+    #[serde(default)]
+    pub verifications: Vec<ActorStamp>,
+    /// Structured claim-level provenance sources (`sources[]`).
+    #[serde(default)]
+    pub sources: Vec<SourceRef>,
+}
+
+impl TrustRecord {
+    /// Exact OKF v0.3 monotone trust-tier derivation:
+    /// evaluates ONLY current verifications where `v.at_turn >= generated.at_turn` (and `v.at_iso >= generated.at_iso`
+    /// if both ISO-8601 timestamps are present). Any edit bumps `generated`, automatically demoting
+    /// stale human/process reviews until re-verified!
+    pub fn derive_okf_trust_tier(&self) -> OkfTrustTier {
+        let gen_turn = self.generated.as_ref().map_or(0, |g| g.at_turn);
+        let gen_iso = self.generated.as_ref().and_then(|g| g.at_iso.as_deref());
+        let mut best = OkfTrustTier::Unverified;
+        for v in &self.verifications {
+            let turn_ok = v.at_turn >= gen_turn;
+            let iso_ok = match (gen_iso, v.at_iso.as_deref()) {
+                (Some(g), Some(vt)) => vt >= g,
+                _ => true,
+            };
+            if turn_ok && iso_ok {
+                let candidate = match v.actor_kind {
+                    ActorKind::Human => OkfTrustTier::HumanReviewed,
+                    ActorKind::Process | ActorKind::Agent => OkfTrustTier::MachineConfirmed,
+                };
+                if candidate > best {
+                    best = candidate;
+                }
+            }
+        }
+        best
+    }
+
+    /// True if this node previously held a verification that was invalidated by a subsequent edit!
+    pub fn is_unverified_after_edit(&self) -> bool {
+        !self.verifications.is_empty() && self.derive_okf_trust_tier() == OkfTrustTier::Unverified
+    }
 }
 
 /// Outcome of credibility-weighted multi-source conflict resolution on a `ResourceKey`.
@@ -226,6 +332,9 @@ impl TrustLattice {
                 turn_index,
                 corroborating_sources: [source_tool.to_string()].into_iter().collect(),
                 screening: SecurityScreeningReport::default(),
+                generated: None,
+                verifications: Vec::new(),
+                sources: Vec::new(),
             };
             self.records.insert(node_id, rec.clone());
             return (rec, None);
@@ -290,6 +399,27 @@ impl TrustLattice {
             turn_index,
             corroborating_sources: sources,
             screening,
+            generated: Some(ActorStamp {
+                actor_kind: if is_verified_ground {
+                    ActorKind::Process
+                } else {
+                    ActorKind::Agent
+                },
+                actor_id: source_tool.to_string(),
+                at_turn: turn_index,
+                at_iso: None,
+            }),
+            verifications: if is_verified_ground {
+                vec![ActorStamp {
+                    actor_kind: ActorKind::Process,
+                    actor_id: source_tool.to_string(),
+                    at_turn: turn_index,
+                    at_iso: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            sources: Vec::new(),
         };
         self.records.insert(node_id, rec.clone());
 
@@ -368,6 +498,68 @@ impl TrustLattice {
         for claimants in self.resource_claimants.values_mut() {
             claimants.retain(|(cid, _)| *cid != id);
         }
+    }
+
+    /// OKF v0.3 authorship update: records a new generation/edit stamp on `node_id`.
+    /// Automatically demotes effective trust (`derive_okf_trust_tier` -> `Unverified` and
+    /// `TrustTier::Verified -> TrustTier::Unverified` if non-quarantined) whenever `at_turn` exceeds
+    /// all prior verifications!
+    pub fn record_generation(&mut self, node_id: NodeId, stamp: ActorStamp) -> OkfTrustTier {
+        if let Some(rec) = self.records.get_mut(&node_id) {
+            rec.generated = Some(stamp);
+            let derived = rec.derive_okf_trust_tier();
+            if derived == OkfTrustTier::Unverified && rec.tier != TrustTier::Quarantined {
+                rec.tier = TrustTier::Unverified;
+                rec.confidence = None;
+            }
+            derived
+        } else {
+            OkfTrustTier::Unverified
+        }
+    }
+
+    /// OKF v0.3 confirmation update: appends a `Human`/`Process` verification stamp on `node_id`.
+    /// Promotes non-quarantined nodes to `TrustTier::Verified` iff the verification is current
+    /// (`v.at_turn >= generated.at_turn`).
+    pub fn record_verification(&mut self, node_id: NodeId, stamp: ActorStamp) -> OkfTrustTier {
+        if let Some(rec) = self.records.get_mut(&node_id) {
+            rec.verifications.push(stamp);
+            let derived = rec.derive_okf_trust_tier();
+            if derived >= OkfTrustTier::MachineConfirmed && rec.tier != TrustTier::Quarantined {
+                rec.tier = TrustTier::Verified;
+                rec.confidence = Some(if derived == OkfTrustTier::HumanReviewed {
+                    0.99
+                } else {
+                    0.95
+                });
+            }
+            derived
+        } else {
+            OkfTrustTier::Unverified
+        }
+    }
+
+    /// Attaches structured claim-level `SourceRef` provenance entries to a node's `TrustRecord`.
+    pub fn attach_sources(&mut self, node_id: NodeId, sources: Vec<SourceRef>) {
+        if let Some(rec) = self.records.get_mut(&node_id) {
+            rec.sources = sources;
+        }
+    }
+
+    /// Derives the current OKF v0.3 trust tier for `node_id`.
+    pub fn derive_okf_trust_tier(&self, node_id: NodeId) -> OkfTrustTier {
+        self.records
+            .get(&node_id)
+            .map_or(OkfTrustTier::Unverified, TrustRecord::derive_okf_trust_tier)
+    }
+
+    /// Returns all nodes whose prior human/process review was invalidated by a newer edit (`generated > verified`).
+    pub fn unverified_after_edit_nodes(&self) -> Vec<NodeId> {
+        self.records
+            .values()
+            .filter(|r| r.is_unverified_after_edit())
+            .map(|r| r.node_id)
+            .collect()
     }
 
     /// Exports a JSON-safe lossless snapshot for crash-safe disk persistence.

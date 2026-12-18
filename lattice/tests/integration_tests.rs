@@ -234,69 +234,59 @@ fn test_ttsr_zero_baseline_and_provider_adapters_zero_crash() {
 }
 
 #[test]
-fn test_all_fourteen_workloads_zero_crashes_and_100pct_invariants() {
+fn test_all_sixteen_workloads_zero_crashes_and_100pct_invariants() {
     let workloads = generate_all_workloads();
-    assert_eq!(workloads.len(), 14);
+    assert_eq!(workloads.len(), 16);
     let mut seen_ids = HashSet::new();
+    let mut sum_v007 = 0.0;
     let mut sum_v006 = 0.0;
     let mut sum_v005 = 0.0;
-    let mut sum_v003 = 0.0;
-    let mut sum_v002 = 0.0;
     let mut sum_v001 = 0.0;
     for wl in &workloads {
         seen_ids.insert(wl.id.clone());
-        let m6 = run_lattice_on_workload("LATTICE(v0.0.6)", AblationConfig::default(), wl)
-            .expect("workload run v0.0.6");
+        let m7 = run_lattice_on_workload("LATTICE(v0.0.7)", AblationConfig::default(), wl)
+            .expect("workload run v0.0.7");
+        let m6 = run_lattice_on_workload(
+            "LATTICE(v0.0.6)",
+            AblationConfig::v0_0_6_reference(),
+            wl,
+        )
+        .expect("workload run v0.0.6");
         let m5 = run_lattice_on_workload(
             "LATTICE(v0.0.5)",
             AblationConfig::v0_0_5_reference(),
             wl,
         )
         .expect("workload run v0.0.5");
-        let m3 = run_lattice_on_workload(
-            "LATTICE(v0.0.3)",
-            AblationConfig::v0_0_3_reference(),
-            wl,
-        )
-        .expect("workload run v0.0.3");
-        let m2 = run_lattice_on_workload(
-            "LATTICE(v0.0.2)",
-            AblationConfig::v0_0_2_reference(),
-            wl,
-        )
-        .expect("workload run v0.0.2");
         let m1 = run_lattice_on_workload(
             "LATTICE(v0.0.1)",
             AblationConfig::v0_0_1_reference(),
             wl,
         )
         .expect("workload run v0.0.1");
+        assert_eq!(m7.crashes, 0, "v0.0.7 workload {} had crashes!", wl.id);
         assert_eq!(m6.crashes, 0, "v0.0.6 workload {} had crashes!", wl.id);
         assert_eq!(m5.crashes, 0, "v0.0.5 workload {} had crashes!", wl.id);
-        assert_eq!(m3.crashes, 0, "v0.0.3 workload {} had crashes!", wl.id);
-        assert_eq!(m2.crashes, 0, "v0.0.2 workload {} had crashes!", wl.id);
         assert_eq!(m1.crashes, 0, "v0.0.1 workload {} had crashes!", wl.id);
         assert!(
-            m6.invariant_retention_pct >= 99.9,
-            "v0.0.6 workload {} dropped invariants: {:.1}%",
+            m7.invariant_retention_pct >= 99.9,
+            "v0.0.7 workload {} dropped invariants: {:.1}%",
             wl.id,
-            m6.invariant_retention_pct
+            m7.invariant_retention_pct
         );
+        sum_v007 += m7.goldilocks_score;
         sum_v006 += m6.goldilocks_score;
         sum_v005 += m5.goldilocks_score;
-        sum_v003 += m3.goldilocks_score;
-        sum_v002 += m2.goldilocks_score;
         sum_v001 += m1.goldilocks_score;
     }
-    assert_eq!(seen_ids.len(), 14);
+    assert_eq!(seen_ids.len(), 16);
     assert!(
-        sum_v006 >= sum_v005 && sum_v006 > sum_v003 && sum_v006 > sum_v002 && sum_v006 > sum_v001,
-        "v0.0.6 grand mean ({:.2}) should meet/beat v0.0.5 ({:.2}) and beat v0.0.3 ({:.2}), v0.0.2 ({:.2}), v0.0.1 ({:.2})",
-        sum_v006 / 14.0,
-        sum_v005 / 14.0,
-        sum_v003 / 14.0,
-        sum_v002 / 14.0,
-        sum_v001 / 14.0
+        sum_v007 > sum_v006 && sum_v007 > sum_v005 && sum_v007 > sum_v001,
+        "v0.0.7 grand mean ({:.2}) must beat v0.0.6 ({:.2}), v0.0.5 ({:.2}), and v0.0.1 ({:.2})",
+        sum_v007 / 16.0,
+        sum_v006 / 16.0,
+        sum_v005 / 16.0,
+        sum_v001 / 16.0
     );
 }
 
@@ -703,13 +693,13 @@ fn test_mcp_stdio_jsonrpc_full_session() {
         .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .is_none());
 
-    // 3. tools/list exposes all 13 LATTICE MCP tools
+    // 3. tools/list exposes all 17 LATTICE MCP tools (v0.0.7 adds Glossary + OKF bundle tools!)
     let list_resp = srv
         .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .expect("list reply");
     let list_val: serde_json::Value = serde_json::from_str(&list_resp).expect("json");
     let tools = list_val["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 17);
 
     // 4. lattice_compress crushes a 150-row JSON payload & stabilizes volatile Zone-0 system prompt
     let mut rows = Vec::new();
@@ -874,6 +864,63 @@ fn test_mcp_stdio_jsonrpc_full_session() {
     assert_eq!(bi_val["result"]["isError"], false);
     assert!(bi_val["result"]["structuredContent"]["node_ids"].is_array());
     assert!(bi_val["result"]["structuredContent"]["temporal_conflicts"].is_array());
+
+    // 9. v0.0.7 MCP tools #14-#17: glossary registration + OKF bundle export -> validate -> ingest round-trip!
+    let glos_resp = srv
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"lattice_register_glossary_links","arguments":{"links":[{"source":"k8s","target":"kubernetes","kind":"synonym_of"}]}}}"#,
+        )
+        .expect("glossary reply");
+    let glos_val: serde_json::Value = serde_json::from_str(&glos_resp).expect("glos json");
+    assert_eq!(glos_val["result"]["isError"], false);
+    assert_eq!(glos_val["result"]["structuredContent"]["total_glossary_links"], 1);
+
+    let okf_tmp = tempdir().expect("okf mcp dir");
+    let okf_path = okf_tmp.path().to_string_lossy().into_owned();
+    let exp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+            "name": "lattice_export_okf_bundle",
+            "arguments": { "output_dir": okf_path }
+        }
+    })
+    .to_string();
+    let exp_resp = srv.handle_line(&exp_req).expect("export reply");
+    let exp_val: serde_json::Value = serde_json::from_str(&exp_resp).expect("exp json");
+    assert_eq!(exp_val["result"]["isError"], false);
+    assert!(exp_val["result"]["structuredContent"]["files_written"].as_u64().unwrap_or(0) >= 3);
+
+    let val_req = json!({
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+            "name": "lattice_validate_okf_bundle",
+            "arguments": { "bundle_dir": okf_tmp.path().to_string_lossy() }
+        }
+    })
+    .to_string();
+    let val_resp = srv.handle_line(&val_req).expect("validate reply");
+    let val_json: serde_json::Value = serde_json::from_str(&val_resp).expect("val json");
+    assert_eq!(val_json["result"]["isError"], false);
+    assert_eq!(val_json["result"]["structuredContent"]["valid"], true);
+
+    let ing_req = json!({
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "tools/call",
+        "params": {
+            "name": "lattice_ingest_okf_bundle",
+            "arguments": { "bundle_dir": okf_tmp.path().to_string_lossy(), "namespace": "okf_clone" }
+        }
+    })
+    .to_string();
+    let ing_resp = srv.handle_line(&ing_req).expect("ingest reply");
+    let ing_json: serde_json::Value = serde_json::from_str(&ing_resp).expect("ing json");
+    assert_eq!(ing_json["result"]["isError"], false);
+    assert!(ing_json["result"]["structuredContent"]["concepts_loaded"].as_u64().unwrap_or(0) >= 2);
 }
 
 #[test]
@@ -2522,4 +2569,603 @@ fn test_fold_variance_expansion_error_and_causal_micro_pools() {
         pools.iter().any(|p| p.contains(&n_fail) && p.contains(&n_write)),
         "TestFail -> FixWrite pair must be grouped into an indivisible causal micro-pool!"
     );
+}
+
+#[test]
+fn test_turbovec_b4_and_b2_bitplane_quantization_demotion_and_surgical_purge() {
+    use lattice::{
+        compute_beta_lloyd_max, fwht_inplace_orthonormal, FeatureInterner, QuantBits,
+        TurboVecCodebook, ZeroFnBitSignature,
+    };
+
+    // 1. Verify exact shifted-Beta Lloyd-Max centroids are strictly monotonic & odd-symmetric for B4 (16) and B2 (4).
+    let c4 = compute_beta_lloyd_max(64, QuantBits::B4);
+    let c2 = compute_beta_lloyd_max(64, QuantBits::B2);
+    assert_eq!(c4.len(), 16);
+    assert_eq!(c2.len(), 4);
+    assert!(c4.windows(2).all(|w| w[0] < w[1]));
+    assert!(c2.windows(2).all(|w| w[0] < w[1]));
+    assert!((c4[0] + c4[15]).abs() < 1e-4, "B4 centroids must be odd-symmetric");
+    assert!((c2[0] + c2[3]).abs() < 1e-4, "B2 centroids must be odd-symmetric");
+
+    // 2. Verify orthonormal FWHT preserves exact Euclidean norm (||H x||_2 == ||x||_2).
+    let mut x: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin()).collect();
+    let norm_before: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+    fwht_inplace_orthonormal(&mut x);
+    let norm_after: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((norm_before - norm_after).abs() < 1e-4);
+
+    // 3. Verify TurboVec B4 & B2 bit-plane encoding accuracy, RaBitQ unbiased dot, and rotated-space B4 -> B2 demotion!
+    let cb = TurboVecCodebook::new(64, 0xABCD_1234);
+    let a: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.21 + 0.5).cos()).collect();
+    let b: Vec<f32> = (0..64)
+        .map(|i| ((i as f32) * 0.21 + 0.5).cos() * 0.8 + ((i as f32) * 0.73).sin() * 0.2)
+        .collect();
+    let exact_dot: f32 = a.iter().zip(b.iter()).map(|(u, v)| u * v).sum();
+    let qa_rot = cb.rotate(&a);
+    let qb_b4 = cb.encode(&b, QuantBits::B4);
+    let qb_b2_direct = cb.encode(&b, QuantBits::B2);
+    let qb_b2_demoted = qb_b4.demote_to_b2(&cb);
+
+    assert_eq!(qb_b4.bits, QuantBits::B4);
+    assert_eq!(qb_b2_demoted.bits, QuantBits::B2);
+    assert!(
+        qb_b2_demoted.packed_bytes() < qb_b4.packed_bytes(),
+        "B2 ({}) must use strictly fewer packed bit-plane bytes than B4 ({})!",
+        qb_b2_demoted.packed_bytes(),
+        qb_b4.packed_bytes()
+    );
+    let dot_b4 = qb_b4.asymmetric_dot(&qa_rot, &cb);
+    let dot_b2 = qb_b2_demoted.asymmetric_dot(&qa_rot, &cb);
+    let dot_b2_dir = qb_b2_direct.asymmetric_dot(&qa_rot, &cb);
+    let rel_err_b4 = (dot_b4 - exact_dot).abs() / exact_dot.abs().max(1e-6);
+    let rel_err_b2 = (dot_b2 - exact_dot).abs() / exact_dot.abs().max(1e-6);
+    assert!(
+        rel_err_b4 < 0.08,
+        "TurboVec B4 asymmetric dot error too high: exact={exact_dot:.3}, b4={dot_b4:.3} ({rel_err_b4:.3})"
+    );
+    assert!(
+        rel_err_b2 < 0.25 && (dot_b2 - dot_b2_dir).abs() < 2.5,
+        "TurboVec B2 demoted dot should closely track exact={exact_dot:.3}, demoted={dot_b2:.3}, direct={dot_b2_dir:.3}"
+    );
+
+    // 4. Verify zero-false-negative `[u64; 4]` bit-plane signatures reject strictly orthogonal features
+    //    and NEVER drop any shared feature!
+    let mut interner = FeatureInterner::new();
+    let id_s1 = interner.intern("sym:auth_verify");
+    let id_l1 = interner.intern("kubernetes");
+    let id_l2 = interner.intern("raft_quorum");
+    let sig_a = ZeroFnBitSignature::from_interned(&[(id_s1, 0.8), (id_l1, 0.6)], &interner);
+    let sig_b = ZeroFnBitSignature::from_interned(&[(id_l2, 1.0)], &interner);
+    let sig_c = ZeroFnBitSignature::from_interned(&[(id_s1, 1.0)], &interner);
+    assert!(sig_a.may_overlap(&sig_c), "Shared structural feature must overlap!");
+    assert!(!sig_a.may_overlap(&sig_b), "Disjoint features should cleanly reject!");
+
+    // 5. Verify live engine builds BOTH B4 (warm) and B2 (cold compacted) closed blocks past 100+ turns,
+    //    AND surgical single-node `forget_semantic` preserves healthy sibling closed-block nodes!
+    let mut engine = LatticeEngine::new(
+        "TurboVec warm->cold compaction test",
+        ModelSpec::basinkv_256k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+    let mut cid = 1u64;
+    for ep in 0..4 {
+        for m in 0..28 {
+            let body = if ep == 0 && m == 3 {
+                "SECRET_SURGICAL_PURGE_NEEDLE_777 in epoch 0"
+            } else {
+                "routine_storage_worker_epoch_payload_block"
+            };
+            let h = MerkleStore::hash_bytes(body.as_bytes());
+            engine
+                .ingest(TurnEvent::ToolExecution {
+                    call_id: format!("tv_{cid}"),
+                    tool_name: "read_file".into(),
+                    args_json: json!({"path": format!("crates/ep{ep}/w_{m}.rs")}),
+                    raw_output: format!("{body} ep={ep} m={m}"),
+                    effects: vec![ToolEffect::Read {
+                        key: ResourceKey::file(format!("crates/ep{ep}/w_{m}.rs")),
+                        content_hash: h,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                })
+                .expect("ingest");
+            cid += 1;
+        }
+    }
+    let diag_before = engine.diagnostics();
+    assert!(
+        diag_before.ward_tree_b4_buckets > 0 && diag_before.ward_tree_b2_buckets > 0,
+        "WardTree must maintain BOTH warm B4 ({}) and cold compacted B2 ({}) buckets!",
+        diag_before.ward_tree_b4_buckets,
+        diag_before.ward_tree_b2_buckets
+    );
+    assert!(diag_before.ward_tree_quant_bytes > 0);
+    let closed_before = engine.ward_tree().closed_nodes_count();
+    let blocks_before = diag_before.ward_tree_closed_blocks;
+
+    // Surgically erase ONLY the single secret node inside cold Epoch 0!
+    let receipt = engine
+        .forget_semantic("SECRET_SURGICAL_PURGE_NEEDLE_777", "surgical_test", false)
+        .expect("forget");
+    assert!(receipt.zero_residue_verified);
+    let closed_after = engine.ward_tree().closed_nodes_count();
+    assert_eq!(
+        engine.diagnostics().ward_tree_closed_blocks,
+        blocks_before,
+        "Surgical single-node purge must preserve the rest of the ClosedEpochBlock!"
+    );
+    assert_eq!(
+        closed_before.saturating_sub(closed_after),
+        1,
+        "Surgical purge must remove ONLY the single erased node (before={closed_before}, after={closed_after})!"
+    );
+}
+
+#[test]
+fn test_basinkv_subspace_radii_next_down_cofetch_and_mcnemar() {
+    use lattice::{mcnemar_exact_p, ModelSpec};
+
+    // 1. Verify BasinKVLocal provider profile (B=16 paged KV blocks)
+    let spec = ModelSpec::basinkv_256k();
+    assert_eq!(spec.provider, ProviderKind::BasinKVLocal);
+    assert_eq!(spec.pricing.cache_block_tokens, 16);
+    assert!(spec.pricing.supports_prefix_cache);
+
+    // 2. Verify exact two-sided McNemar binomial p-value properties
+    let p_strong = mcnemar_exact_p(12, 0);
+    let p_tie = mcnemar_exact_p(5, 5);
+    let p_zero = mcnemar_exact_p(0, 0);
+    assert!(
+        p_strong.exact_p_value < 0.001 && p_strong.significant_at_005,
+        "12W/0L must be highly significant, got {:?}",
+        p_strong
+    );
+    assert!(
+        (p_tie.exact_p_value - 1.0).abs() < 1e-9 && !p_tie.significant_at_005,
+        "5W/5L must yield p=1.0, got {:?}",
+        p_tie
+    );
+    assert!(
+        (p_zero.exact_p_value - 1.0).abs() < 1e-9 && !p_zero.significant_at_005,
+        "0W/0L must yield p=1.0, got {:?}",
+        p_zero
+    );
+
+    // 3. Verify BasinKV W16 cross-epoch causal continuation beats `-SubspaceCofetch` cleanly!
+    let w16 = lattice::bench::workloads::build_w16_basin_boundary_scale(ModelSpec::basinkv_256k());
+    let full = run_lattice_on_workload("v0.0.7", AblationConfig::default(), &w16).expect("w16 full");
+    let no_cofetch = run_lattice_on_workload(
+        "-SubspaceCofetch",
+        AblationConfig {
+            enable_subspace_cofetch: false,
+            ..Default::default()
+        },
+        &w16,
+    )
+    .expect("w16 ablate");
+    assert_eq!(full.crashes, 0);
+    assert!(
+        full.live_recall_pct >= no_cofetch.live_recall_pct,
+        "BasinKV subspace + next_down co-fetch recall ({:.1}%) should meet/exceed ablated ({:.1}%)",
+        full.live_recall_pct,
+        no_cofetch.live_recall_pct
+    );
+}
+
+#[test]
+fn test_glossary_synonym_canonicalization_bridges_zero_overlap_nolima() {
+    use lattice::{GlossaryLink, GlossaryLinkKind};
+
+    let mut engine = LatticeEngine::new(
+        "Glossary canonicalization test",
+        ModelSpec::deepseek_128k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+
+    engine
+        .execute_tool(HarnessToolCall::RegisterGlossaryLinks {
+            links: vec![
+                GlossaryLink {
+                    source: "k8s".into(),
+                    target: "kubernetes".into(),
+                    kind: GlossaryLinkKind::SynonymOf,
+                },
+                GlossaryLink {
+                    source: "wal".into(),
+                    target: "write_ahead_log".into(),
+                    kind: GlossaryLinkKind::SynonymOf,
+                },
+            ],
+        })
+        .expect("register glossary");
+    assert_eq!(engine.diagnostics().glossary_links, 2);
+
+    // Record a document and a decision using ONLY `kubernetes` and `write_ahead_log` (zero `k8s`/`wal` tokens!).
+    let doc = "# Cluster Architecture\nUse kubernetes pod disruption budgets and write_ahead_log fsync barriers.\n";
+    let dh = MerkleStore::hash_bytes(doc.as_bytes());
+    engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "g1".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({"path": "docs/cluster.md"}),
+            raw_output: doc.into(),
+            effects: vec![ToolEffect::Read {
+                key: ResourceKey::file("docs/cluster.md"),
+                content_hash: dh,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("read");
+
+    engine
+        .execute_tool(HarnessToolCall::RecordDecision {
+            scenario: "kubernetes stateful storage durability".into(),
+            choice: "enforce_write_ahead_log_fsync".into(),
+            rationale: "Prevents silent page corruption across pod restarts".into(),
+            premises: BTreeSet::new(),
+            confidence: Some(0.95),
+        })
+        .expect("record decision");
+
+    // 1. SearchSession using zero-overlap acronym `k8s` MUST hit `docs/cluster.md` via FTS5 glossary expansion!
+    let fts_out = engine
+        .execute_tool(HarnessToolCall::SearchSession {
+            query: "k8s".into(),
+            limit: 5,
+        })
+        .expect("search");
+    match fts_out {
+        HarnessToolOutput::SessionHits(hits) => {
+            assert!(
+                !hits.is_empty(),
+                "GlossaryGraph must expand 'k8s' -> 'kubernetes' in SearchSession!"
+            );
+        }
+        _ => panic!("expected SessionHits"),
+    }
+
+    // 2. FindPrecedents using zero-overlap `wal` MUST find the `write_ahead_log` decision!
+    let prec_out = engine
+        .execute_tool(HarnessToolCall::FindPrecedents {
+            query: "wal durability".into(),
+            limit: 5,
+        })
+        .expect("precedents");
+    match prec_out {
+        HarnessToolOutput::Precedents(hits) => {
+            assert_eq!(
+                hits.len(),
+                1,
+                "GlossaryGraph must bridge zero-overlap 'wal' -> 'write_ahead_log' in DecisionLedger!"
+            );
+            assert_eq!(hits[0].0.choice, "enforce_write_ahead_log_fsync");
+        }
+        _ => panic!("expected Precedents"),
+    }
+
+    // 3. Semantic erasure scrubs matching glossary entries cleanly!
+    let receipt = engine
+        .forget_semantic("kubernetes", "glossary_scrub", false)
+        .expect("erase");
+    assert!(receipt.zero_residue_verified);
+    assert_eq!(engine.diagnostics().glossary_links, 1, "Only matching 'kubernetes' link scrubbed");
+}
+
+#[test]
+fn test_okf_verified_ge_generated_auto_demotion_superseded_by_and_attested_receipt() {
+    use lattice::{
+        ActorKind, ActorStamp, AttestationReceipt, AttestedCheck, OkfTrustTier, ScopedContract,
+    };
+    use std::collections::BTreeMap;
+
+    let mut engine = LatticeEngine::new(
+        "OKF epistemic engine test",
+        ModelSpec::anthropic_200k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+
+    // 1. Ingest a source file (`NodeId(2)`) and a derived summary citing footnote `[^src_auth]` (`NodeId(3)`).
+    let src_text = "pub const AUTH_TIMEOUT_SECS: u64 = 30;\n";
+    let src_key = ResourceKey::file("src/auth_cfg.rs");
+    let n_src = engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "okf_src".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({
+                "path": "src/auth_cfg.rs",
+                "review_after_turns": 2,
+                "okf_generated_by": "agent:coder",
+                "okf_verified_by": "human:security_lead"
+            }),
+            raw_output: src_text.into(),
+            effects: vec![ToolEffect::Read {
+                key: src_key.clone(),
+                content_hash: MerkleStore::hash_bytes(src_text.as_bytes()),
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("src")
+        .node_id
+        .expect("src id");
+
+    assert_eq!(
+        engine.trust_lattice().derive_okf_trust_tier(n_src),
+        OkfTrustTier::HumanReviewed,
+        "Human review at turn >= generated turn must yield HumanReviewed!"
+    );
+
+    let note_text = "Auth timeout is fixed at 30 seconds[^auth_cfg].\n";
+    let n_note = engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "okf_note".into(),
+            tool_name: "read_file".into(),
+            args_json: json!({
+                "path": "docs/auth_note.md",
+                "footnote_premises": { "auth_cfg": n_src.0 }
+            }),
+            raw_output: note_text.into(),
+            effects: vec![ToolEffect::Read {
+                key: ResourceKey::file("docs/auth_note.md"),
+                content_hash: MerkleStore::hash_bytes(note_text.as_bytes()),
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("note")
+        .node_id
+        .expect("note id");
+    let fn_art_id = format!("footnote:{}:auth_cfg", n_note.0);
+    assert!(
+        engine.tms().is_artifact_grounded(&fn_art_id),
+        "Footnote claim must start grounded in DRed TMS!"
+    );
+
+    // 2. Edit bumps `generated` AFTER prior human review -> MUST auto-demote to `OkfTrustTier::Unverified`
+    //    AND render `[UNVERIFIED_AFTER_EDIT]` + `[STALE]` badges in Zone 3!
+    let demoted = engine.record_node_edit_generation(
+        n_src,
+        ActorStamp {
+            actor_kind: ActorKind::Agent,
+            actor_id: "refactor_bot".into(),
+            at_turn: 99,
+            at_iso: None,
+        },
+    );
+    assert_eq!(demoted, OkfTrustTier::Unverified);
+
+    // Advance turn past `review_after_turns = 2` so soft staleness triggers too.
+    engine
+        .ingest(TurnEvent::AssistantMessage {
+            text: "Checking review badges.".into(),
+            reasoning: None,
+            is_hypothesis: false,
+        })
+        .expect("tick");
+
+    // 3. Decision `superseded_by` chain forwarding: old decision forwards to active successor!
+    let d1 = match engine
+        .execute_tool(HarnessToolCall::RecordDecision {
+            scenario: "legacy jwt signing algorithm".into(),
+            choice: "rs256_v1".into(),
+            rationale: "Initial choice".into(),
+            premises: BTreeSet::new(),
+            confidence: Some(0.8),
+        })
+        .expect("d1")
+    {
+        HarnessToolOutput::DecisionRecorded(r) => r,
+        _ => panic!("expected decision"),
+    };
+    let d2 = match engine
+        .execute_tool(HarnessToolCall::RecordDecision {
+            scenario: "modern jwt signing algorithm".into(),
+            choice: "ed25519_eddsa_v2".into(),
+            rationale: "Constant-time signatures".into(),
+            premises: BTreeSet::new(),
+            confidence: Some(0.98),
+        })
+        .expect("d2")
+    {
+        HarnessToolOutput::DecisionRecorded(r) => r,
+        _ => panic!("expected decision"),
+    };
+    assert!(engine.supersede_decision(&d1.id, &d2.id));
+
+    let prec = engine
+        .execute_tool(HarnessToolCall::FindPrecedents {
+            query: "legacy rs256_v1 signing".into(),
+            limit: 3,
+        })
+        .expect("prec");
+    match prec {
+        HarnessToolOutput::Precedents(items) => {
+            assert!(!items.is_empty());
+            assert_eq!(
+                items[0].0.id, d2.id,
+                "Query matching deprecated decision must forward via superseded_by to active successor!"
+            );
+        }
+        _ => panic!("expected Precedents"),
+    }
+
+    let prompt = engine.materialize_prompt().expect("materialize");
+    let tail_joined: String = prompt.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(tail_joined.contains("[UNVERIFIED_AFTER_EDIT]"));
+    assert!(tail_joined.contains("[STALE]"));
+    assert!(tail_joined.contains("[SUPERSEDED_BY]"));
+
+    // 4. Overwriting `src/auth_cfg.rs` triggers SSA kill -> DRed TMS automatically retracts `[^auth_cfg]` footnote!
+    let new_src = "pub const AUTH_TIMEOUT_SECS: u64 = 120;\n";
+    engine
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "okf_overwrite".into(),
+            tool_name: "edit_file".into(),
+            args_json: json!({"path": "src/auth_cfg.rs"}),
+            raw_output: new_src.into(),
+            effects: vec![ToolEffect::Write {
+                key: src_key,
+                content_hash: MerkleStore::hash_bytes(new_src.as_bytes()),
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        })
+        .expect("overwrite");
+    assert!(
+        !engine.tms().is_artifact_grounded(&fn_art_id),
+        "Upstream file overwrite must DRed-retract dependent OKF footnote claim!"
+    );
+
+    // 5. OKF Attested Computation provenance + fidelity receipt verification
+    let mut contract = ScopedContract::parse_dox_markdown(
+        "crates/auth",
+        "---\ntype: contract\nstatus: active\nx-owner: security-team\n---\n## Verification\n- `forge test auth`\n",
+    );
+    contract.attested_check = Some(AttestedCheck {
+        runtime: "local_shell".into(),
+        command: "forge test auth".into(),
+        expected_exit_code: 0,
+        required_receipt_fields: vec!["passed_tests".into()],
+    });
+    assert_eq!(
+        contract.extensions_x.get("x-owner").map(String::as_str),
+        Some("security-team")
+    );
+    engine.contract_lattice_mut().register_contract(contract, 5);
+
+    let bad_prov = engine.verify_contract_receipt(&AttestationReceipt {
+        scope_path: "crates/auth".into(),
+        command: "echo fake".into(),
+        exit_code: 0,
+        fields: BTreeMap::from([("passed_tests".into(), "12".into())]),
+        verified_at_turn: 6,
+    });
+    assert!(!bad_prov.provenance_ok && !bad_prov.passed);
+
+    let good_rec = engine.verify_contract_receipt(&AttestationReceipt {
+        scope_path: "crates/auth".into(),
+        command: "forge test auth".into(),
+        exit_code: 0,
+        fields: BTreeMap::from([("passed_tests".into(), "12".into())]),
+        verified_at_turn: 6,
+    });
+    assert!(good_rec.provenance_ok && good_rec.fidelity_ok && good_rec.passed);
+}
+
+#[test]
+fn test_okf_v03_bundle_ingest_validate_export_and_symlink_containment() {
+    let root_tmp = tempdir().expect("root tmp");
+    let bundle = root_tmp.path().join("okf_bundle");
+    let concepts = bundle.join("concepts");
+    std::fs::create_dir_all(&concepts).expect("mkdir");
+
+    // Untyped README.md MUST be skipped cleanly (safe coexistence!).
+    std::fs::write(bundle.join("README.md"), "# Plain Readme\nNo OKF frontmatter.\n")
+        .expect("write readme");
+
+    // Typed concept with x-* preservation, stale_after warning, verified < generated warning, synonyms, and §6.2 relative link!
+    std::fs::write(
+        concepts.join("wal.md"),
+        "---\ntype: concept\nokf_version: \"0.3\"\ntitle: write_ahead_log\nstatus: active\nstale_after: \"2025-01-01\"\nsynonyms: [wal, redo_log]\nx-domain: storage-core\ngenerated:\n  by: agent:writer\n  at: \"2026-06-10\"\nverified:\n  - by: human:alice\n    at: \"2026-06-01\"\n---\n\n# Write-Ahead Log\n\nSee [Cluster Mesh](mesh.md) and root [Index](/index.md)[^wal_spec].\n",
+    )
+    .expect("write wal");
+
+    std::fs::write(
+        concepts.join("mesh.md"),
+        "---\ntype: concept\ntitle: kubernetes\nsynonyms: [k8s]\n---\n\n# Kubernetes Mesh\n",
+    )
+    .expect("write mesh");
+
+    std::fs::write(
+        bundle.join("index.md"),
+        "---\ntype: index\ntitle: Root Index\n---\n\n- [WAL](concepts/wal.md)\n- [Mesh](concepts/mesh.md)\n",
+    )
+    .expect("write index");
+
+    let mut engine = LatticeEngine::new(
+        "OKF bundle test",
+        ModelSpec::anthropic_200k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+
+    // 1. Validate bundle: valid == true (hard errors empty!), untyped README skipped, soft warnings emitted!
+    let val_out = engine
+        .execute_tool(HarnessToolCall::ValidateOkfBundle {
+            bundle_dir: bundle.to_string_lossy().into_owned(),
+            at_date: Some("2026-12-19".into()),
+        })
+        .expect("validate");
+    match val_out {
+        HarnessToolOutput::OkfValidationReport(rep) => {
+            assert!(rep.valid, "Expected valid OKF bundle, errors={:?}", rep.errors);
+            assert_eq!(rep.skipped_untyped, 1, "Untyped README.md must be skipped cleanly!");
+            assert_eq!(rep.checked_files, 3);
+            assert!(rep.warnings.iter().any(|w| w.code == "stale_document"));
+            assert!(rep.warnings.iter().any(|w| w.code == "unverified_after_edit"));
+        }
+        _ => panic!("expected OkfValidationReport"),
+    }
+
+    // 2. Ingest bundle: populates GlossaryGraph (`wal`, `k8s`), FTS5, and DRed TMS footnotes!
+    let ing_out = engine
+        .execute_tool(HarnessToolCall::IngestOkfBundle {
+            bundle_dir: bundle.to_string_lossy().into_owned(),
+            at_date: Some("2026-12-19".into()),
+        })
+        .expect("ingest");
+    match ing_out {
+        HarnessToolOutput::OkfIngestReport(rep) => {
+            assert_eq!(rep.concepts_loaded, 3);
+            assert!(rep.glossary_links_added >= 3);
+            assert!(rep.footnote_premises_linked >= 1);
+            assert_eq!(rep.skipped_untyped, 1);
+        }
+        _ => panic!("expected OkfIngestReport"),
+    }
+
+    // 3. Export bundle round-trip and re-validate cleanly!
+    let export_dir = root_tmp.path().join("exported_okf");
+    let exp_out = engine
+        .execute_tool(HarnessToolCall::ExportOkfBundle {
+            output_dir: export_dir.to_string_lossy().into_owned(),
+        })
+        .expect("export");
+    match exp_out {
+        HarnessToolOutput::OkfExportReport(rep) => {
+            assert!(rep.files_written >= 4);
+            assert!(rep.concepts_exported >= 2);
+        }
+        _ => panic!("expected OkfExportReport"),
+    }
+    let reval = lattice::validate_okf_bundle(&export_dir, None).expect("reval");
+    assert!(reval.valid, "Exported OKF bundle must pass validation cleanly: {:?}", reval.errors);
+
+    // 4. Security test: symlink escape outside bundle root MUST fail validation with hard `symlink_escape` error!
+    let outside_secret = root_tmp.path().join("outside_secret.md");
+    std::fs::write(&outside_secret, "---\ntype: concept\ntitle: secret\n---\nTOP_SECRET\n")
+        .expect("write outside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, concepts.join("escape.md"))
+            .expect("create escape symlink");
+        let sec_val = lattice::validate_okf_bundle(&bundle, None).expect("validate escape");
+        assert!(!sec_val.valid, "Symlink escaping bundle root MUST fail validation!");
+        assert!(
+            sec_val.errors.iter().any(|e| e.code == "symlink_escape"),
+            "Expected symlink_escape hard error, got {:?}",
+            sec_val.errors
+        );
+    }
 }

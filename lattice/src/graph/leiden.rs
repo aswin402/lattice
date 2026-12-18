@@ -221,6 +221,10 @@ pub fn find_leiden_fold_candidates(
             });
         }
     }
-    out.sort_by(|a, b| a.conductance.total_cmp(&b.conductance));
+    out.sort_by(|a, b| {
+        a.conductance
+            .total_cmp(&b.conductance)
+            .then_with(|| a.community_id.cmp(&b.community_id))
+    });
     out
 }

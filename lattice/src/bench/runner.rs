@@ -1,5 +1,5 @@
 use crate::bench::baselines::{run_baseline, BaselineKind};
-use crate::bench::metrics::{StrategyMetrics, TurnSample};
+use crate::bench::metrics::{mcnemar_exact_p, StrategyMetrics, TurnSample};
 use crate::bench::workloads::{generate_all_workloads, BenchmarkWorkload};
 use crate::engine::LatticeEngine;
 use crate::error::Result;
@@ -18,6 +18,9 @@ pub fn run_lattice_on_workload(
         workload.model.clone(),
         ablation,
     )?;
+    if !workload.initial_glossary_links.is_empty() {
+        engine.register_glossary_links(workload.initial_glossary_links.clone());
+    }
 
     let mut samples: Vec<TurnSample> = Vec::with_capacity(workload.steps.len());
     let mut crashes = 0usize;
@@ -221,7 +224,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 14-workload x 12-strategy benchmark arena (LATTICE v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
+/// Runs the complete 16-workload x 13-strategy benchmark arena (LATTICE v0.0.7 vs v0.0.6 vs v0.0.5 vs v0.0.3 vs v0.0.2 vs v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -251,6 +254,11 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
         )?);
         all_results.push(run_lattice_on_workload(
             "LATTICE(v0.0.6)",
+            AblationConfig::v0_0_6_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.7)",
             AblationConfig::default(),
             wl,
         )?);
@@ -258,15 +266,44 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     Ok(all_results)
 }
 
-/// Runs controlled scientific ablations removing each mathematical layer one at a time (28 variants).
+/// Runs controlled scientific ablations removing each mathematical layer one at a time (33 variants).
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.6", AblationConfig::default()),
+        ("LATTICE:v0.0.7", AblationConfig::default()),
+        ("LATTICE:v0.0.6", AblationConfig::v0_0_6_reference()),
         ("LATTICE:v0.0.5", AblationConfig::v0_0_5_reference()),
         ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
+        (
+            "Ablate:-TurboVecB4B2",
+            AblationConfig {
+                enable_turbovec_b4_b2: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-SubspaceCofetch",
+            AblationConfig {
+                enable_subspace_cofetch: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-GlossarySyn",
+            AblationConfig {
+                enable_glossary_synonyms: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-OkfEpistemic",
+            AblationConfig {
+                enable_okf_epistemic: false,
+                ..Default::default()
+            },
+        ),
         (
             "LATTICE:RandSki",
             AblationConfig {
@@ -507,6 +544,49 @@ pub fn format_results_table(results: &[StrategyMetrics]) -> String {
     summary_rows.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, line) in summary_rows {
         out.push_str(&line);
+    }
+
+    // Paired Exact Two-Sided McNemar Significance Summary (BasinKV scientific benchmark hygiene)
+    let pairs_to_check = [
+        ("LATTICE(v0.0.7)", "B6:HeadroomCrush"),
+        ("LATTICE(v0.0.7)", "B3:ObsMask(M=10)"),
+        ("LATTICE(v0.0.7)", "LATTICE(v0.0.6)"),
+        ("LATTICE:v0.0.7", "LATTICE:v0.0.6"),
+    ];
+    let mut mcnemar_lines = Vec::new();
+    for (a_name, b_name) in pairs_to_check {
+        let mut a_wins = 0usize;
+        let mut b_wins = 0usize;
+        let mut ties = 0usize;
+        let mut found_any = false;
+        for rows in by_wl.values() {
+            let a_opt = rows.iter().find(|r| r.strategy == a_name);
+            let b_opt = rows.iter().find(|r| r.strategy == b_name);
+            if let (Some(ra), Some(rb)) = (a_opt, b_opt) {
+                found_any = true;
+                if ra.goldilocks_score > rb.goldilocks_score + 0.05 {
+                    a_wins += 1;
+                } else if rb.goldilocks_score > ra.goldilocks_score + 0.05 {
+                    b_wins += 1;
+                } else {
+                    ties += 1;
+                }
+            }
+        }
+        if found_any {
+            let rep = mcnemar_exact_p(a_wins, b_wins);
+            let sig_tag = if rep.significant_at_005 { " [p < 0.05]" } else { "" };
+            mcnemar_lines.push(format!(
+                "- **{a_name} vs {b_name}:** {a_wins}W / {b_wins}L / {ties}T (exact two-sided McNemar p = {:.5}{sig_tag})\n",
+                rep.exact_p_value
+            ));
+        }
+    }
+    if !mcnemar_lines.is_empty() {
+        out.push_str("\n### Paired Exact McNemar Significance\n");
+        for l in mcnemar_lines {
+            out.push_str(&l);
+        }
     }
     out
 }

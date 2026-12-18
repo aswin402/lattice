@@ -192,6 +192,64 @@ pub fn solve_goldilocks_context_with_tree(
     enable_zstd_info: bool,
     enable_submodular: bool,
 ) -> OptimizationResult {
+    solve_goldilocks_context_v7(
+        ordered_nodes,
+        pinned_set,
+        killed_set,
+        tree_pruned_nodes,
+        None,
+        0.0,
+        frontier_texts,
+        ppr_scores,
+        bm25_scores,
+        bm25_index,
+        cache_scores,
+        frequent_anchors,
+        pdg_distances,
+        articulation_nodes,
+        communities,
+        standalone_c_cache,
+        session_median_density,
+        weights,
+        lambda_t,
+        effective_window,
+        usable_window,
+        soft_envelope,
+        enable_zstd_info,
+        enable_submodular,
+    )
+}
+
+/// Layer 5b + 3e (v0.0.7): Endogenous Goldilocks Submodular Optimizer with O(log |V|) Closed-Block
+/// Ward Context Tree prefiltering AND pricing-derived Incumbent Switching-Cost Hysteresis
+/// (`incumbent_live` + `hysteresis_margin`), preventing zero-margin tie-boundary churn!
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context_v7(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    tree_pruned_nodes: Option<&HashSet<NodeId>>,
+    incumbent_live: Option<&HashSet<NodeId>>,
+    hysteresis_margin: f64,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
     let mut selected_live: HashSet<NodeId> = pinned_set.clone();
     let mut marked_dead: HashSet<NodeId> = killed_set
         .iter()
@@ -447,7 +505,7 @@ pub fn solve_goldilocks_context_with_tree(
         order.sort_by(|&a, &b| {
             let da = base_relevance[a] / (candidates[a].tokens as f64).sqrt();
             let db = base_relevance[b] / (candidates[b].tokens as f64).sqrt();
-            db.total_cmp(&da)
+            db.total_cmp(&da).then_with(|| a.cmp(&b))
         });
         let mut curr_tokens = pinned_tokens;
         let cap = eff_cap.min(hard_cap);
@@ -593,7 +651,20 @@ pub fn solve_goldilocks_context_with_tree(
             }
         }
 
-        distort * delta_g - delta_cost
+        // BasinKV/OasisKV pricing-derived Incumbent Switching-Cost Hysteresis Deadband:
+        // already-resident genuine working-set items (frequent anchors or active high-relevance nodes,
+        // NEVER low-relevance one-hit scan workers!) receive a small amortized stability credit so
+        // zero-margin ties never thrash LIVE <-> DEAD across consecutive turns!
+        let hyst_bonus = if hysteresis_margin > 0.0
+            && incumbent_live.is_some_and(|inc| inc.contains(&c.id))
+            && (c.is_frequent_anchor || r_u >= 0.65)
+        {
+            (hysteresis_margin * (c.tokens as f64 / eff_cap.max(1024) as f64)).min(0.05)
+        } else {
+            0.0
+        };
+
+        distort * delta_g + hyst_bonus - delta_cost
     };
 
     let mut heap: BinaryHeap<CelfHeapEntry> = BinaryHeap::with_capacity(candidates.len());

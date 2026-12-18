@@ -51,7 +51,7 @@ pub fn detect_leiden_communities(
             if k_u <= 0.0 {
                 continue;
             }
-            let mut nbr_comm_w: HashMap<usize, f64> = HashMap::new();
+            let mut nbr_comm_w: BTreeMap<usize, f64> = BTreeMap::new();
             if let Some(nbrs) = turn_adj.get(&u) {
                 for (&v, &w) in nbrs {
                     *nbr_comm_w.entry(comm[&v]).or_insert(0.0) += w;
@@ -99,7 +99,8 @@ pub fn detect_leiden_communities(
 
     let mut refined: HashMap<NodeId, usize> = HashMap::with_capacity(nodes.len());
     let mut next_cid = 0usize;
-    for members in grouped.into_values() {
+    for mut members in grouped.into_values() {
+        members.sort_unstable();
         let member_set: HashSet<NodeId> = members.iter().copied().collect();
         let mut visited: HashSet<NodeId> = HashSet::new();
         for &start in &members {

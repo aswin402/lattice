@@ -16,7 +16,7 @@ pub enum GraphEntity {
 /// completely independent of total repo/history size, with topology-derived alpha_t = 1/(1+r_eff).
 #[derive(Debug, Default)]
 pub struct HeterogeneousContextGraph {
-    adj: HashMap<GraphEntity, HashMap<GraphEntity, f64>>,
+    adj: BTreeMap<GraphEntity, BTreeMap<GraphEntity, f64>>,
     degree_sum: HashMap<GraphEntity, f64>,
     turn_entities: HashSet<NodeId>,
 }

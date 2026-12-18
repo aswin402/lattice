@@ -164,17 +164,21 @@ pub fn solve_goldilocks_context(
         None
     };
 
-    // Only Full ToolSpans in S_pin actually MATERIALIZE a resource's content!
-    // Conversely, resources mentioned in UserMessage / S_pin prompts are HIGH-PRIORITY
-    // REQUESTED TARGETS (never "already covered"!).
+    // Only materialized ToolSpans with explicit Read/Write effects actually MATERIALIZE a resource!
+    // Incidental filename mentions in error logs (e.g. `error[E0308] in src/auth.rs`) do NOT cover
+    // `src/auth.rs`! Conversely, UserMessage mentions are HIGH-PRIORITY requested targets!
     let mut covered_resources: HashSet<String> = HashSet::new();
     let mut requested_target_resources: HashSet<String> = HashSet::new();
     for node in ordered_nodes {
         if pinned_set.contains(&node.id) {
             match &node.kind {
                 NodeKind::ToolSpan(ts) if ts.is_full() => {
-                    for r in &node.referenced_resources {
-                        covered_resources.insert(r.to_string());
+                    for eff in &ts.effects {
+                        if let crate::types::ToolEffect::Read { key, .. }
+                        | crate::types::ToolEffect::Write { key, .. } = eff
+                        {
+                            covered_resources.insert(key.to_string());
+                        }
                     }
                 }
                 NodeKind::User { .. } => {
@@ -252,11 +256,18 @@ pub fn solve_goldilocks_context(
             .get(&node.id)
             .copied()
             .unwrap_or((node.id.0 as usize) % 16);
-        let primary_resource = node
-            .referenced_resources
-            .iter()
-            .next()
-            .map(ToString::to_string);
+        let primary_resource = match &node.kind {
+            NodeKind::ToolSpan(ts) => ts
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    crate::types::ToolEffect::Read { key, .. }
+                    | crate::types::ToolEffect::Write { key, .. } => Some(key.to_string()),
+                    _ => None,
+                })
+                .or_else(|| node.referenced_resources.iter().next().map(ToString::to_string)),
+            _ => node.referenced_resources.iter().next().map(ToString::to_string),
+        };
 
         candidates.push(CandidateFeature {
             id: node.id,
@@ -300,10 +311,12 @@ pub fn solve_goldilocks_context(
         };
     }
 
-    // Compute empirical mean candidate token size for exact dimensionless scaling.
-    let mean_cand_tokens = (candidates.iter().map(|c| c.tokens).sum::<usize>() as f64
-        / candidates.len() as f64)
-        .max(128.0);
+    // Scale-invariant natural working-set slot size: prevents live-zone log/JSON crushing
+    // from collapsing the arithmetic mean and artificially inflating the relative cost of source files!
+    let mut cand_sizes: Vec<usize> = candidates.iter().map(|c| c.tokens).collect();
+    cand_sizes.sort_unstable();
+    let p75_cand_tokens = cand_sizes[(cand_sizes.len() * 3) / 4] as f64;
+    let natural_slot_scale = (eff_cap as f64 / 16.0).max(p75_cand_tokens).max(256.0);
 
     let num_queries = frontier_texts.len().max(1);
     // Pre-tokenize frontier queries ONCE per turn instead of per candidate (3-4x faster!).
@@ -490,8 +503,10 @@ pub fn solve_goldilocks_context(
         // Approaching & exceeding eff_cap (u_mid -> 1+), cubic dilution barrier steepens sharply,
         // automatically shedding one-hit scan noise while protecting frequent T2/LIR working-set anchors!
         let u_mid = (curr_toks as f64 + 0.5 * c.tokens as f64) / (eff_cap.max(1024) as f64);
-        let item_size_ratio = (c.tokens as f64 / mean_cand_tokens).clamp(0.35, 3.5);
-        let phi_prime = 0.08 * u_mid + 1.25 * u_mid.powi(2);
+        let item_size_ratio = (c.tokens as f64 / natural_slot_scale).clamp(0.30, 3.5);
+        // Quartic attention-dilution barrier derivative (Phi'(u) = 0.06*u + 1.25*u^3):
+        // gentle below eff_cap (never starves a valid working set), steeper above eff_cap!
+        let phi_prime = 0.06 * u_mid + 1.25 * u_mid.powi(3);
         let mut delta_cost = (lambda_t * 0.45 * u_mid + phi_prime) * item_size_ratio;
 
         // Pairwise supermodular semantic distractor interference

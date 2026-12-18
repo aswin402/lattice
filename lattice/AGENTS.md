@@ -4,7 +4,7 @@
 
 ## Project
 - **Runtime:** rust
-- **Version:** 0.0.1
+- **Version:** 0.0.2
 - **Package Manager / Build Tool:** `forge` (via root `justfile`)
 - **Technologies:** rust
 

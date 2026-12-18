@@ -16,14 +16,17 @@ pub mod invariants;
 pub mod optimizer;
 pub mod rewrite;
 pub mod store;
+pub mod transform;
 pub mod types;
 
 pub use engine::{LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
-    ContextStateSnapshot, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
-    SubagentAccessMode, SubagentBrief, SubagentHandoff,
+    ContextStateSnapshot, ContractLattice, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
+    PrefixCacheAligner, ScopedContract, SubagentAccessMode, SubagentBrief, SubagentHandoff,
+    ToolTelemetryMatrix,
 };
+pub use transform::ContentKind;
 pub use types::{
     AblationConfig, ApiUsageReport, ArtifactHash, DagNode, ModelSpec, NodeId, ProviderKind,
     ProviderPricing, ResourceKey, SsaVersion, ToolEffect, TurnEvent,

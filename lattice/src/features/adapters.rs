@@ -10,12 +10,22 @@ use std::collections::HashSet;
 pub struct RenderedMessage {
     pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_args_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_signature: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
     pub cache_breakpoint: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Complete serialized prompt ready for API dispatch, paired with prefix-stability telemetry
@@ -306,20 +316,28 @@ impl ProtocolAdapter {
         // 5. O(n) Pre-Flight Protocol Safety Verification before dispatch!
         Self::verify_rendered(&messages, model.provider)?;
 
-        // 6. Compute canonical message hashes & prefix-stability KV hit ratio.
+        // 6. Compute canonical message hashes (ignoring moving Anthropic rolling cache_breakpoint flag
+        // on historical turns so KV prefix comparison reflects true wire payload bytes!).
         let mut total_bytes = 0usize;
         let mut total_tokens_est = 0usize;
         let mut msg_hashes = Vec::with_capacity(messages.len());
 
-        // Exclude final volatile tail anchor from prefix-stability comparison only when measuring historical prefix;
-        // include all messages in total token/byte counts so cache hit reflects real wire billing!
         for msg in &messages {
             let wire = serde_json::to_string(msg)?;
             let b = wire.len();
             let t = ((b as f64) / bytes_per_token.max(1.0)).ceil() as usize;
             total_bytes += b;
             total_tokens_est += t;
-            msg_hashes.push((MerkleStore::hash_bytes(wire.as_bytes()).0, t));
+            let stable_h = crate::features::PrefixCacheAligner::hash_stable_message_bytes(
+                &msg.role,
+                &msg.content,
+                msg.tool_call_id.as_deref(),
+                msg.tool_name.as_deref(),
+                msg.tool_args_json.as_deref(),
+                msg.reasoning_content.as_deref(),
+                msg.reasoning_signature.as_deref(),
+            );
+            msg_hashes.push((stable_h, t));
         }
 
         let (shared_prefix_toks, kv_hit_ratio) = monitor.observe_emission(

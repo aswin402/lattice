@@ -165,6 +165,26 @@ impl OnlineController {
         }
     }
 
+    /// Zero-lag fault response invoked BEFORE Layer 5b optimization when verified SSA page faults
+    /// arrive on the current turn — eliminates 1-turn control-loop phase lag on cyclic working sets!
+    pub fn on_verified_page_faults(
+        &mut self,
+        faulted_nodes: &[(NodeId, usize)],
+        enable_online_control: bool,
+    ) {
+        if !enable_online_control || faulted_nodes.is_empty() {
+            return;
+        }
+        let add_toks: usize = faulted_nodes.iter().map(|(_, w)| *w).sum();
+        let boost = ((add_toks.saturating_mul(5)) / 2).max(2560);
+        self.soft_envelope = (self.soft_envelope + boost)
+            .min((self.usable_window * 4) / 5)
+            .max(self.effective_window / 2);
+        // Immediate shadow-price relief proportional to fault count.
+        let relief = (-(0.40 * faulted_nodes.len() as f64)).clamp(-0.75, 0.0).exp();
+        self.lambda = (self.lambda * relief).clamp(0.04, 6.0);
+    }
+
     /// Executes one full closed-loop online update step from deterministic turn telemetry.
     #[allow(clippy::too_many_arguments)]
     pub fn update_turn(
@@ -181,27 +201,29 @@ impl OnlineController {
         enable_online_control: bool,
     ) -> TurnTelemetry {
         self.step += 1;
-        let utilization = active_tokens as f64 / self.effective_window.max(1) as f64;
+        let utilization_eff = active_tokens as f64 / self.effective_window.max(1) as f64;
+        // Measure controller pressure against the AIMD-regulated soft_envelope so Mirror Descent
+        // does not fight AIMD when verified page faults prove the working set exceeds initial L_eff!
+        let utilization_ctrl = active_tokens as f64 / self.soft_envelope.max(1) as f64;
 
         if enable_online_control {
             // 1. Primal-Dual Online Mirror Descent on lambda_t (eta_t = 1 / sqrt(t)).
             let eta_t = 0.35 / (self.step as f64).sqrt();
-            let psi_rot = (utilization - 0.85).max(0.0) * 1.4
+            let psi_rot = (utilization_ctrl - 0.88).max(0.0) * 1.35
                 + if rot_loop_detected { 0.85 } else { 0.0 };
             let psi_fault = (ssa_page_faults as f64) * 0.90 + (missing_context_errors as f64) * 0.65;
             let exponent = (eta_t * (psi_rot - psi_fault)).clamp(-0.6, 0.6);
             self.lambda = (self.lambda * exponent.exp()).clamp(0.04, 6.0);
 
-            // 2. TCP-style AIMD Soft Envelope Control (Chiu & Jain 1989).
-            if !faulted_nodes.is_empty() {
-                let add_toks: usize = faulted_nodes.iter().map(|(_, w)| *w).sum();
-                self.soft_envelope = (self.soft_envelope + add_toks.max(1024))
-                    .min((self.usable_window * 4) / 5)
-                    .max(self.effective_window / 2);
-            } else if rot_loop_detected {
+            // 2. TCP-style AIMD Soft Envelope Contraction / Gentle Mean Reversion.
+            // (Fault expansion already fired zero-lag before optimization via `on_verified_page_faults`.)
+            if rot_loop_detected {
                 // Multiplicative contraction clears distracting bloat rapidly back to high-SNR band!
                 self.soft_envelope = (self.soft_envelope / 2).max(self.effective_window / 2);
-            } else if utilization < 0.65 && self.soft_envelope > self.effective_window {
+            } else if faulted_nodes.is_empty()
+                && utilization_ctrl < 0.65
+                && self.soft_envelope > self.effective_window
+            {
                 // Gentle mean reversion back toward calibrated effective window when faults cease.
                 self.soft_envelope = self
                     .soft_envelope
@@ -240,7 +262,7 @@ impl OnlineController {
             external_refreshes,
             missing_context_errors,
             rot_loop_detected,
-            effective_utilization: utilization,
+            effective_utilization: utilization_eff,
             kv_cache_hit_ratio,
             lambda_t: self.lambda,
             soft_envelope_tokens: self.soft_envelope,

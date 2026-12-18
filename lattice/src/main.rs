@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[derive(Parser)]
 #[command(
     name = "lattice",
-    version = "0.0.1",
+    version = "0.0.2",
     about = "LATTICE: Universal Zero-LLM Mathematical Context Management Engine & Benchmark Arena"
 )]
 struct Cli {
@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 7-workload x 7-strategy benchmark arena (LATTICE vs 6 baselines)
+    /// Run full 9-workload x 9-strategy benchmark arena (LATTICE v0.0.2 vs v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -83,10 +83,17 @@ fn main() -> Result<()> {
 
 fn run_tools_demo() -> Result<()> {
     let mut engine = LatticeEngine::new(
-        "You are a universal agent powered by LATTICE.",
+        "You are a universal agent powered by LATTICE.\nTimestamp: 2026-12-18T19:00:00Z",
         ModelSpec::anthropic_200k(),
         AblationConfig::default(),
     )?;
+
+    // 0. Register hierarchical DOX contracts (never mutates Zone 0!).
+    let dox_ack = engine.execute_tool(HarnessToolCall::RegisterContract {
+        scope_path: "src".to_string(),
+        markdown: "# src DOX\n## Local Contracts\n- Keep query latency below 25ms\n## Verification\n- `just test`\n".to_string(),
+    })?;
+    println!("RegisterContract => {dox_ack:?}");
 
     // 1. Register dormant tools/skills (0 baseline tokens) & TTSR rules (0 baseline tokens).
     engine.register_catalog_entry(&CatalogEntry {
@@ -206,7 +213,9 @@ fn run_tools_demo() -> Result<()> {
         })?;
     }
 
-    // 9. Inspect live controller diagnostics & materialize verified prompt
+    // 9. Inspect active DOX contracts, live controller diagnostics & materialize verified prompt
+    let dox = engine.execute_tool(HarnessToolCall::InspectDoxContracts)?;
+    println!("InspectDoxContracts => {dox:?}");
     let diag = engine.execute_tool(HarnessToolCall::InspectContextState)?;
     println!("Diagnostics => {diag:?}");
     let prompt = engine.materialize_prompt()?;

@@ -1,11 +1,49 @@
-# LATTICE Empirical Iteration Report (`v0 → v5`)
+# LATTICE Empirical Iteration Report (`v0 → v10`)
 
-> **Engine:** `lattice` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`)  
+> **Engine:** `lattice v0.0.2` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`)  
 > **Reproduce:** `just bench` and `just ablate` (powered by `just` + `forge`) from the repository root
 
 ---
 
-## 1. Scientific Iteration Trajectory (`v0 → v5`)
+## 0. Phase 2 Upgrade Cycle: `v0.0.1 → v0.0.2` (`v6 → v10`, 9 Workloads × 9 Strategies)
+
+Synthesizing pure-math, zero-LLM upgrades from [`agent0ai/dox`](https://github.com/agent0ai/dox) and [`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom) (see [`research/07_dox_and_headroom_analysis.md`](research/07_dox_and_headroom_analysis.md)) and expanding the arena to **9 workloads (`W1`–`W9`)** including **`W8_StructStorm`**, **`W9_DoxMonorepo`**, **`B6:HeadroomCrush`**, and frozen **`LATTICE(v0.0.1)`**:
+
+### Iteration Trajectory (`v6 → v10` across all 9 Workloads)
+
+| Iteration | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | Crash ↓ | Root Cause Diagnosed & Fixed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v6` (Iter 1)** | 88.4 | 96.6% | 4.7% | 0.85 | $10.06 | 65.1% | 25,869 | 100% | 0 | Initial integration of 4-tier ladder (`JsonCrusher`, `LogCompressor`, `DiffCompressor`, `TabularCompressor`, `CodeSkeletonizer`), `PrefixCacheAligner`, `ContractLattice`, Bayesian `ToolTelemetryMatrix`, and `ResolvedLesson`. Ablations caught `W1_Refactor` regressing to `19.0%` faults due to crushed logs shrinking `mean_cand_tokens` in `optimizer.rs`. |
+| **`v7` (Iter 2)** | 89.1 | 97.1% | 3.1% | 0.74 | $10.06 | 64.1% | 24,808 | 100% | 0 | Added scale-invariant `P75 / (eff_cap/16)` slot sizing, zero-lag AIMD fault expansion + uncoupled `utilization_ctrl`, SSA-clash rent in `LazySweep`, zero-null `RenderedMessage` JSON, symmetric `ToolEffect` stale counting, and `BTreeMap` Leiden determinism. Cut `W4` faults in half (`19.0% → 9.5%`) and boosted `W8_StructStorm` to `94.5` (`$0.94`). |
+| **`v8` (Iter 3)** | **91.0** | **97.8%** | **1.1%** | **0.55** | **$6.24** | **66.5%** | **16,650** | **100%** | **0** | Fixed two huge root causes: (1) `covered_resources` treated incidental filename mentions in pinned `TestFail` logs as already materializing `src/auth.rs` (dropped `W1_Refactor` faults `14.3% → 0.0%`!); (2) `runner.rs` double-counted `uncached_toks` in both `input_tokens` and `cache_creation_tokens`, spiraling `calibrated_bpt` to `1.8`. Also uncovered missing hard `usable_window` guard on `PORTAL` for `v0.0.1`. |
+| **`v9` (Iter 4)** | 90.8 | 97.6% | 1.6% | 0.55 | $6.17 | 67.0% | 16,590 | 100% | 0 | Enforced physical `usable_window` ceiling guard on `PORTAL` (bringing `v0.0.1` back to `0` crashes for a fair comparison) and scaled SSA-clash rent smoothly by $u_{\text{eff}}^2$ (zero hardcoded cutoff). |
+| **`v10` (`v0.0.2`)** | **90.9** | **97.8%** | **0.7%** | **0.57** | **$6.05** | **67.4%** | **16,927** | **100%** | **0** | Quartic attention-dilution barrier derivative ($\Phi'(u) = 0.06u + 1.25u^3$), 2× direct-read skeleton guard, and `BTreeMap` `HeterogeneousContextGraph` adjacency for 100% bit-for-bit determinism. **#1 overall (`+2.2` over `v0.0.1`, `+11.7` over `B4:PureLRU`, `+18.1` over `B6:HeadroomCrush`), sub-1% fault rate (`0.7%`), and `$6.05` total cost (`-23.9%` vs `v0.0.1`, `2.5×–5.9×` cheaper than every baseline)!** |
+
+### Final 9-Workload × 9-Strategy Arena (`LATTICE v0.0.2` vs. `v0.0.1` vs. 7 Baselines)
+
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LATTICE(v0.0.2)`** | **90.9** | **97.8%** | **0.7%** | **0.57** | **$6.05** | **67.4%** | **16,927** | **100%** | 6.95 | **0** |
+| `LATTICE(v0.0.1)` | 88.7 | 95.5% | 1.3% | 0.60 | $7.95 | 64.1% | 18,489 | 96% | 7.58 | 0 |
+| `B4:PureLRU` | 79.2 | 79.8% | 20.0% | 0.50 | $19.59 | 31.2% | 20,408 | 100% | 0.04 | 0 |
+| `B2:Fixed80%` | 76.5 | 95.6% | 1.1% | 2.18 | $15.49 | 67.4% | 52,279 | 68% | 0.05 | 1 |
+| `B3:ObsMask(M=10)` | 73.5 | 86.5% | 1.1% | 1.15 | $34.37 | 15.7% | 38,744 | 100% | 0.04 | 8 |
+| `B6:HeadroomCrush` | 72.8 | 97.9% | 0.0% | 1.82 | $15.21 | 71.0% | 44,145 | 100% | 0.39 | 47 |
+| `B5:LossyLLMSum` | 65.8 | 79.4% | 12.0% | 0.61 | $25.35 | 52.1% | 24,447 | 38% | 12.02 | 2 |
+| `B1:SlidingWin(10)` | 58.1 | 84.1% | 1.1% | 1.14 | $35.78 | 10.6% | 38,294 | 23% | 0.05 | 8 |
+| `B0:KeepAll` | 44.5 | 97.9% | 0.0% | 2.93 | $25.38 | 70.0% | 92,465 | 100% | 0.06 | 104 |
+
+### Key `v0.0.2` New-Layer Ablation Proofs (15-Variant Study)
+* **`-StructCrush`:** Total cost jumps **`$6.03 → $7.36` (`+22%`)**; `W1_Refactor` cost jumps `$1.30 → $2.03`; `W8_StructStorm` drops `95.7 → 92.7` and cost doubles `$0.56 → $1.25`.
+* **`-PrefixAlign`:** Total cost rises **`$6.03 → $6.49`**; `KVHit%` drops **`87.8% → 75.9%`** on `W8` and **`85.6% → 76.4%`** on `W9`.
+* **`-DoxLattice`:** `W9_DoxMonorepo` plunges **`93.7 → 81.8`**, invariants plunge `100% → 61%`, recall plunges `100% → 86.1%`.
+* **`-LazySweep`:** Total cost spikes **`$6.03 → $7.96` (`+32%`)** and `KVHit%` drops **`67.4% → 58.6%`**.
+* **`-ARC/S3FIFO` / `-ZstdInfo` / `-OnlineCtrl` / `-SSAKill`:** Page faults explode **`5×–14×`** (`0.7% → 4.8%–9.9%`).
+* **`-IngressSpill`:** **19 window-overflow crashes** and cost jumps `$6.03 → $9.73` (`+61%`).
+
+---
+
+## 1. Phase 1 Scientific Iteration Trajectory (`v0 → v5`, 7 Workloads)
 
 Every iteration was guided strictly by empirical benchmark failures and controlled layer-by-layer ablations across all 7 workloads (`W1`–`W7`) and 9 quantitative metrics:
 

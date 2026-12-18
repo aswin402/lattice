@@ -22,7 +22,7 @@ pub fn run_lattice_on_workload(
     let mut samples: Vec<TurnSample> = Vec::with_capacity(workload.steps.len());
     let mut crashes = 0usize;
 
-    for step in &workload.steps {
+    for (step_idx, step) in workload.steps.iter().enumerate() {
         let t0 = Instant::now();
         let is_read = matches!(
             &step.event,
@@ -63,23 +63,26 @@ pub fn run_lattice_on_workload(
         };
 
         // Feed authoritative simulated API usage back into Layer 7 calibrator.
+        // Partition uncached tokens cleanly (matching Anthropic/OpenAI billing: never double-count
+        // `uncached_toks` in both `input_tokens` and `cache_creation_tokens`!).
+        let (api_input, api_cache_create) = if model.pricing.supports_prefix_cache {
+            (0, uncached_toks)
+        } else {
+            (uncached_toks, 0)
+        };
         engine.report_api_usage(
             prompt.canonical_wire_bytes_len,
             ApiUsageReport {
-                input_tokens: uncached_toks,
+                input_tokens: api_input,
                 cache_read_tokens: shared_toks,
-                cache_creation_tokens: if model.pricing.supports_prefix_cache {
-                    uncached_toks
-                } else {
-                    0
-                },
+                cache_creation_tokens: api_cache_create,
                 output_tokens: 180,
             },
         );
 
-        // Ground-truth oracle recall: check live materialized resources (non-stubbed Full spans).
+        // Ground-truth oracle recall: check live materialized resources AND exact prompt needles!
         let live_resources = engine.materialized_live_resources();
-        let recall = if step.oracle_needed_resources.is_empty() {
+        let res_recall = if step.oracle_needed_resources.is_empty() {
             1.0
         } else {
             let hits = step
@@ -88,6 +91,29 @@ pub fn run_lattice_on_workload(
                 .filter(|r| live_resources.contains(*r))
                 .count();
             hits as f64 / step.oracle_needed_resources.len() as f64
+        };
+        let recall = if let Some(needles) = workload.step_needles.get(&step_idx) {
+            if needles.is_empty() {
+                res_recall
+            } else {
+                let needle_hits = needles
+                    .iter()
+                    .filter(|needle| {
+                        prompt
+                            .messages
+                            .iter()
+                            .any(|m| m.content.contains(needle.as_str()))
+                    })
+                    .count();
+                let n_rec = needle_hits as f64 / needles.len() as f64;
+                if step.oracle_needed_resources.is_empty() {
+                    n_rec
+                } else {
+                    0.5 * res_recall + 0.5 * n_rec
+                }
+            }
+        } else {
+            res_recall
         };
 
         // Ground-truth constraint retention.
@@ -103,21 +129,31 @@ pub fn run_lattice_on_workload(
             hits as f64 / step.oracle_required_constraints.len() as f64
         };
 
-        // Count genuinely stale Full snapshots remaining visible to the model.
-        // Note: on PORTAL engines, dead spans are masked out at attention time -> 0 stale distraction!
+        // Count genuinely stale materialized Read/Write snapshots remaining visible to the model
+        // (100% symmetric with `baselines.rs`: checks actual `ToolEffect::Read | Write` keys,
+        // NOT incidental filename mentions inside log error strings!).
         let mut stale_tokens = 0usize;
         let mut seen_res: HashSet<String> = HashSet::new();
         for node in engine.ledger().active_nodes().into_iter().rev() {
-            if matches!(&node.kind, NodeKind::ToolSpan(ts) if ts.is_full()) {
-                let mut is_older_dup = false;
-                for r in &node.referenced_resources {
-                    let rs = r.to_string();
-                    if !seen_res.insert(rs) {
-                        is_older_dup = true;
+            if let NodeKind::ToolSpan(ts) = &node.kind {
+                if ts.is_full() {
+                    let mut is_older_dup = false;
+                    for eff in &ts.effects {
+                        let key_opt = match eff {
+                            ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } => {
+                                Some(key.to_string())
+                            }
+                            _ => None,
+                        };
+                        if let Some(rs) = key_opt {
+                            if !seen_res.insert(rs) {
+                                is_older_dup = true;
+                            }
+                        }
                     }
-                }
-                if is_older_dup && !model.pricing.supports_portal_visibility {
-                    stale_tokens += node.active_token_count();
+                    if is_older_dup && !model.pricing.supports_portal_visibility {
+                        stale_tokens += node.active_token_count();
+                    }
                 }
             }
         }
@@ -159,7 +195,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 7-workload x 7-strategy benchmark arena (LATTICE vs 6 baselines).
+/// Runs the complete 9-workload x 9-strategy benchmark arena (LATTICE v0.0.2 vs v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -168,7 +204,12 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
             all_results.push(run_baseline(base, wl));
         }
         all_results.push(run_lattice_on_workload(
-            "LATTICE(Full)",
+            "LATTICE(v0.0.1)",
+            AblationConfig::v0_0_1_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.2)",
             AblationConfig::default(),
             wl,
         )?);
@@ -180,11 +221,40 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:Full", AblationConfig::default()),
+        ("LATTICE:v0.0.2", AblationConfig::default()),
+        ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
         (
             "LATTICE:RandSki",
             AblationConfig {
                 randomized_ski_rental: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-StructCrush",
+            AblationConfig {
+                enable_structural_crushing: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-PrefixAlign",
+            AblationConfig {
+                enable_prefix_aligner: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-DoxLattice",
+            AblationConfig {
+                enable_contract_lattice: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-ToolTOIN",
+            AblationConfig {
+                enable_tool_telemetry: false,
                 ..Default::default()
             },
         ),

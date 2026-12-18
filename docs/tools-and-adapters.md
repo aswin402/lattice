@@ -19,8 +19,10 @@ Invoke any tool via `LatticeEngine::execute_tool(call)`:
 | `SwitchBranch { branch_name }` | $O(1)$ | Switch active trajectory branch cleanly |
 | `RewindContext { target_node }` | $O(1)$ | Non-destructive branch rewind to an earlier ancestor (resets TTSR fired rules) |
 | `GenerateRepoMap { files, active_files, active_symbols, token_budget }` | Near-linear | Aider-inspired zero-LLM Personalized PageRank + binary-search packed Repository Map |
-| `SpawnSubagent { ... }` | $O(|R|)$ | Launches an isolated child subagent with physically filtered tools, write locks, and zero-copy Merkle discovery pointers |
+| `SpawnSubagent { ... }` | $O(|R|)$ | Launches an isolated child subagent with physically filtered tools, write locks, zero-copy Merkle discovery pointers, and inherited verified Failure→Fix lessons |
 | `CommitSubagentHandoff { handoff }` | $O(|R|)$ | Validates typed handoff findings/evidence, commits results, and releases exclusive write locks |
+| `RegisterContract { scope_path, markdown }` | $O(|P|)$ | Parses and registers a hierarchical DOX `AGENTS.md` scoped contract (with non-weakening invariants & verification command) without mutating Zone 0 |
+| `InspectDoxContracts` | $O(|S|)$ | Returns currently active path-walked DOX scoped contracts and any SSA-dirty contract drift reminders |
 
 ---
 
@@ -29,6 +31,11 @@ Invoke any tool via `LatticeEngine::execute_tool(call)`:
 ### Progressive Tool & Skill Router (`features/tools_router.rs`)
 * **Root Prefix Stability:** Core Zone 0 tools are sorted canonically and frozen at session init.
 * **MCP Scale Immunity:** Register 20–500+ MCP tools or 3-level `SKILL.md` skills into SQLite FTS5 at **0 baseline prompt tokens**. Only discovered extensions (capped by `max_active_extensions`) render at the prompt tail, eliminating LongFuncEval parameter-mismatch collapse (95% → 65% at 20+ tools) and Bug B4 cache invalidation.
+
+### Hierarchical DOX Contract Semilattice (`features/contracts.rs`) & Online Bayesian TOIN (`features/telemetry.rs`)
+* **Path-Walk Scoping (`ContractLattice`):** Any `ToolEffect::Read`/`Write` on `crates/auth/src/jwt.rs` auto-walks `root → crates → crates/auth` into Zone 3 (0 Zone-0 KV-cache busts), enforcing monotone non-weakening root safety rules and flagging mutated scopes as `DirtyContractsNeedDoxPass` until their `Verification` command passes.
+* **Self-Calibrating Bayesian TOIN (`ToolTelemetryMatrix`):** Tracks per-`(tool_name, ContentKind)` post-crush `FetchArtifact` unfold rates via a Beta(1, 3) posterior and forward-referenced JSON keys—automatically relaxing compression aggressiveness for fault-prone tools with zero hardcoded rules.
+* **PrefixCacheAligner (`features/prefix_aligner.rs`):** Extracts volatile timestamps, UUIDs, JWTs, and hex nonces from Zone 0 into canonical placeholders, hoists live bindings into Zone 3, and cryptographically audits the Byte-Faithful Frozen Prefix Invariant.
 
 ### Time-Traveling Stream Rules — TTSR (`features/ttsr.rs`)
 * Register dormant regex-guarded engineering rules (`StreamRuleSpec`) occupying **0 baseline tokens**.

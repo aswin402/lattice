@@ -222,7 +222,9 @@ impl StubMeta {
     }
 }
 
-/// Materialized or stubbed outcome inside a session-typed `ToolSpan`.
+/// Materialized, structurally crushed, or stubbed outcome inside a session-typed `ToolSpan`.
+/// Implements the 4-tier Multi-Resolution Ladder (with `FoldNode`):
+///   Tier 0 (`Full`, rank 2) -> Tier 1 (`Crushed`, rank 1) -> Tier 2 (`Stub`, rank 0) -> Tier 3 (`Fold`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     Full {
@@ -231,6 +233,17 @@ pub enum Outcome {
         ssa_version: Option<SsaVersion>,
         raw_bytes: usize,
         token_count: usize,
+    },
+    Crushed {
+        hash: ArtifactHash,
+        body: String,
+        content_kind: crate::transform::ContentKind,
+        ssa_version: Option<SsaVersion>,
+        raw_bytes: usize,
+        original_tokens: usize,
+        token_count: usize,
+        preserved_signals: usize,
+        lossless: bool,
     },
     Stub {
         hash: ArtifactHash,
@@ -243,23 +256,50 @@ pub enum Outcome {
 impl Outcome {
     pub fn hash(&self) -> &ArtifactHash {
         match self {
-            Self::Full { hash, .. } | Self::Stub { hash, .. } => hash,
+            Self::Full { hash, .. } | Self::Crushed { hash, .. } | Self::Stub { hash, .. } => hash,
         }
     }
 
     pub fn token_count(&self) -> usize {
         match self {
-            Self::Full { token_count, .. } | Self::Stub { token_count, .. } => *token_count,
+            Self::Full { token_count, .. }
+            | Self::Crushed { token_count, .. }
+            | Self::Stub { token_count, .. } => *token_count,
         }
     }
 
+    /// True if payload content is inline/materialized (`Full` or `Crushed`) rather than collapsed to a tiny `Stub`.
     pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full { .. } | Self::Crushed { .. })
+    }
+
+    pub fn is_raw_full(&self) -> bool {
         matches!(self, Self::Full { .. })
+    }
+
+    pub fn is_crushed(&self) -> bool {
+        matches!(self, Self::Crushed { .. })
+    }
+
+    /// Well-founded ordinal rank for Theorem 6.2 Strong Normalization (`Full=2 > Crushed=1 > Stub=0`).
+    pub fn resolution_rank(&self) -> usize {
+        match self {
+            Self::Full { .. } => 2,
+            Self::Crushed { .. } => 1,
+            Self::Stub { .. } => 0,
+        }
+    }
+
+    pub fn ssa_version(&self) -> Option<SsaVersion> {
+        match self {
+            Self::Full { ssa_version, .. } | Self::Crushed { ssa_version, .. } => *ssa_version,
+            Self::Stub { meta, .. } => meta.ssa_version,
+        }
     }
 
     pub fn render_text(&self) -> String {
         match self {
-            Self::Full { body, .. } => {
+            Self::Full { body, .. } | Self::Crushed { body, .. } => {
                 if body.is_empty() {
                     "[empty tool output]".to_string()
                 } else {
@@ -690,6 +730,15 @@ pub enum TurnEvent {
     ModelSwitch {
         new_spec: ModelSpec,
     },
+    /// Host harness re-rendered the Zone-0 system prompt (possibly containing volatile timestamps/UUIDs/nonces).
+    SystemPromptRefresh {
+        new_system_prompt: String,
+    },
+    /// Registers or updates a hierarchical DOX `AGENTS.md` contract for `scope_path`.
+    RegisterContract {
+        scope_path: String,
+        markdown: String,
+    },
     PinNode {
         node_id: NodeId,
     },
@@ -712,6 +761,14 @@ pub struct AblationConfig {
     pub enable_leiden_fold: bool,
     pub enable_online_control: bool,
     pub randomized_ski_rental: bool,
+    /// v0.0.2 Layer 0e: Live-zone ContentRouter + zero-LLM structural compressors (JSON/Log/Diff/Tabular/Code).
+    pub enable_structural_crushing: bool,
+    /// v0.0.2 Layer 6c: PrefixCacheAligner volatile Zone-0 hoisting + byte-faithful frozen-prefix proof.
+    pub enable_prefix_aligner: bool,
+    /// v0.0.2 Layer 2b: Formal DOX hierarchical `AGENTS.md` contract semilattice & drift tracking.
+    pub enable_contract_lattice: bool,
+    /// v0.0.2 Layer 7b: Online Bayesian TOIN per-tool fidelity feedback & forward-reference weighting.
+    pub enable_tool_telemetry: bool,
 }
 
 impl Default for AblationConfig {
@@ -728,6 +785,24 @@ impl Default for AblationConfig {
             enable_leiden_fold: true,
             enable_online_control: true,
             randomized_ski_rental: false,
+            enable_structural_crushing: true,
+            enable_prefix_aligner: true,
+            enable_contract_lattice: true,
+            enable_tool_telemetry: true,
+        }
+    }
+}
+
+impl AblationConfig {
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2 layers disabled)
+    /// for direct apples-to-apples benchmark regression & gain measurement.
+    pub fn v0_0_1_reference() -> Self {
+        Self {
+            enable_structural_crushing: false,
+            enable_prefix_aligner: false,
+            enable_contract_lattice: false,
+            enable_tool_telemetry: false,
+            ..Self::default()
         }
     }
 }

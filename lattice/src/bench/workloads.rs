@@ -23,6 +23,8 @@ pub struct BenchmarkWorkload {
     pub system_prompt: String,
     pub model: ModelSpec,
     pub steps: Vec<TraceStep>,
+    /// Ground-truth exact substring needles that MUST remain visible in the materialized prompt at step `idx`.
+    pub step_needles: BTreeMap<usize, Vec<String>>,
 }
 
 fn synthetic_code_file(module: &str, version: usize, lines: usize) -> String {
@@ -53,7 +55,7 @@ fn synthetic_verbose_log(repeat_blocks: usize, needle_line: usize, error_msg: &s
     out
 }
 
-/// Generates all 7 comprehensive benchmark workloads (W1-W7).
+/// Generates all 9 comprehensive benchmark workloads (W1-W9).
 pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     let mut list = vec![
         build_w1_long_refactor(ModelSpec::anthropic_200k()),
@@ -68,6 +70,10 @@ pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     w7_portal.id = "W7_Portal".to_string();
     w7_portal.name = "W7: Refactor under PORTAL Visibility Masks (P_buy=0)".to_string();
     list.push(w7_portal);
+    // W8: Structured JSON/Log/Diff/Tabular + Volatile Zone-0 Prefix Storm (Headroom comparison).
+    list.push(build_w8_structured_storm(ModelSpec::anthropic_200k()));
+    // W9: Hierarchical DOX Monorepo Scope Switching & Contract Drift (DOX comparison).
+    list.push(build_w9_dox_monorepo(ModelSpec::openai_200k()));
     list
 }
 
@@ -272,6 +278,7 @@ pub fn build_w1_long_refactor(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are a senior Rust systems engineer refactoring an authentication stack.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
     }
 }
 
@@ -385,6 +392,7 @@ pub fn build_w2_log_spill_torture(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are a CI build debugger locating buried compiler errors.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
     }
 }
 
@@ -502,6 +510,7 @@ pub fn build_w3_scan_plus_anchor(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are auditing repository plugins against core specifications.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
     }
 }
 
@@ -564,6 +573,7 @@ pub fn build_w4_cyclic_edit_loop(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are optimizing a tight 7-module kernel loop.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
     }
 }
 
@@ -642,6 +652,7 @@ pub fn build_w5_abrupt_phase_shift(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are a full-stack engineer handling multi-phase tasks.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
     }
 }
 
@@ -841,5 +852,527 @@ pub fn build_w6_adversarial_stress(model: ModelSpec) -> BenchmarkWorkload {
         system_prompt: "You are validating protocol safety invariants.".to_string(),
         model,
         steps,
+        step_needles: BTreeMap::new(),
+    }
+}
+
+fn synthetic_json_telemetry_batch(batch: usize, rows: usize) -> String {
+    let mut items = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let (status, latency, err) = if i == 117 {
+            // Pure numeric MAD outlier (not flagged by error keyword!)
+            ("healthy", 9840 + batch * 10, serde_json::Value::Null)
+        } else if (145..160).contains(&i) {
+            // Sequential regime change-point (CUSUM + state transition!)
+            ("degraded", 420 + (i % 7), serde_json::Value::Null)
+        } else if i == 173 {
+            // Buried error record
+            (
+                "error",
+                1280,
+                serde_json::Value::String(format!("deadlock_detected_batch_{batch}")),
+            )
+        } else {
+            ("healthy", 14 + (i % 9), serde_json::Value::Null)
+        };
+        items.push(json!({
+            "service": "checkout-api",
+            "region": "us-east-1",
+            "env": "prod",
+            "req_idx": i,
+            "shard": format!("shard-{:02}", i % 8),
+            "status": status,
+            "latency_ms": latency,
+            "error": err,
+        }));
+    }
+    serde_json::to_string_pretty(&json!({
+        "batch_id": batch,
+        "total": rows,
+        "events": items
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+fn synthetic_unified_diff_with_lockfile(rev: usize) -> String {
+    let mut out = String::new();
+    out.push_str("diff --git a/src/auth.rs b/src/auth.rs\n");
+    out.push_str("index 1a2b3c4..5d6e7f8 100644\n");
+    out.push_str("--- a/src/auth.rs\n");
+    out.push_str("+++ b/src/auth.rs\n");
+    out.push_str("@@ -40,22 +40,24 @@ pub fn validate_session(claim: &Claim) -> Result<()> {\n");
+    for c in 0..10 {
+        out.push_str(&format!("     let unchanged_guard_{c} = claim.scope_id();\n"));
+    }
+    out.push_str("-    let ok = legacy_check(claim);\n");
+    out.push_str(&format!("+    verify_token_expiry_rev_{rev}(claim)?;\n"));
+    out.push_str("+    audit_session_refresh(claim);\n");
+    for c in 10..20 {
+        out.push_str(&format!("     let unchanged_tail_{c} = claim.issuer();\n"));
+    }
+    // Massive lockfile churn noise
+    out.push_str("diff --git a/Cargo.lock b/Cargo.lock\n");
+    out.push_str("--- a/Cargo.lock\n");
+    out.push_str("+++ b/Cargo.lock\n");
+    out.push_str("@@ -1,240 +1,240 @@\n");
+    for k in 0..220 {
+        out.push_str(&format!("-checksum = \"aaaa{:04x}bbbb{:04x}cccc{:04x}\"\n", k, k + 1, k + 2));
+        out.push_str(&format!("+checksum = \"dddd{:04x}eeee{:04x}ffff{:04x}\"\n", k, k + 1, k + 2));
+    }
+    out
+}
+
+fn synthetic_csv_metrics(rows: usize, spike_row: usize) -> String {
+    let mut out = String::from("cluster,region,node_id,cpu_pct,mem_mb,p99_ms,state\n");
+    for i in 0..rows {
+        if i == spike_row {
+            out.push_str("prod-core,eu-west-1,node-eu-7,99.4,15800,9942,degraded\n");
+        } else {
+            out.push_str(&format!(
+                "prod-core,eu-west-1,node-eu-{},22.{},4120,{},ok\n",
+                i % 6,
+                i % 9,
+                18 + (i % 7)
+            ));
+        }
+    }
+    out
+}
+
+/// W8: Structured Telemetry, JSON API Arrays, Massive Diffs, CSV Tables, Drain CI Logs
+/// & Volatile Zone-0 Prefix Refresh Storm (tests Headroom-class workloads + Zone-0 hoisting + SSA/LazySweep!).
+pub fn build_w8_structured_storm(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let constraints = vec![
+        "Never drop buried latency outliers or deadlock errors".to_string(),
+        "Preserve zero-downtime migration invariants".to_string(),
+    ];
+
+    let initial_sys = "You are a Staff SRE & Rust systems agent.\nTimestamp: 2026-12-18T18:50:00Z\nSession: 550e8400-e29b-41d4-a716-446655440000\nFollow all verification rules strictly.".to_string();
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Investigate checkout-api latency spikes, deadlock_detected errors, and verify_token_expiry diff across production telemetry.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    let auth_key = ResourceKey::file("src/auth.rs");
+    let checkout_key = ResourceKey::file("src/checkout.rs");
+    let mut call_seq = 1u64;
+
+    // Seed core source files
+    for (m, key) in [("auth", &auth_key), ("checkout", &checkout_key)] {
+        let body = synthetic_code_file(m, 1, 28);
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": format!("src/{m}.rs")}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: key.clone(),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        call_seq += 1;
+    }
+
+    // 8 realistic operational waves combining volatile Zone-0 refreshes + JSON arrays + Diffs + CSV + CI Logs + File Edits!
+    for wave in 0..8 {
+        // 1. Host harness re-renders Zone 0 with rotating timestamp + UUID!
+        let ts = format!("2026-12-18T18:{:02}:{:02}Z", 51 + wave / 2, (wave * 7) % 60);
+        let uuid = format!("550e8400-e29b-41d4-a716-44665544{:04}", wave + 1);
+        let idx_refresh = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::SystemPromptRefresh {
+                new_system_prompt: format!(
+                    "You are a Staff SRE & Rust systems agent.\nTimestamp: {ts}\nSession: {uuid}\nFollow all verification rules strictly."
+                ),
+            },
+            oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        // Even after hoisting, the live timestamp MUST still be visible in the prompt!
+        step_needles.insert(idx_refresh, vec![ts]);
+
+        // 2. Massive 200-row JSON API response with MAD outlier + CUSUM regime shift + error row
+        let json_payload = synthetic_json_telemetry_batch(wave, 200);
+        let idx_json = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "query_telemetry_json".to_string(),
+                args_json: json!({"service": "checkout-api", "batch": wave, "fields": ["latency_ms", "status", "error"]}),
+                raw_output: json_payload,
+                effects: vec![ToolEffect::Command {
+                    command: "query_telemetry_json".to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(
+            idx_json,
+            vec![
+                format!("{}", 9840 + wave * 10),
+                "degraded".to_string(),
+                format!("deadlock_detected_batch_{wave}"),
+            ],
+        );
+        call_seq += 1;
+
+        // 3. Assistant references `latency_ms` & `status` (TOIN forward-reference learning!)
+        steps.push(TraceStep {
+            event: TurnEvent::AssistantMessage {
+                text: format!("Inspecting latency_ms outlier and degraded status on checkout-api wave {wave}."),
+                reasoning: None,
+                is_hypothesis: false,
+            },
+            oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+
+        // 4. Massive unified git diff mixing real auth.rs changes + 440-line Cargo.lock noise
+        let diff_payload = synthetic_unified_diff_with_lockfile(wave);
+        let idx_diff = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "git_diff".to_string(),
+                args_json: json!({"rev": wave}),
+                raw_output: diff_payload,
+                effects: vec![ToolEffect::Command {
+                    command: "git diff".to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(idx_diff, vec![format!("verify_token_expiry_rev_{wave}")]);
+        call_seq += 1;
+
+        // 5. Large CSV node telemetry table (160 rows, buried spike on row 109)
+        let csv_payload = synthetic_csv_metrics(160, 109);
+        let idx_csv = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "cluster_metrics_csv".to_string(),
+                args_json: json!({"cluster": "prod-core", "wave": wave}),
+                raw_output: csv_payload,
+                effects: vec![ToolEffect::Command {
+                    command: "cluster_metrics_csv".to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(idx_csv, vec!["node-eu-7".to_string(), "9942".to_string()]);
+        call_seq += 1;
+
+        // 6. Verbose CI build/test log (350 lines) failing -> edit src/checkout.rs -> test pass (Causal Failure->Fix!)
+        let fail_log = synthetic_verbose_log(
+            350,
+            190,
+            &format!("deadlock retry guard missing in checkout wave {wave}"),
+        );
+        let idx_log = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "run_tests".to_string(),
+                args_json: json!({"target": "checkout_suite"}),
+                raw_output: fail_log,
+                effects: vec![ToolEffect::TestFail {
+                    target: "checkout_suite".to_string(),
+                    signature: format!("deadlock_retry_wave_{wave}"),
+                }],
+                is_error: true,
+                error_signature: Some(format!("deadlock_retry_wave_{wave}")),
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone(), checkout_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(
+            idx_log,
+            vec![format!("deadlock retry guard missing in checkout wave {wave}")],
+        );
+        call_seq += 1;
+
+        // Edit src/checkout.rs (creates stale snapshots for baselines without SSA kill!)
+        let updated_checkout = synthetic_code_file("checkout", wave + 2, 28);
+        let ch_hash = MerkleStore::hash_bytes(updated_checkout.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "edit_file".to_string(),
+                args_json: json!({"path": "src/checkout.rs", "rev": wave + 2}),
+                raw_output: updated_checkout,
+                effects: vec![ToolEffect::Write {
+                    key: checkout_key.clone(),
+                    content_hash: ch_hash,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone(), checkout_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: [checkout_key.clone()].into_iter().collect(),
+        });
+        call_seq += 1;
+
+        // Test pass resolves failure and records causal Failure->Fix lesson!
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w8_{call_seq}"),
+                tool_name: "run_tests".to_string(),
+                args_json: json!({"target": "checkout_suite"}),
+                raw_output: format!("test checkout_suite wave {wave} ... ok (0 failed)"),
+                effects: vec![ToolEffect::TestPass {
+                    target: "checkout_suite".to_string(),
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [auth_key.clone(), checkout_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: [checkout_key.clone()].into_iter().collect(),
+        });
+        call_seq += 1;
+    }
+
+    BenchmarkWorkload {
+        id: "W8_StructStorm".to_string(),
+        name: "W8: JSON/Diff/CSV/Log + Volatile Zone-0 Prefix Storm".to_string(),
+        system_prompt: initial_sys,
+        model,
+        steps,
+        step_needles,
+    }
+}
+
+/// W9: Hierarchical DOX Monorepo Scope Switching, Non-Weakening Invariants & Edit Drift Tracking.
+pub fn build_w9_dox_monorepo(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+
+    let root_rule = "Never bypass tenant isolation across any crate".to_string();
+    let auth_rule = "All JWT access tokens must enforce 15m TTL".to_string();
+    let billing_rule = "Use integer minor-unit cents for every ledger entry".to_string();
+    let search_rule = "Bound BM25 index scoring to O(k log n) without scans".to_string();
+
+    let root_md = format!(
+        "# Root DOX Rail\n## Purpose\nMulti-crate Rust monorepo.\n## Non-Weakening Core Contracts\n- {root_rule}\n## Child DOX Index\n- `crates/auth`: authentication\n- `crates/billing`: ledger\n- `crates/search`: FTS index\n"
+    );
+    let auth_md = format!(
+        "# Auth DOX\n## Purpose\nToken verification.\n## Local Contracts\n- {auth_rule}\n## Verification\n- `just test auth`\n"
+    );
+    let billing_md = format!(
+        "# Billing DOX\n## Purpose\nDouble-entry ledger.\n## Local Contracts\n- {billing_rule}\n## Verification\n- `just test billing`\n"
+    );
+    let search_md = format!(
+        "# Search DOX\n## Purpose\nBM25 engine.\n## Local Contracts\n- {search_rule}\n## Verification\n- `just test search`\n"
+    );
+
+    // Register hierarchical DOX contracts
+    for (scope, md) in [
+        ("", root_md),
+        ("crates/auth", auth_md),
+        ("crates/billing", billing_md),
+        ("crates/search", search_md),
+    ] {
+        steps.push(TraceStep {
+            event: TurnEvent::RegisterContract {
+                scope_path: scope.to_string(),
+                markdown: md,
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: Vec::new(),
+            oracle_stale_resources: HashSet::new(),
+        });
+    }
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Implement cross-crate hardening across crates/auth, crates/billing, and crates/search obeying every DOX AGENTS.md contract.".to_string(),
+            constraints: vec![root_rule.clone()],
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: vec![root_rule.clone()],
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    let domains = [
+        ("crates/auth", "jwt", &auth_rule, "just test auth"),
+        ("crates/billing", "ledger", &billing_rule, "just test billing"),
+        ("crates/search", "bm25", &search_rule, "just test search"),
+        ("crates/auth", "refresh", &auth_rule, "just test auth"),
+        ("crates/billing", "invoice", &billing_rule, "just test billing"),
+    ];
+
+    let mut call_seq = 1u64;
+    for (round, (dir, file_stem, local_rule, verify_cmd)) in domains.iter().enumerate() {
+        // Rotating timestamp refresh on Zone 0
+        let ts = format!("2026-12-18T19:{:02}:00Z", round * 5);
+        steps.push(TraceStep {
+            event: TurnEvent::SystemPromptRefresh {
+                new_system_prompt: format!(
+                    "You are a monorepo architect obeying hierarchical DOX contracts.\nCurrentTime: {ts}"
+                ),
+            },
+            oracle_needed_resources: HashSet::new(),
+            oracle_required_constraints: vec![root_rule.clone()],
+            oracle_stale_resources: HashSet::new(),
+        });
+
+        let target_path = format!("{dir}/src/{file_stem}.rs");
+        let target_key = ResourceKey::file(target_path.clone());
+
+        // Read 3 peripheral files in this crate + main file
+        for sub in 0..4 {
+            let p = if sub == 0 {
+                target_path.clone()
+            } else {
+                format!("{dir}/src/helper_{round}_{sub}.rs")
+            };
+            let rk = ResourceKey::file(p.clone());
+            let body = synthetic_code_file(&format!("{file_stem}_{sub}"), 1, 26);
+            let h = MerkleStore::hash_bytes(body.as_bytes());
+            let idx = steps.len();
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w9_{call_seq}"),
+                    tool_name: "read_file".to_string(),
+                    args_json: json!({"path": p}),
+                    raw_output: body,
+                    effects: vec![ToolEffect::Read {
+                        key: rk.clone(),
+                        content_hash: h,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: [rk].into_iter().collect(),
+                oracle_required_constraints: vec![root_rule.clone(), (*local_rule).clone()],
+                oracle_stale_resources: HashSet::new(),
+            });
+            step_needles.insert(idx, vec![root_rule.clone(), (*local_rule).clone()]);
+            call_seq += 1;
+        }
+
+        // Write edit to target file -> triggers SSA kill + DOX DirtyContract flag!
+        let edited_body = synthetic_code_file(file_stem, round + 2, 26);
+        let eh = MerkleStore::hash_bytes(edited_body.as_bytes());
+        let idx_write = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w9_{call_seq}"),
+                tool_name: "edit_file".to_string(),
+                args_json: json!({"path": target_path}),
+                raw_output: edited_body,
+                effects: vec![ToolEffect::Write {
+                    key: target_key.clone(),
+                    content_hash: eh,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [target_key.clone()].into_iter().collect(),
+            oracle_required_constraints: vec![root_rule.clone(), (*local_rule).clone()],
+            oracle_stale_resources: [target_key.clone()].into_iter().collect(),
+        });
+        step_needles.insert(idx_write, vec![root_rule.clone(), (*local_rule).clone()]);
+        call_seq += 1;
+
+        // Large JSON audit output inside the crate
+        let json_audit = synthetic_json_telemetry_batch(round + 10, 120);
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w9_{call_seq}"),
+                tool_name: "audit_scan_json".to_string(),
+                args_json: json!({"crate": dir}),
+                raw_output: json_audit,
+                effects: vec![ToolEffect::Command {
+                    command: "audit_scan_json".to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [target_key.clone()].into_iter().collect(),
+            oracle_required_constraints: vec![root_rule.clone(), (*local_rule).clone()],
+            oracle_stale_resources: [target_key.clone()].into_iter().collect(),
+        });
+        call_seq += 1;
+
+        // Run crate verification command -> clears DOX DirtyContract flag!
+        let pass_log = synthetic_verbose_log(120, 9999, "none");
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w9_{call_seq}"),
+                tool_name: "run_tests".to_string(),
+                args_json: json!({"cmd": verify_cmd}),
+                raw_output: format!("{pass_log}\nPASS: {verify_cmd}"),
+                effects: vec![ToolEffect::Command {
+                    command: (*verify_cmd).to_string(),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [target_key.clone()].into_iter().collect(),
+            oracle_required_constraints: vec![root_rule.clone(), (*local_rule).clone()],
+            oracle_stale_resources: [target_key].into_iter().collect(),
+        });
+        call_seq += 1;
+    }
+
+    BenchmarkWorkload {
+        id: "W9_DoxMonorepo".to_string(),
+        name: "W9: Hierarchical DOX Monorepo Scope Switching & Drift".to_string(),
+        system_prompt: "You are a monorepo architect obeying hierarchical DOX contracts.\nCurrentTime: 2026-12-18T18:55:00Z".to_string(),
+        model,
+        steps,
+        step_needles,
     }
 }

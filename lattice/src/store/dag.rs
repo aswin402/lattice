@@ -220,12 +220,32 @@ impl DagLedger {
             .collect()
     }
 
-    /// Counts how many `ToolSpan` nodes are still `Full` on the active branch (Strong Normalization potential).
+    /// Counts how many `ToolSpan` nodes are still materialized (`Full` or `Crushed`) on the active branch.
     pub fn full_span_count(&self) -> usize {
         self.active_nodes()
             .into_iter()
             .filter(|n| matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.is_full()))
             .count()
+    }
+
+    /// Counts how many `ToolSpan` nodes are in Tier-1 `Crushed` resolution on the active branch.
+    pub fn crushed_span_count(&self) -> usize {
+        self.active_nodes()
+            .into_iter()
+            .filter(|n| matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.outcome.is_crushed()))
+            .count()
+    }
+
+    /// Sums ordinal resolution ranks (`Full=2, Crushed=1, Stub=0`) across active ToolSpans
+    /// (well-founded Strong Normalization potential for Theorem 6.2).
+    pub fn resolution_rank_sum(&self) -> usize {
+        self.active_nodes()
+            .into_iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::ToolSpan(ts) => Some(ts.outcome.resolution_rank()),
+                _ => None,
+            })
+            .sum()
     }
 
     /// Returns map of node_id -> position in active lineage.

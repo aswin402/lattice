@@ -42,7 +42,7 @@ impl RewriteEngine {
         marked_dead: &HashSet<NodeId>,
     ) -> Result<RewriteAudit> {
         let lineage = ledger.active_lineage_ids();
-        let potential_before = (lineage.len(), ledger.full_span_count());
+        let potential_before = (lineage.len(), ledger.resolution_rank_sum());
 
         let mut audit = RewriteAudit {
             potential_before,
@@ -75,22 +75,29 @@ impl RewriteEngine {
             let NodeKind::ToolSpan(ref mut ts) = node.kind else {
                 continue;
             };
-            let Outcome::Full {
-                ref hash,
-                ref body,
-                ssa_version,
-                token_count: old_tokens,
-                ..
-            } = ts.outcome
-            else {
-                continue;
+            let (hash_ref, body_ref, ssa_version, old_tokens) = match &ts.outcome {
+                Outcome::Full {
+                    hash,
+                    body,
+                    ssa_version,
+                    token_count,
+                    ..
+                }
+                | Outcome::Crushed {
+                    hash,
+                    body,
+                    ssa_version,
+                    token_count,
+                    ..
+                } => (hash, body, *ssa_version, *token_count),
+                Outcome::Stub { .. } => continue,
             };
 
             // Theorem 6.3 Zero-Loss Guard: verify payload is safely archived in MerkleStore M before stubbing.
-            if !merkle.contains(hash) {
+            if !merkle.contains(hash_ref) {
                 return Err(LatticeError::InvariantViolation(format!(
                     "zero-loss conservation check failed: hash {} missing from MerkleStore",
-                    hash.0
+                    hash_ref.0
                 )));
             }
 
@@ -113,11 +120,11 @@ impl RewriteEngine {
                 &ts.tool_name,
                 res_label,
                 ssa_version,
-                body,
+                body_ref,
                 node.density_rho,
                 symbols,
             );
-            let rendered = meta.render(hash, &status);
+            let rendered = meta.render(hash_ref, &status);
             let new_tokens = ingress.estimate_tokens(&rendered);
 
             // Only apply rewrite if it strictly saves tokens OR resolves a stale SSA clash!
@@ -128,7 +135,7 @@ impl RewriteEngine {
                     audit.r_stub_applied += 1;
                 }
                 let reclaimed = old_tokens.saturating_sub(new_tokens);
-                let hash_cloned = hash.clone();
+                let hash_cloned = hash_ref.clone();
                 ts.outcome = Outcome::Stub {
                     hash: hash_cloned,
                     meta,
@@ -141,15 +148,15 @@ impl RewriteEngine {
             }
         }
 
-        let potential_after = (ledger.active_lineage_ids().len(), ledger.full_span_count());
+        let potential_after = (ledger.active_lineage_ids().len(), ledger.resolution_rank_sum());
         audit.potential_after = potential_after;
 
-        // Theorem 6.2 Strong Normalization assertion: if any rewrite fired, #Full strictly decreased!
+        // Theorem 6.2 Strong Normalization assertion: if any rewrite fired, ordinal rank strictly decreased!
         if (audit.r_kill_applied + audit.r_stub_applied) > 0
             && potential_after.1 >= potential_before.1
         {
             return Err(LatticeError::InvariantViolation(
-                "strong normalization violated: rewrite did not decrease #Full".to_string(),
+                "strong normalization violated: rewrite did not decrease resolution rank".to_string(),
             ));
         }
 
@@ -192,15 +199,25 @@ impl RewriteEngine {
                 continue;
             };
             if let NodeKind::ToolSpan(ref mut ts) = node.kind {
-                if let Outcome::Full {
-                    ref hash,
-                    ref body,
-                    ssa_version,
-                    token_count: old_tokens,
-                    ..
-                } = ts.outcome
-                {
-                    if !merkle.contains(hash) {
+                let fold_target = match &ts.outcome {
+                    Outcome::Full {
+                        hash,
+                        body,
+                        ssa_version,
+                        token_count,
+                        ..
+                    }
+                    | Outcome::Crushed {
+                        hash,
+                        body,
+                        ssa_version,
+                        token_count,
+                        ..
+                    } => Some((hash.clone(), body.clone(), *ssa_version, *token_count)),
+                    Outcome::Stub { .. } => None,
+                };
+                if let Some((hash, body, ssa_version, old_tokens)) = fold_target {
+                    if !merkle.contains(&hash) {
                         return Err(LatticeError::InvariantViolation(format!(
                             "missing hash {} during R_fold",
                             hash.0
@@ -215,16 +232,15 @@ impl RewriteEngine {
                             .next()
                             .map(ToString::to_string),
                         ssa_version,
-                        body,
+                        &body,
                         node.density_rho,
                         node.extracted_symbols.iter().take(6).cloned().collect(),
                     );
-                    let rendered = meta.render(hash, &status);
+                    let rendered = meta.render(&hash, &status);
                     let new_tokens = ingress.estimate_tokens(&rendered);
                     if new_tokens < old_tokens {
-                        let hash_cloned = hash.clone();
                         ts.outcome = Outcome::Stub {
-                            hash: hash_cloned,
+                            hash,
                             meta,
                             status,
                             token_count: new_tokens,
@@ -280,19 +296,16 @@ impl RewriteEngine {
         let NodeKind::ToolSpan(ref mut ts) = node.kind else {
             return Ok(false);
         };
-        let Outcome::Stub {
-            ref hash,
-            ref meta,
-            ..
-        } = ts.outcome
-        else {
-            return Ok(false);
+        let (hash_cloned, ssa_ver) = match &ts.outcome {
+            Outcome::Stub { hash, meta, .. } => (hash.clone(), meta.ssa_version),
+            Outcome::Crushed {
+                hash, ssa_version, ..
+            } => (hash.clone(), *ssa_version),
+            Outcome::Full { .. } => return Ok(false),
         };
-        let restored_body = merkle.get(hash)?;
+        let restored_body = merkle.get(&hash_cloned)?;
         let raw_bytes = restored_body.len();
         let token_count = ingress.estimate_tokens(&restored_body);
-        let hash_cloned = hash.clone();
-        let ssa_ver = meta.ssa_version;
         ts.outcome = Outcome::Full {
             hash: hash_cloned,
             body: restored_body,

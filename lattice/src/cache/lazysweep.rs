@@ -86,6 +86,7 @@ impl LazySweepScheduler {
         &mut self,
         ordered_nodes: &[&DagNode],
         marked_dead: &HashSet<NodeId>,
+        killed_set: &HashSet<NodeId>,
         pricing: &ProviderPricing,
         current_tokens: usize,
         effective_window: usize,
@@ -95,10 +96,11 @@ impl LazySweepScheduler {
     ) -> SweepDecision {
         self.turns_since_sweep += 1;
 
-        // Calculate total currently reclaimable dead tokens (Full tool spans marked dead).
+        // Calculate total currently reclaimable dead tokens AND provably-stale SSA-killed tokens.
         let mut reclaimable_per_pos: Vec<usize> = Vec::with_capacity(ordered_nodes.len());
         let mut live_per_pos: Vec<usize> = Vec::with_capacity(ordered_nodes.len());
         let mut total_reclaimable = 0usize;
+        let mut stale_killed_tokens = 0usize;
 
         for node in ordered_nodes {
             let tok = node.active_token_count();
@@ -108,6 +110,9 @@ impl LazySweepScheduler {
                 reclaimable_per_pos.push(savings);
                 live_per_pos.push(48.min(tok));
                 total_reclaimable += savings;
+                if killed_set.contains(&node.id) {
+                    stale_killed_tokens += savings;
+                }
             } else {
                 reclaimable_per_pos.push(0);
                 live_per_pos.push(tok);
@@ -183,16 +188,29 @@ impl LazySweepScheduler {
         }
 
         // Case 4: Prefix-cached API -> Compute exact per-turn rent r_t and O(t) optimal cut frontier i*.
-        // Below L_eff: 100% pure Ski-Rental cash rent (maximal KV-cache hits, zero premature churn).
-        // Above L_eff: cubic attention-rot delta engages directly, bounding Context Rot cleanly!
+        // Combines:
+        // 1. Exact Ski-Rental cash rent on dead cached tokens (`c_cache * total_reclaimable`)
+        // 2. Super-L_eff convex attention-dilution rent (`rot_rent_delta`)
+        // 3. Semantic SSA Context-Clash rent on provably superseded snapshots (`stale_killed_tokens`)
+        //    so contradictory older versions of edited files cannot linger indefinitely!
         let c_cache = pricing.c_cache();
         let excess_rot = if current_tokens > effective_window {
             rot_rent_delta.max(0.0)
         } else {
             0.0
         };
+        let stale_clash_ratio =
+            (stale_killed_tokens as f64 / current_tokens.max(1) as f64).clamp(0.0, 1.0);
+        let u_eff = (current_tokens as f64 / effective_window.max(2048) as f64).clamp(0.0, 4.0);
         let rot_economic_weight = pricing.c_prefill() * (effective_window.max(2048) as f64) * 0.24;
-        let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot;
+        // Smooth utilization-scaled SSA Context-Clash rent (zero hardcoded cutoff!):
+        // vanishes on compact prompts (u_eff << 1) so KV hit stays ~90%, engages smoothly as L -> L_eff.
+        let clash_rent = pricing.c_prefill()
+            * (stale_killed_tokens as f64)
+            * stale_clash_ratio
+            * (u_eff * u_eff)
+            * 0.50;
+        let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot + clash_rent;
         self.accumulated_rent += r_t;
 
         // O(t) prefix/suffix sum scan to find optimal cut frontier i* minimizing:

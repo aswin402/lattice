@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.2] - 2026-12-18
+
+### Added
+
+#### Research Synthesis (`research/07_dox_and_headroom_analysis.md`)
+- Deep architectural audit of [`agent0ai/dox`](https://github.com/agent0ai/dox) (hierarchical self-documenting `AGENTS.md` trees) and [`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom) (live-zone structural compression, CCR, `CacheAligner`, `TOIN`, `headroom learn`), extracting zero-LLM, non-hardcoded mathematical upgrades while rejecting neural/SLM dependencies and hardcoded heuristics.
+
+#### 4-Tier Multi-Resolution Ladder & Live-Zone `ContentRouter` (`lattice/src/transform/`)
+- Added `Outcome::Crushed` (Tier 1 between `Full` and `Stub`, extending Theorem 6.2 Strong Normalization to the well-founded ordinal rank sum `Full=2 > Crushed=1 > Stub=0`).
+- **`JsonCrusher` (`transform/json_crusher.rs`):** Two-stage zero-LLM JSON array crusher: strictly lossless schema-factored columnar projection with constant-column hoisting (`const={...}`), followed by masking-resistant **Iglewicz–Hoaglin MAD + Tukey IQR** numeric outliers, **Page–Hinkley CUSUM** sequential change-point detection, categorical regime-flip preservation, Shannon field entropy, TOIN forward-reference weighting, and parameter-free **Satopää Kneedle (2011)** adaptive row cutoffs.
+- **`LogCompressor` (`transform/log_compressor.rs`):** Online **Drain log-template clustering (He et al., ICWS 2017)** collapsing repetitive CI/build/test runs (`[x384 L12..L395]`) while preserving 100% of errors, stack traces, boundary framing, and rare templates below the Kneedle elbow.
+- **`DiffCompressor` (`transform/diff_compressor.rs`):** Preserves 100% of `@@`/`+`/`-` source code mutations while folding lockfile/generated hunks (`Cargo.lock`, `package-lock.json`, minified files) into 1-line Merkle anchors.
+- **`TabularCompressor` (`transform/tabular_compressor.rs`):** CSV/TSV/Markdown pipe-table padding stripping, constant-column factoring, and MAD/CUSUM/Kneedle anomaly row retention.
+- **`CodeSkeletonizer` (`transform/code_skeleton.rs`):** Structural signature/import/1-hop dependency-closure code folder with a fail-open delimiter-balance syntax verifier (`verify_delimiter_balance`).
+
+#### Layer 6c: `PrefixCacheAligner` (`lattice/src/features/prefix_aligner.rs`)
+- Deterministically extracts volatile Zone-0 tokens (ISO-8601 timestamps, UUIDs, JWTs, Unix epochs, high-entropy hex nonces) into canonical cache-stable slots and **hoists live runtime values into Zone 3 (`[LATTICE_STATE_ANCHOR]`)** — achieving **0 Zone-0 prefix busts** without hiding live timestamps/IDs.
+- Adds cryptographic **Byte-Faithful Frozen Prefix Verification** (`SHA-256` across all historical messages on `RentAppendOnly` turns).
+
+#### Layer 2b: Formal DOX `ContractLattice` (`lattice/src/features/contracts.rs`)
+- Trie-indexed hierarchical `AGENTS.md` contract registry with deterministic Markdown parsing, automatic root-to-target path-walk activation into **Zone 3** (zero Zone-0 cache invalidation), monotone non-weakening safety semilattice inheritance, **SSA-coupled Dirty Contract Drift Detection** linked to subtree `Verification` commands, and Denning-knee cold-scope expiry.
+- Exposed via `TurnEvent::RegisterContract`, `HarnessToolCall::RegisterContract`, and `HarnessToolCall::InspectDoxContracts`.
+
+#### Layer 7b: Online Bayesian TOIN (`lattice/src/features/telemetry.rs`) & Causal Failure→Fix Ledger
+- Online per-`(tool_name, ContentKind)` **Beta-Binomial** posterior over post-crush `FetchArtifact` unfold faults automatically relaxing/tightening Kneedle fidelity with zero hardcoded per-tool rules, plus forward-reference key tracking.
+- Deterministic **`ResolvedLesson`** synthesis in `SsaTracker` correlating `TestFail → Write → TestPass` into compact verified lessons surfaced in Zone 3 and inherited by spawned `SubagentBrief.inherited_lessons`.
+
+#### Expanded 9-Workload × 9-Strategy Benchmark & 15-Variant Ablation Arena
+- Added **`W8_StructStorm`** (200-row JSON telemetry with MAD/CUSUM outliers, lockfile diffs, CSV tables, Drain CI logs & rotating volatile Zone-0 refreshes) and **`W9_DoxMonorepo`** (hierarchical DOX monorepo scope switching & edit drift) with exact prompt-needle verification.
+- Added **`B6:HeadroomCrush`** (live-zone crusher without SSA/PDG/LazySweep/DOX/hoisting) and frozen **`LATTICE(v0.0.1)`** reference baseline.
+
+### Changed & Fixed (Empirical Iterations `v6 → v10`)
+- Fixed `optimizer.rs` scale-invariant slot sizing (`P75 / eff_cap/16`) so live-zone log crushing never inflates relative cost of active source files.
+- Fixed `optimizer.rs` `covered_resources` & `engine.rs` `materialized_live_resources()` to only credit explicit `ToolEffect::Read | Write` effects (eliminating false `src/auth.rs` evictions from incidental error-log path mentions — dropping `W1_Refactor` faults from `19.0% → 0.0%`).
+- Fixed `control.rs` zero-lag fault expansion (`on_verified_page_faults`) and uncoupled Mirror Descent utilization (`active_tokens / soft_envelope`) + quartic attention-dilution barrier (`u^3` marginal derivative), cutting `W4_CyclicLoop` faults from `19.0% → 4.8%`.
+- Fixed `runner.rs` API usage accounting (stopped double-counting `uncached_toks` in both `input_tokens` and `cache_creation_tokens`), `adapters.rs` zero-null JSON serialization (`skip_serializing_if`) & stable rolling-breakpoint prefix hashing, `engine.rs` hard `usable_window` ceiling guard on `PORTAL`, and `context_graph.rs` / `leiden.rs` `BTreeMap` ordering for 100% determinism.
+- **Verified `v0.0.2` Grand Summary (9 Workloads):** **`90.9` Goldilocks (#1, `+2.2` over `v0.0.1`, `+11.7` over `B4:PureLRU`, `+18.1` over `B6:HeadroomCrush`)**, **`97.8%` Recall**, **`0.7%` Faults**, **`0.57` Rot**, **`$6.05` total cost (`-23.9%` vs `v0.0.1`, `2.5×–5.9×` cheaper than every baseline)**, **`67.4%` KVHit%**, **`100%` Invariants**, **`0` crashes**, **8/8 integration tests passing**.
+
+---
+
 ## [0.0.1] - 2026-12-18
 
 ### Added

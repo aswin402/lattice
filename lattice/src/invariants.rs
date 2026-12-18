@@ -1,4 +1,4 @@
-use crate::compiler::SsaTracker;
+use crate::compiler::{ResolvedLesson, SsaTracker};
 use crate::types::{DagNode, NodeId, NodeKind, SsaVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,6 +23,9 @@ pub struct TailArtifactManifest {
     pub read_files: BTreeMap<String, SsaVersion>,
     pub modified_files: BTreeMap<String, SsaVersion>,
     pub unresolved_errors: Vec<FailedAttemptRecord>,
+    pub resolved_lessons: Vec<ResolvedLesson>,
+    pub hoisted_volatile_bindings: Option<String>,
+    pub dox_contracts_block: Option<String>,
     pub active_subtask_goal: Option<String>,
 }
 
@@ -74,6 +77,33 @@ impl TailArtifactManifest {
                 .map(|e| format!("{}[{}]: {}", e.tool_name, e.target, e.error_signature))
                 .collect();
             lines.push(format!("FailedAttemptsLedger: {}", errs.join(" | ")));
+        }
+        if !self.resolved_lessons.is_empty() {
+            let lessons: Vec<String> = self
+                .resolved_lessons
+                .iter()
+                .rev()
+                .take(5)
+                .map(|l| {
+                    if l.fix_resources.is_empty() {
+                        format!("[{}] {} => resolved", l.target, l.error_signature)
+                    } else {
+                        format!(
+                            "[{}] {} => fixed_by({})",
+                            l.target,
+                            l.error_signature,
+                            l.fix_resources.join(",")
+                        )
+                    }
+                })
+                .collect();
+            lines.push(format!("VerifiedFailureFixLessons: {}", lessons.join(" | ")));
+        }
+        if let Some(volatile) = &self.hoisted_volatile_bindings {
+            lines.push(volatile.clone());
+        }
+        if let Some(dox) = &self.dox_contracts_block {
+            lines.push(dox.clone());
         }
         lines.join("\n")
     }
@@ -184,6 +214,7 @@ impl InvariantGuard {
             loaded_rules: self.loaded_rules.clone(),
             read_files: ssa.read_resources(),
             modified_files: ssa.modified_resources(),
+            resolved_lessons: ssa.resolved_lessons().to_vec(),
             ..Default::default()
         };
 

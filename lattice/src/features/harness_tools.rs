@@ -64,6 +64,13 @@ pub enum HarnessToolCall {
     CommitSubagentHandoff {
         handoff: SubagentHandoff,
     },
+    /// Registers or refreshes a hierarchical DOX `AGENTS.md` contract for a directory scope.
+    RegisterContract {
+        scope_path: String,
+        markdown: String,
+    },
+    /// Returns active DOX scoped contract rules & dirty contract drift flags.
+    InspectDoxContracts,
 }
 
 /// Typed tool execution results returned to the agent harness.
@@ -88,6 +95,8 @@ pub struct ContextStateSnapshot {
     pub total_dag_nodes: usize,
     pub active_lineage_nodes: usize,
     pub full_tool_spans: usize,
+    pub crushed_tool_spans: usize,
+    pub tokens_saved_by_crushing: u64,
     pub merkle_objects: usize,
     pub merkle_dedup_hits: u64,
     pub active_tokens: usize,
@@ -106,5 +115,10 @@ pub struct ContextStateSnapshot {
     pub total_external_refreshes: u64,
     pub cumulative_kv_hit_ratio: f64,
     pub zone0_prefix_busts: u64,
+    pub volatile_prefix_hoists: u64,
+    pub frozen_prefix_violations: u64,
+    pub active_dox_scopes: usize,
+    pub dirty_dox_contracts: usize,
+    pub resolved_failure_lessons: usize,
     pub calibrated_bytes_per_token: f64,
 }

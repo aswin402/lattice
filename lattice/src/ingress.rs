@@ -1,5 +1,7 @@
 use crate::info::compression::intrinsic_density;
+use crate::transform::{route_and_crush, CrushContext};
 use crate::types::{ArtifactHash, Outcome, SsaVersion, StubMeta, StubStatus};
+use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Layer 0d: Grapheme-Safe Sanitizer + Online-Knapsack Ingress Spill Gate (v1).
@@ -132,12 +134,11 @@ impl IngressGate {
         s[s.len() / 2]
     }
 
-    /// Evaluates whether a newly arriving payload should enter active context Full or immediately
-    /// spill into a lossless Merkle stub on ingress:
-    /// 1. Hard Catch-22 guard: single payload > half of remaining usable window OR > 45% of L_eff
-    /// 2. Extreme low-entropy boilerplate dump guard: massive payload (> 22% of L_eff) whose
-    ///    zstd density rho(x) falls far below session median (e.g., repetitive CI logs, grep floods),
-    ///    distinguishing verbose noise from normal structured source-file reads!
+    /// Evaluates whether a newly arriving payload should enter active context `Full`,
+    /// live-zone `Crushed` (Tier 1: JSON/Log/Diff/Tabular/Code), or `IngressSpilled` `Stub` (Tier 2):
+    /// 1. Live-zone structural crushing (`ContentRouter` — runs BEFORE prefix freezes, 0 KV bust!)
+    /// 2. Hard Catch-22 guard: single payload > half of remaining usable window OR > 40% of L_eff
+    /// 3. Extreme low-entropy boilerplate dump guard relative to empirical session median density.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_ingress(
         &mut self,
@@ -152,6 +153,11 @@ impl IngressGate {
         usable_window: usize,
         is_direct_resource_read: bool,
         enable_spill: bool,
+        enable_structural_crushing: bool,
+        query_terms: &HashSet<String>,
+        active_symbols: &HashSet<String>,
+        forward_ref_keys: &HashMap<String, u32>,
+        fidelity_multiplier: f64,
     ) -> (Outcome, f64, usize) {
         let sanitized = Self::sanitize_utf8(raw_text);
         let raw_bytes = sanitized.len();
@@ -163,6 +169,49 @@ impl IngressGate {
             self.observed_densities.push(density_rho);
             if self.observed_densities.len() > 64 {
                 self.observed_densities.remove(0);
+            }
+        }
+
+        // 1. Hard physical safety cap against single-turn Catch-22 window detonation.
+        let remaining_usable = usable_window.saturating_sub(current_tokens);
+        let hard_single_turn_cap = (remaining_usable / 2).max(512);
+        let eff_single_cap = (effective_window * 2) / 5; // 40% of effective window in one shot
+
+        // 2. Live-Zone Structural Crushing (Tier 1: runs BEFORE turn enters frozen KV prefix!).
+        if enable_structural_crushing {
+            let endogenous_target = (effective_window / 8).clamp(256, 2048);
+            let crush_ctx = CrushContext {
+                hash: &hash,
+                tool_name: kind,
+                query_terms,
+                active_symbols,
+                forward_ref_keys,
+                bytes_per_token: self.bytes_per_token,
+                target_tokens: endogenous_target,
+                fidelity_multiplier,
+                is_direct_resource_read,
+            };
+            if let Some(crushed) = route_and_crush(&sanitized, &crush_ctx) {
+                if !enable_spill
+                    || (crushed.crushed_tokens <= hard_single_turn_cap
+                        && crushed.crushed_tokens <= eff_single_cap)
+                {
+                    return (
+                        Outcome::Crushed {
+                            hash,
+                            body: crushed.body,
+                            content_kind: crushed.kind,
+                            ssa_version,
+                            raw_bytes,
+                            original_tokens: token_count,
+                            token_count: crushed.crushed_tokens,
+                            preserved_signals: crushed.preserved_signals,
+                            lossless: crushed.lossless,
+                        },
+                        density_rho,
+                        raw_bytes,
+                    );
+                }
             }
         }
 
@@ -180,13 +229,8 @@ impl IngressGate {
             );
         }
 
-        // 1. Hard physical safety guard against single-turn Catch-22 window detonation.
-        let remaining_usable = usable_window.saturating_sub(current_tokens);
-        let hard_single_turn_cap = (remaining_usable / 2).max(512);
-        let eff_single_cap = (effective_window * 2) / 5; // 40% of effective window in one shot
-
-        // 2. Boilerplate flood detector: huge non-source payload (e.g., CI build log, unicode dump, grep flood)
-        // that is BOTH oversized (> 18% of effective window) AND much more repetitive than normal code/text.
+        // 3. Boilerplate flood detector: huge non-source payload (e.g., CI build log, unicode dump, grep flood)
+        // that is BOTH oversized (> 16% of effective window) AND much more repetitive than normal code/text.
         let size_frac_eff = token_count as f64 / effective_window.max(1) as f64;
         let is_repetitive_dump =
             density_rho < (med_rho * 0.60).clamp(0.04, 0.14) && sanitized.lines().count() >= 80;

@@ -5,8 +5,9 @@ use crate::compiler::{
 use crate::control::{OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
-    ContextStateSnapshot, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
-    PrefixStabilityMonitor, ProtocolAdapter, SubagentCoordinator, ToolSkillRouter, TtsrEngine,
+    ContextStateSnapshot, ContractLattice, HarnessToolCall, HarnessToolOutput, MaterializedPrompt,
+    PrefixCacheAligner, PrefixStabilityMonitor, ProtocolAdapter, ScopedContract,
+    SubagentCoordinator, ToolSkillRouter, ToolTelemetryMatrix, TtsrEngine,
 };
 use crate::graph::{
     build_repo_map, detect_leiden_communities, find_leiden_fold_candidates,
@@ -62,8 +63,9 @@ pub struct LatticeEngine {
     pdg: ProgramDependenceGraph,
     killed_registry: BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
 
-    // Layer 2: Formal Logic Invariants
+    // Layer 2: Formal Logic Invariants & DOX Hierarchical Contract Semilattice
     invariants: InvariantGuard,
+    contract_lattice: ContractLattice,
 
     // Layer 3: Heterogeneous Graph & Progressive Disclosure
     symbol_extractor: UniversalSymbolExtractor,
@@ -90,10 +92,14 @@ pub struct LatticeEngine {
     total_ssa_page_faults: u64,
     total_external_refreshes: u64,
 
-    // Layer 7: Closed-Loop Online Controller & Adapters
+    // Layer 7: Closed-Loop Online Controller, Prefix Aligner, Bayesian TOIN & Adapters
     controller: OnlineController,
     prefix_monitor: PrefixStabilityMonitor,
+    prefix_aligner: PrefixCacheAligner,
+    tool_telemetry: ToolTelemetryMatrix,
     subagents: SubagentCoordinator,
+    latest_user_query_terms: HashSet<String>,
+    last_turn_swept: bool,
 }
 
 impl LatticeEngine {
@@ -139,10 +145,14 @@ impl LatticeEngine {
         let mut context_graph = HeterogeneousContextGraph::new();
         let tool_router = ToolSkillRouter::default();
         let global_tools = tool_router.frozen_core_tools().clone();
+        let mut prefix_aligner = PrefixCacheAligner::new();
 
         // Append Zone 0 immutable System root if ledger is empty.
         if ledger.is_empty() {
-            let sys_clean = IngressGate::sanitize_utf8(&system_prompt);
+            let sys_raw = IngressGate::sanitize_utf8(&system_prompt);
+            let stabilized =
+                prefix_aligner.stabilize_zone0(&sys_raw, ablation.enable_prefix_aligner);
+            let sys_clean = stabilized.stabilized_text;
             let sys_hash = merkle.put(&sys_clean)?;
             let sys_toks = ingress.estimate_tokens(&sys_clean);
             let sys_id = ledger.allocate_id();
@@ -184,6 +194,7 @@ impl LatticeEngine {
             pdg,
             killed_registry: BTreeMap::new(),
             invariants: InvariantGuard::new(),
+            contract_lattice: ContractLattice::new(),
             symbol_extractor: UniversalSymbolExtractor,
             context_graph,
             tool_router,
@@ -205,7 +216,11 @@ impl LatticeEngine {
             total_external_refreshes: 0,
             controller: OnlineController::new(eff, usable),
             prefix_monitor: PrefixStabilityMonitor::default(),
+            prefix_aligner,
+            tool_telemetry: ToolTelemetryMatrix::new(),
             subagents: SubagentCoordinator::new(2, global_tools),
+            latest_user_query_terms: HashSet::new(),
+            last_turn_swept: false,
         })
     }
 
@@ -247,6 +262,46 @@ impl LatticeEngine {
                 self.cache_prior.set_capacity(eff);
                 self.lazysweep.reset_on_model_switch();
                 self.prefix_monitor.reset();
+                self.prefix_aligner.reset_frozen();
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::SystemPromptRefresh { new_system_prompt } => {
+                let clean = IngressGate::sanitize_utf8(&new_system_prompt);
+                let stabilized = self
+                    .prefix_aligner
+                    .stabilize_zone0(&clean, self.ablation.enable_prefix_aligner);
+                // Only mutate Zone 0 if the static text ACTUALLY changed (not merely volatile TS/UUID/nonce!).
+                let root_sys_id = self
+                    .ledger
+                    .active_nodes()
+                    .into_iter()
+                    .find(|n| matches!(n.kind, NodeKind::System(_)))
+                    .map(|n| n.id);
+                if let Some(sys_id) = root_sys_id {
+                    let unchanged = self.ledger.get(sys_id).is_some_and(|n| {
+                        matches!(&n.kind, NodeKind::System(s) if *s == stabilized.stabilized_text)
+                    });
+                    if !unchanged {
+                        let new_toks = self.ingress.estimate_tokens(&stabilized.stabilized_text);
+                        let new_bytes = stabilized.stabilized_text.len();
+                        if let Some(node) = self.ledger.get_mut(sys_id) {
+                            node.kind = NodeKind::System(stabilized.stabilized_text);
+                            node.token_count = new_toks;
+                            node.raw_bytes = new_bytes;
+                        }
+                    }
+                }
+                return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
+            }
+            TurnEvent::RegisterContract {
+                scope_path,
+                markdown,
+            } => {
+                if self.ablation.enable_contract_lattice {
+                    let parsed = ScopedContract::parse_dox_markdown(scope_path, &markdown);
+                    self.contract_lattice
+                        .register_contract(parsed, self.turn_counter);
+                }
                 return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
             }
             TurnEvent::PinNode { node_id } => {
@@ -293,6 +348,7 @@ impl LatticeEngine {
             } => {
                 self.user_turn_epoch += 1;
                 let clean = IngressGate::sanitize_utf8(&text);
+                self.latest_user_query_terms = crate::transform::extract_query_terms(&clean);
                 let hash = self.merkle.put(&clean)?;
                 let ex = self.symbol_extractor.extract(&clean);
                 let syms: BTreeSet<String> = ex
@@ -346,6 +402,7 @@ impl LatticeEngine {
                     "user",
                     Some(&hash),
                     &clean,
+                    &clean,
                     &syms,
                     &resources,
                     false,
@@ -361,6 +418,9 @@ impl LatticeEngine {
                 is_hypothesis,
             } => {
                 let clean = IngressGate::sanitize_utf8(&text);
+                if self.ablation.enable_tool_telemetry {
+                    self.tool_telemetry.observe_forward_references(&clean);
+                }
                 // TTSR zero-baseline stream rule check!
                 if let Some(interrupt) = self.ttsr.inspect_stream(&clean) {
                     self.invariants.mark_rule_loaded(interrupt.rule_id);
@@ -408,6 +468,7 @@ impl LatticeEngine {
                     "assistant",
                     Some(&hash),
                     &clean,
+                    &clean,
                     &syms,
                     &resources,
                     false,
@@ -445,7 +506,11 @@ impl LatticeEngine {
                         (raw_args, false, args_est)
                     };
 
-                // TTSR check on tool args + deterministic rot-loop check.
+                // TTSR check on tool args + deterministic rot-loop check + TOIN forward references.
+                if self.ablation.enable_tool_telemetry {
+                    self.tool_telemetry
+                        .observe_forward_references(&canonical_args_json);
+                }
                 if let Some(interrupt) = self.ttsr.inspect_stream(&canonical_args_json) {
                     self.invariants.mark_rule_loaded(interrupt.rule_id);
                 }
@@ -486,10 +551,36 @@ impl LatticeEngine {
                     match eff {
                         ToolEffect::Read { key, .. } => {
                             resources.insert(key.clone());
+                            if self.ablation.enable_contract_lattice {
+                                if let ResourceKey::File { path, .. } = key {
+                                    if path.trim().ends_with("AGENTS.md") {
+                                        let parsed =
+                                            ScopedContract::parse_dox_markdown(path, &sanitized_out);
+                                        self.contract_lattice.register_contract(parsed, turn_idx);
+                                    }
+                                    self.contract_lattice.activate_for_path(path, turn_idx);
+                                }
+                            }
                         }
                         ToolEffect::Write { key, .. } => {
                             resources.insert(key.clone());
                             is_write = true;
+                            if self.ablation.enable_contract_lattice {
+                                if let ResourceKey::File { path, .. } = key {
+                                    self.contract_lattice
+                                        .on_file_write(path, &sanitized_out, turn_idx);
+                                }
+                            }
+                        }
+                        ToolEffect::TestPass { target } => {
+                            if self.ablation.enable_contract_lattice {
+                                self.contract_lattice.on_verification_passed(target);
+                            }
+                        }
+                        ToolEffect::Command { command, .. } => {
+                            if !is_error && self.ablation.enable_contract_lattice {
+                                self.contract_lattice.on_verification_passed(command);
+                            }
                         }
                         ToolEffect::ErrorSignal {
                             target: Some(key), ..
@@ -498,6 +589,10 @@ impl LatticeEngine {
                         }
                         _ => {}
                     }
+                }
+                if self.ablation.enable_contract_lattice {
+                    self.contract_lattice
+                        .expire_cold_scopes(turn_idx, self.cache_prior.denning_knee_horizon());
                 }
 
                 // Collect currently stubbed nodes for exact SSA Page-Fault Discrimination.
@@ -557,7 +652,28 @@ impl LatticeEngine {
                     && (tool_name == "read_file" || tool_name == "edit_file" || tool_name == "write_file")
                     && !resources.is_empty();
 
-                // Layer 0d: Grapheme-Safe Online-Knapsack Ingress Gate (v1).
+                // Gather active working-set symbols & online Bayesian TOIN fidelity priors.
+                let active_symbols: HashSet<String> = self
+                    .ledger
+                    .active_nodes()
+                    .into_iter()
+                    .rev()
+                    .take(4)
+                    .flat_map(|n| n.extracted_symbols.iter().cloned())
+                    .collect();
+                let detected_kind = crate::transform::classify_content(&tool_name, &sanitized_out);
+                let (toin_fidelity, toin_forward_refs) = if self.ablation.enable_tool_telemetry {
+                    (
+                        self.tool_telemetry
+                            .fidelity_multiplier(&tool_name, detected_kind),
+                        self.tool_telemetry
+                            .forward_ref_keys(&tool_name, detected_kind),
+                    )
+                } else {
+                    (1.0, HashMap::new())
+                };
+
+                // Layer 0d + 0e: Live-Zone Structural ContentRouter + Online-Knapsack Ingress Gate.
                 let (outcome, density_rho, raw_bytes) = self.ingress.evaluate_ingress(
                     out_hash.clone(),
                     &tool_name,
@@ -570,7 +686,30 @@ impl LatticeEngine {
                     self.model.usable_window(),
                     is_direct_resource_read,
                     self.ablation.enable_ingress_spill,
+                    self.ablation.enable_structural_crushing,
+                    &self.latest_user_query_terms,
+                    &active_symbols,
+                    &toin_forward_refs,
+                    toin_fidelity,
                 );
+
+                if let crate::types::Outcome::Crushed {
+                    content_kind,
+                    original_tokens,
+                    token_count,
+                    ..
+                } = &outcome
+                {
+                    if self.ablation.enable_tool_telemetry {
+                        self.tool_telemetry.record_crush(
+                            &tool_name,
+                            *content_kind,
+                            out_hash.clone(),
+                            *original_tokens,
+                            *token_count,
+                        );
+                    }
+                }
 
                 // Phase shift check on tool output text.
                 let (_, shifted) = self.phase_detector.observe(turn_idx, &sanitized_out);
@@ -621,6 +760,7 @@ impl LatticeEngine {
                     referenced_resources: resources.clone(),
                     marked_dead: false,
                 };
+                let active_text_for_c = node.searchable_text();
                 self.ledger.append(node)?;
                 self.index_ingested_node(
                     node_id,
@@ -628,6 +768,7 @@ impl LatticeEngine {
                     &tool_name,
                     Some(&out_hash),
                     &sanitized_out,
+                    &active_text_for_c,
                     &syms,
                     &resources,
                     is_write,
@@ -639,6 +780,8 @@ impl LatticeEngine {
 
             TurnEvent::ExternalFileMutation { .. }
             | TurnEvent::ModelSwitch { .. }
+            | TurnEvent::SystemPromptRefresh { .. }
+            | TurnEvent::RegisterContract { .. }
             | TurnEvent::PinNode { .. }
             | TurnEvent::UnpinNode { .. } => {}
         }
@@ -662,6 +805,7 @@ impl LatticeEngine {
         kind: &str,
         artifact_hash: Option<&ArtifactHash>,
         full_text: &str,
+        active_text: &str,
         syms: &BTreeSet<String>,
         resources: &BTreeSet<ResourceKey>,
         is_write: bool,
@@ -669,8 +813,9 @@ impl LatticeEngine {
         causal_parents: &[NodeId],
         tokens: usize,
     ) -> Result<()> {
-        // Index full text in BM25, SQLite FTS5, and cache standalone zstd length once on ingest.
-        let c_slice = &full_text.as_bytes()[..full_text.len().min(2048)];
+        // Cache standalone zstd length on the ACTIVE materialized text (exact for Full & Crushed spans),
+        // while indexing the FULL raw text in SQLite FTS5 for lossless cold recall!
+        let c_slice = &active_text.as_bytes()[..active_text.len().min(2048)];
         self.standalone_c_cache
             .insert(node_id, crate::info::compression::compressed_len(c_slice));
         self.bm25.index_document(node_id, full_text);
@@ -831,6 +976,12 @@ impl LatticeEngine {
             HashSet::new()
         };
 
+        // Zero-lag closed-loop fault reaction: expand AIMD soft_envelope BEFORE Layer 5b runs!
+        if !faulted_nodes.is_empty() {
+            self.controller
+                .on_verified_page_faults(&faulted_nodes, self.ablation.enable_online_control);
+        }
+
         // Layer 5b: Endogenous Goldilocks Submodular Optimizer (v2 — dimensionally exact!).
         let opt = solve_goldilocks_context(
             &ordered_refs,
@@ -859,10 +1010,11 @@ impl LatticeEngine {
         let rot_rent_delta = (opt.attention_penalty_full - opt.attention_penalty_live).max(0.0);
         let current_tokens = self.active_token_count();
 
-        // Layer 6a: Decoupled Mark-vs-Sweep Online Ski-Rental / LazySweep Scheduler (v2).
+        // Layer 6a: Decoupled Mark-vs-Sweep Online Ski-Rental / LazySweep Scheduler (v3 — SSA-clash aware!).
         let sweep_decision = self.lazysweep.evaluate(
             &ordered_refs,
             &opt.marked_dead,
+            &killed_set,
             &self.model.pricing,
             current_tokens,
             self.model.effective_window,
@@ -925,14 +1077,16 @@ impl LatticeEngine {
         }
 
         // Guaranteed wire-budget safety guard: if projected wire tokens STILL exceed usable_window
-        // (e.g., immediately after /model switch 200K -> 32K or tight window burst),
-        // sweep oldest non-pinned Full spans until strictly inside usable_window (0 crashes!).
-        if !self.model.pricing.supports_portal_visibility {
+        // (e.g., immediately after /model switch 200K -> 32K, tight window burst, OR physical KV cap on PORTAL),
+        // sweep oldest non-pinned materialized spans until strictly inside usable_window (0 crashes!).
+        let mut emergency_swept = false;
+        {
             let mut cur_raw = self.active_token_count();
             let num_n = self.ledger.active_lineage_ids().len();
             if crate::optimizer::projected_wire_tokens(cur_raw, num_n) > self.model.usable_window() {
+                emergency_swept = true;
                 let mut emergency_dead = opt.marked_dead.clone();
-                // Add oldest non-pinned full spans until projected wire tokens fit cleanly.
+                // Add oldest non-pinned materialized spans until projected wire tokens fit cleanly.
                 let mut cands: Vec<(usize, NodeId)> = self
                     .ledger
                     .active_nodes()
@@ -962,6 +1116,8 @@ impl LatticeEngine {
                 )?;
             }
         }
+
+        self.last_turn_swept = sweep_decision.should_sweep || emergency_swept;
 
         // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
         // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
@@ -1078,7 +1234,13 @@ impl LatticeEngine {
         let ordered = self.ledger.active_nodes();
         RewriteEngine::verify_protocol_invariants(&ordered)?;
 
-        let tail_manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+        let mut tail_manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+        tail_manifest.hoisted_volatile_bindings = self.prefix_aligner.render_hoisted_tail();
+        tail_manifest.dox_contracts_block = if self.ablation.enable_contract_lattice {
+            self.contract_lattice.render_zone3_block()
+        } else {
+            None
+        };
         let activated_tail = self.tool_router.render_activated_tail(&self.fts)?;
         let portal_dead = self
             .last_optimization
@@ -1086,7 +1248,7 @@ impl LatticeEngine {
             .map(|o| o.marked_dead.clone())
             .unwrap_or_default();
 
-        ProtocolAdapter::render(
+        let prompt = ProtocolAdapter::render(
             &ordered,
             &self.model,
             self.user_turn_epoch,
@@ -1095,7 +1257,30 @@ impl LatticeEngine {
             &portal_dead,
             self.ingress.bytes_per_token(),
             &mut self.prefix_monitor,
-        )
+        )?;
+
+        // Cryptographically verify Byte-Faithful Frozen Prefix Invariant across RentAppendOnly turns!
+        if self.ablation.enable_prefix_aligner {
+            let stable_hashes: Vec<String> = prompt
+                .messages
+                .iter()
+                .map(|m| {
+                    PrefixCacheAligner::hash_stable_message_bytes(
+                        &m.role,
+                        &m.content,
+                        m.tool_call_id.as_deref(),
+                        m.tool_name.as_deref(),
+                        m.tool_args_json.as_deref(),
+                        m.reasoning_content.as_deref(),
+                        m.reasoning_signature.as_deref(),
+                    )
+                })
+                .collect();
+            self.prefix_aligner
+                .verify_frozen_prefix(&stable_hashes, self.last_turn_swept);
+        }
+
+        Ok(prompt)
     }
 
     /// Executes any exposed LATTICE context tool (fetch_artifact, search_session, discover_tools,
@@ -1107,6 +1292,9 @@ impl LatticeEngine {
                 start_line,
                 end_line,
             } => {
+                if self.ablation.enable_tool_telemetry {
+                    self.tool_telemetry.record_artifact_unfold(&hash);
+                }
                 let content = match (start_line, end_line) {
                     (Some(s), Some(e)) => self.merkle.get_line_slice(&hash, s, e)?,
                     _ => self.merkle.get(&hash)?,
@@ -1198,6 +1386,13 @@ impl LatticeEngine {
                     .collect();
                 let ordered = self.ledger.active_nodes();
                 let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+                let inherited_lessons: Vec<String> = manifest
+                    .resolved_lessons
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .map(|l| format!("[{}] {} => fixed_by({})", l.target, l.error_signature, l.fix_resources.join(",")))
+                    .collect();
                 let brief = self.subagents.spawn(
                     agent_id,
                     parent_depth,
@@ -1207,6 +1402,7 @@ impl LatticeEngine {
                     &write_paths,
                     shared_idx,
                     manifest.active_constraints,
+                    inherited_lessons,
                 )?;
                 Ok(HarnessToolOutput::SubagentBrief(brief))
             }
@@ -1216,6 +1412,24 @@ impl LatticeEngine {
                 Ok(HarnessToolOutput::Ack(format!(
                     "committed verified handoff for subagent '{aid}'"
                 )))
+            }
+            HarnessToolCall::RegisterContract {
+                scope_path,
+                markdown,
+            } => {
+                let parsed = ScopedContract::parse_dox_markdown(scope_path.clone(), &markdown);
+                self.contract_lattice
+                    .register_contract(parsed, self.turn_counter);
+                Ok(HarnessToolOutput::Ack(format!(
+                    "registered DOX contract for scope '{scope_path}'"
+                )))
+            }
+            HarnessToolCall::InspectDoxContracts => {
+                let summary = self
+                    .contract_lattice
+                    .render_zone3_block()
+                    .unwrap_or_else(|| "[LATTICE_DOX_CONTRACTS] (none registered)".to_string());
+                Ok(HarnessToolOutput::Ack(summary))
             }
         }
     }
@@ -1250,20 +1464,45 @@ impl LatticeEngine {
             {
                 continue;
             }
-            if matches!(&node.kind, NodeKind::ToolSpan(ts) if ts.is_full()) {
-                for r in &node.referenced_resources {
-                    out.insert(r.clone());
+            if let NodeKind::ToolSpan(ts) = &node.kind {
+                if ts.is_full() {
+                    let mut had_explicit = false;
+                    for eff in &ts.effects {
+                        if let ToolEffect::Read { key, .. } | ToolEffect::Write { key, .. } = eff {
+                            out.insert(key.clone());
+                            had_explicit = true;
+                        }
+                    }
+                    if !had_explicit {
+                        for r in &node.referenced_resources {
+                            out.insert(r.clone());
+                        }
+                    }
                 }
             }
         }
         out
     }
 
-    /// Returns set of pinned constraint texts currently preserved in rendered context.
+    /// Returns set of pinned constraint texts (including active DOX scoped rules) preserved in context.
     pub fn active_constraints_preserved(&self) -> HashSet<String> {
         let ordered = self.ledger.active_nodes();
         let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
-        manifest.active_constraints.into_iter().collect()
+        let mut set: HashSet<String> = manifest.active_constraints.into_iter().collect();
+        if self.ablation.enable_contract_lattice {
+            for rule in self.contract_lattice.active_rules() {
+                set.insert(rule);
+            }
+        }
+        set
+    }
+
+    pub fn contract_lattice(&self) -> &ContractLattice {
+        &self.contract_lattice
+    }
+
+    pub fn tool_telemetry(&self) -> &ToolTelemetryMatrix {
+        &self.tool_telemetry
     }
 
     /// Returns full live diagnostics snapshot.
@@ -1274,6 +1513,8 @@ impl LatticeEngine {
             total_dag_nodes: self.ledger.len(),
             active_lineage_nodes: self.ledger.active_lineage_ids().len(),
             full_tool_spans: self.ledger.full_span_count(),
+            crushed_tool_spans: self.ledger.crushed_span_count(),
+            tokens_saved_by_crushing: self.tool_telemetry.total_tokens_saved_by_crushing(),
             merkle_objects: self.merkle.len(),
             merkle_dedup_hits: self.merkle.dedup_hits(),
             active_tokens: self.active_token_count(),
@@ -1295,6 +1536,11 @@ impl LatticeEngine {
             total_external_refreshes: self.total_external_refreshes,
             cumulative_kv_hit_ratio: self.controller.cumulative_cache_hit_ratio(),
             zone0_prefix_busts: self.prefix_monitor.zone0_bust_count(),
+            volatile_prefix_hoists: self.prefix_aligner.total_hoisted_events(),
+            frozen_prefix_violations: self.prefix_aligner.frozen_prefix_violations(),
+            active_dox_scopes: self.contract_lattice.active_scope_count(),
+            dirty_dox_contracts: self.contract_lattice.dirty_contracts().len(),
+            resolved_failure_lessons: self.ssa.resolved_lessons().len(),
             calibrated_bytes_per_token: self.controller.calibrated_bytes_per_token(),
         }
     }

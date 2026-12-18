@@ -1,11 +1,12 @@
 use crate::bench::metrics::{StrategyMetrics, TurnSample};
 use crate::bench::workloads::BenchmarkWorkload;
 use crate::store::MerkleStore;
+use crate::transform::{extract_query_terms, route_and_crush, CrushContext};
 use crate::types::{ArtifactHash, ModelSpec, ResourceKey, ToolEffect, TurnEvent};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// The 6 reference industry context-management baselines compared head-to-head against LATTICE.
+/// The 7 reference industry context-management baselines compared head-to-head against LATTICE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineKind {
     /// B0: Raw append-only history (zero eviction; 100% cache hit, worst Context Rot & cost, overflows tight windows).
@@ -20,6 +21,9 @@ pub enum BaselineKind {
     PureLru,
     /// B5: Simulated Lossy LLM Summarizer (Factory.ai / JetBrains empirical model: 85% compression, 35% artifact drop, +15% cost/turn elongation + cold summary call).
     LossySummaryLlm,
+    /// B6: Headroom-Style Live-Zone Crusher Only (SmartCrusher + Log/Diff/Tabular live-zone compression + frozen prefix preservation,
+    /// detector-only CacheAligner without Zone-0 hoisting, retired rolling_window -> no SSA/PDG/LazySweep/DOX!).
+    HeadroomCrusherOnly,
 }
 
 impl BaselineKind {
@@ -31,10 +35,11 @@ impl BaselineKind {
             Self::ObservationMasking => "B3:ObsMask(M=10)",
             Self::PureLru => "B4:PureLRU",
             Self::LossySummaryLlm => "B5:LossyLLMSum",
+            Self::HeadroomCrusherOnly => "B6:HeadroomCrush",
         }
     }
 
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::KeepAll,
             Self::SlidingWindow,
@@ -42,6 +47,7 @@ impl BaselineKind {
             Self::ObservationMasking,
             Self::PureLru,
             Self::LossySummaryLlm,
+            Self::HeadroomCrusherOnly,
         ]
     }
 }
@@ -53,6 +59,7 @@ struct BaselineItem {
     masked: bool,
     tokens: usize,
     content_hash: String,
+    rendered_text: String,
     resources: Vec<ResourceKey>,
     constraints: Vec<String>,
     last_used_step: usize,
@@ -71,11 +78,16 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
         masked: false,
         tokens: sys_toks,
         content_hash: MerkleStore::hash_bytes(workload.system_prompt.as_bytes()).0,
+        rendered_text: workload.system_prompt.clone(),
         resources: Vec::new(),
         constraints: Vec::new(),
         last_used_step: 0,
         is_stale_snapshot: false,
     });
+
+    let mut latest_query_terms: HashSet<String> = HashSet::new();
+    let empty_syms: HashSet<String> = HashSet::new();
+    let empty_frefs: HashMap<String, u32> = HashMap::new();
 
     let mut prev_wire_hashes: Vec<(String, usize)> = Vec::new();
     let mut historical_reads: HashMap<(ResourceKey, ArtifactHash), u64> = HashMap::new();
@@ -96,6 +108,38 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                 model = new_spec.clone();
                 prev_wire_hashes.clear();
             }
+            TurnEvent::SystemPromptRefresh { new_system_prompt } => {
+                // Baselines without active Zone-0 volatile hoisting replace the system prompt verbatim -> busts KV cache!
+                if let Some(sys) = items.first_mut() {
+                    sys.tokens = ((new_system_prompt.len() as f64) / 3.6).ceil() as usize;
+                    sys.content_hash = MerkleStore::hash_bytes(new_system_prompt.as_bytes()).0;
+                    sys.rendered_text = new_system_prompt.clone();
+                }
+            }
+            TurnEvent::RegisterContract {
+                scope_path,
+                markdown,
+            } => {
+                // Baselines without DOX ContractLattice either paste AGENTS.md statically into history (bloating context)
+                // or lose it when sliding/compacting.
+                let toks = ((markdown.len() as f64) / 3.6).ceil() as usize;
+                let parsed = crate::features::ScopedContract::parse_dox_markdown(scope_path, markdown);
+                let mut rules = parsed.non_weakening_rules;
+                rules.extend(parsed.local_contracts);
+                items.push(BaselineItem {
+                    id: next_id,
+                    is_tool: false,
+                    masked: false,
+                    tokens: toks.max(12),
+                    content_hash: MerkleStore::hash_bytes(markdown.as_bytes()).0,
+                    rendered_text: markdown.clone(),
+                    resources: Vec::new(),
+                    constraints: rules,
+                    last_used_step: step_idx,
+                    is_stale_snapshot: false,
+                });
+                next_id += 1;
+            }
             TurnEvent::ExternalFileMutation { key, new_content } => {
                 let nh = MerkleStore::hash_bytes(new_content.as_bytes());
                 current_res_hashes.insert(key.clone(), nh);
@@ -108,6 +152,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
             TurnEvent::UserMessage {
                 text, constraints, ..
             } => {
+                latest_query_terms = extract_query_terms(text);
                 let toks = (text.len() as f64 / 3.6).ceil() as usize;
                 items.push(BaselineItem {
                     id: next_id,
@@ -115,6 +160,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                     masked: false,
                     tokens: toks.max(1),
                     content_hash: MerkleStore::hash_bytes(text.as_bytes()).0,
+                    rendered_text: text.clone(),
                     resources: Vec::new(),
                     constraints: constraints.clone(),
                     last_used_step: step_idx,
@@ -130,6 +176,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                     masked: false,
                     tokens: toks.max(1),
                     content_hash: MerkleStore::hash_bytes(text.as_bytes()).0,
+                    rendered_text: text.clone(),
                     resources: Vec::new(),
                     constraints: Vec::new(),
                     last_used_step: step_idx,
@@ -191,15 +238,41 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                     }
                 }
                 let args_str = args_json.to_string();
-                let combined_len = tool_name.len() + args_str.len() + raw_output.len();
+                let effective_output = if kind == BaselineKind::HeadroomCrusherOnly {
+                    let out_hash = MerkleStore::hash_bytes(raw_output.as_bytes());
+                    let is_direct_read =
+                        (tool_name == "read_file" || tool_name == "edit_file" || tool_name == "write_file")
+                            && !res_list.is_empty();
+                    let ctx = CrushContext {
+                        hash: &out_hash,
+                        tool_name,
+                        query_terms: &latest_query_terms,
+                        active_symbols: &empty_syms,
+                        forward_ref_keys: &empty_frefs,
+                        bytes_per_token: 3.6,
+                        target_tokens: (model.effective_window / 8).clamp(256, 2048),
+                        fidelity_multiplier: 1.0,
+                        is_direct_resource_read: is_direct_read,
+                    };
+                    route_and_crush(raw_output, &ctx)
+                        .map(|cr| cr.body)
+                        .unwrap_or_else(|| raw_output.clone())
+                } else {
+                    raw_output.clone()
+                };
+                let combined_len = tool_name.len() + args_str.len() + effective_output.len();
                 let toks = ((combined_len as f64) / 3.6).ceil() as usize;
-                let wire_h = MerkleStore::hash_bytes(format!("{tool_name}:{args_str}:{raw_output}").as_bytes()).0;
+                let wire_h = MerkleStore::hash_bytes(
+                    format!("{tool_name}:{args_str}:{effective_output}").as_bytes(),
+                )
+                .0;
                 items.push(BaselineItem {
                     id: next_id,
                     is_tool: true,
                     masked: false,
                     tokens: toks.max(12),
                     content_hash: wire_h,
+                    rendered_text: effective_output,
                     resources: res_list,
                     constraints: Vec::new(),
                     last_used_step: step_idx,
@@ -212,7 +285,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
 
         // Apply baseline-specific eviction/compaction policy.
         match kind {
-            BaselineKind::KeepAll => {}
+            BaselineKind::KeepAll | BaselineKind::HeadroomCrusherOnly => {}
             BaselineKind::SlidingWindow => {
                 // Keep system (idx 0) + last 10 items; drop everything older.
                 if items.len() > 11 {
@@ -235,6 +308,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                             masked: false,
                             tokens: 600,
                             content_hash: format!("fixed80_sum_{step_idx}"),
+                            rendered_text: "[fixed80 summary]".to_string(),
                             resources: Vec::new(),
                             constraints: Vec::new(),
                             last_used_step: step_idx,
@@ -253,6 +327,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                             it.masked = true;
                             it.tokens = 24;
                             it.content_hash = format!("masked_{}", it.id);
+                            it.rendered_text = "[masked]".to_string();
                             it.is_stale_snapshot = false;
                         }
                     }
@@ -276,6 +351,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                         items[v_idx].masked = true;
                         items[v_idx].tokens = 28;
                         items[v_idx].content_hash = format!("lru_evict_{}", items[v_idx].id);
+                        items[v_idx].rendered_text = "[lru_evicted]".to_string();
                         items[v_idx].is_stale_snapshot = false;
                     } else {
                         break;
@@ -310,6 +386,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                             masked: false,
                             tokens: (total_toks / 7).clamp(300, 2500),
                             content_hash: format!("llm_summary_cycle_{summary_cycles}_{step_idx}"),
+                            rendered_text: "[lossy llm summary]".to_string(),
                             resources: Vec::new(),
                             constraints: retained_constraints,
                             last_used_step: step_idx,
@@ -376,7 +453,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
             .map(|i| i.tokens)
             .sum();
 
-        let recall = if step.oracle_needed_resources.is_empty() {
+        let res_recall = if step.oracle_needed_resources.is_empty() {
             1.0
         } else {
             let hits = step
@@ -385,6 +462,28 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
                 .filter(|r| live_resources.contains(*r))
                 .count();
             hits as f64 / step.oracle_needed_resources.len() as f64
+        };
+        let recall = if let Some(needles) = workload.step_needles.get(&step_idx) {
+            if needles.is_empty() {
+                res_recall
+            } else {
+                let needle_hits = needles
+                    .iter()
+                    .filter(|needle| {
+                        items
+                            .iter()
+                            .any(|it| !it.masked && it.rendered_text.contains(needle.as_str()))
+                    })
+                    .count();
+                let n_rec = needle_hits as f64 / needles.len() as f64;
+                if step.oracle_needed_resources.is_empty() {
+                    n_rec
+                } else {
+                    0.5 * res_recall + 0.5 * n_rec
+                }
+            }
+        } else {
+            res_recall
         };
         let constraint_ret = if step.oracle_required_constraints.is_empty() {
             1.0

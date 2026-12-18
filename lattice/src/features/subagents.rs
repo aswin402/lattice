@@ -24,6 +24,8 @@ pub struct SubagentBrief {
     pub owned_write_paths: BTreeSet<ResourceKey>,
     pub shared_discovery_index: BTreeMap<String, (SsaVersion, ArtifactHash)>,
     pub pinned_parent_constraints: Vec<String>,
+    /// Verified Failure -> Fix causal lessons inherited by the child subagent (zero-copy SharedContext).
+    pub inherited_lessons: Vec<String>,
 }
 
 /// Mandatory typed return contract preventing lossy telephone-game prose handoffs (MAST FM-1.4 / FC3).
@@ -77,6 +79,7 @@ impl SubagentCoordinator {
         requested_write_paths: &BTreeSet<ResourceKey>,
         shared_discovery_index: BTreeMap<String, (SsaVersion, ArtifactHash)>,
         pinned_parent_constraints: Vec<String>,
+        inherited_lessons: Vec<String>,
     ) -> Result<SubagentBrief> {
         let agent_id = agent_id.into();
         let depth = parent_depth + 1;
@@ -132,6 +135,7 @@ impl SubagentCoordinator {
             owned_write_paths,
             shared_discovery_index,
             pinned_parent_constraints,
+            inherited_lessons,
         };
         self.active_agents.insert(agent_id, brief.clone());
         Ok(brief)

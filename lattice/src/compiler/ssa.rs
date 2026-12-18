@@ -22,6 +22,16 @@ pub enum PageFaultKind {
     },
 }
 
+/// Causal Failure -> Fix Correlation Record distilled deterministically when an unresolved
+/// failure transitions to passing after a resource write (zero-LLM `headroom learn` analogue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLesson {
+    pub target: String,
+    pub error_signature: String,
+    pub resolved_at_node: NodeId,
+    pub fix_resources: Vec<String>,
+}
+
 /// SSA phi-node recording speculative/subagent branch merges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhiMerge {
@@ -68,6 +78,8 @@ pub struct SsaTracker {
     historical_reads: HashMap<(ResourceKey, ArtifactHash), (NodeId, SsaVersion)>,
     /// Active failing test targets -> failing diagnostic nodes (killed upon TestPass).
     unresolved_test_failures: BTreeMap<String, Vec<(NodeId, String)>>,
+    /// Deterministic verified Failure -> Fix causal lessons distilled upon TestPass.
+    resolved_lessons: Vec<ResolvedLesson>,
     /// Tracks which nodes have already been marked superseded.
     killed_set: HashSet<NodeId>,
     /// Branch merge phi-nodes.
@@ -85,6 +97,10 @@ impl SsaTracker {
 
     pub fn unresolved_test_failures(&self) -> &BTreeMap<String, Vec<(NodeId, String)>> {
         &self.unresolved_test_failures
+    }
+
+    pub fn resolved_lessons(&self) -> &[ResolvedLesson] {
+        &self.resolved_lessons
     }
 
     pub fn is_killed(&self, id: NodeId) -> bool {
@@ -303,7 +319,13 @@ impl SsaTracker {
                 ToolEffect::TestPass { target } => {
                     if let Some(failed_nodes) = self.unresolved_test_failures.remove(target) {
                         let pass_ver = SsaVersion(node_id.0);
-                        for (old_fail_id, _) in failed_nodes {
+                        let mut first_err_sig: Option<String> = None;
+                        let mut min_fail_id = u64::MAX;
+                        for (old_fail_id, sig) in failed_nodes {
+                            if first_err_sig.is_none() {
+                                first_err_sig = Some(sig);
+                            }
+                            min_fail_id = min_fail_id.min(old_fail_id.0);
                             report.data_producers.push(old_fail_id);
                             if old_fail_id != node_id && self.killed_set.insert(old_fail_id) {
                                 report.killed_nodes.push((
@@ -311,6 +333,28 @@ impl SsaTracker {
                                     ResourceKey::TestTarget(target.clone()),
                                     pass_ver,
                                 ));
+                            }
+                        }
+                        // Correlate with resources written between the failure and this passing run!
+                        if let Some(err_sig) = first_err_sig {
+                            let fix_resources: Vec<String> = self
+                                .resources
+                                .iter()
+                                .filter(|(_, st)| {
+                                    st.modified_in_session
+                                        && st.last_write_node.is_some_and(|w| w.0 > min_fail_id && w.0 < node_id.0)
+                                })
+                                .map(|(k, st)| format!("{k}@{}", st.version))
+                                .take(4)
+                                .collect();
+                            self.resolved_lessons.push(ResolvedLesson {
+                                target: target.clone(),
+                                error_signature: err_sig,
+                                resolved_at_node: node_id,
+                                fix_resources,
+                            });
+                            if self.resolved_lessons.len() > 24 {
+                                self.resolved_lessons.remove(0);
                             }
                         }
                         report.resolved_tests.push(target.clone());

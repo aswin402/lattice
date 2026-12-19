@@ -1,7 +1,56 @@
-# LATTICE Empirical Iteration Report (`v0 → v63`)
+# LATTICE Empirical Iteration Report (`v0 → v68`)
 
-> **Engine:** `lattice v0.0.10` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`, 100% bit-exact determinism)  
+> **Engine:** `lattice v0.0.11` (Rust 1.99, zero separate LLMs/SLMs, zero hardcoded magic thresholds, zero `.unwrap()` in `src/`, 100% bit-exact determinism)  
 > **Reproduce:** `just bench`, `just ablate`, and `just eval` (powered by `just` + `forge`) from the repository root
+
+---
+
+## Phase 11 Upgrade Cycle: `v0.0.10 → v0.0.11` (`v64 → v68`, 26 Workloads × 17 Strategies)
+
+Driven by verified research into MiniMax's **`MFlashKV`** (`github.com/MiniMax-AI/MFlashKV`, `docs/MFlashKV-MiniMax.pdf`), **`MSA2`** (`arXiv:2612.07395`), and **`PureLRU`** SSD KV-cache architecture ([`research/13_minimax_mflashkv_ssd_kv_cache.md`](research/13_minimax_mflashkv_ssd_kv_cache.md)), Phase 11 introduced **3 zero-LLM mathematical & systems pillars** (`enable_prefill_warmup_and_lookahead`, `enable_mflashkv_two_tier_sweep`, `enable_pure_lru_pool_and_packfile`), expanded provider support to **14 providers / 18 `--model` presets**, expanded the harness to **37 SDK / 38 universal-namespace MCP tools**, and ran a 5-iteration scientific `bench → ablate → analyze → improve` campaign across an expanded **26-workload × 17-strategy arena** (`W25_MFlashKvTier`, `W26_Lookahead` + frozen `LATTICE(v0.0.10)`), **54-variant ablations**, and **54/54 integration tests**:
+
+### Iteration Trajectory (`v64 → v68` across all 26 Workloads)
+
+| Iteration | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms | Crash ↓ | Root Cause Diagnosed & Fixed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`v64`** | 94.1 | 99.0% | 0.1% | 0.23 | $7.7621 | 70.0% | 11,450 | 100% | 3.68 | 0 | Landed all 5 MiniMax `MFlashKV`/`MSA2`/`PureLRU` upgrades (`W25`/`W26` initial 3-stage pipeline). Exposed 3 precise issues: (1) hard-pinning already-live lookahead successors into `pinned_set` overrode Goldilocks `B*` on `W14`/`W23`/`W26` (`+40..+117` MeanTok); (2) `phase_shift` warmup followed `node.causal_parents` into the abandoned old phase right after `on_phase_shift_demote`; (3) Layer 5b Goldilocks lacked the physical $c_{\text{ssd}}/c_{\text{cache}}$ storage-tier cost step past `hbm_hot_pool_tokens`, and `evaluate_v11` used HBM `c_cache` for `h_hat` while lowering `buy_i`. |
+| **`v65`** | 93.9 | 98.9% | 1.8% | 0.21 | $7.2537 | 70.0% | 11,223 | 100% | 3.36 | 0 | Replaced hard-pinning of live successors with soft `cache_scores` boost, added `solve_goldilocks_context_v11` with exact $c_{\text{ssd}}/c_{\text{cache}}$ marginal tier step, fixed `h_hat` to use true marginal tier rent, and added zero-KV-bust ($P_{\text{buy}} = 0$) MSA2 lookahead demand paging on uncached cycles. Slashed Total Cost by `-$0.49` (`$7.74 → $7.25`) and `W4_CyclicLoop` Rot `0.86 → 0.37`, but exposed a subtle SSA interaction on `W4`: scanning `active_nodes().rev()` unfolded a `LiveAlias`-converted stub instead of `SsaTracker::resources[rk].writer_or_reader_node`, triggering 20 false SSA page faults (`47.6%`)! |
+| **`v66`** | 94.2 | 99.0% | 0.1% | 0.21 | $7.4212 | 69.9% | 11,203 | 100% | 3.17 | 0 | **Breakthrough Fix:** Targeted authoritative `SsaTracker::resources[rk].writer_or_reader_node` first during lookahead unfold + protected current `LiveAlias` target nodes under demand paging (`W4_CyclicLoop` exploded **`80.2 → 82.5` Goldi [+2.3], Rot `0.86 → 0.46` [-46.5%], Cost `$1.3095 → $0.9527` [-27.2%], MeanTok `15,226 → 11,077` [-27.2%], Fault `2.4%` unchanged!**); removed old-phase `causal_parents` from phase-shift warmup (`W14`/`W23` restored to 0 regressions); calibrated `mflashkv_ssd().hbm_hot_pool_tokens = 8,192` from MiniMax's verified 5.45M HBM / ~665–768 DeepSWE session ratio and kept conservative `buy_i` (`W25_MFlashKvTier` jumped **`94.8 → 95.1` Goldi, Rot `0.23 → 0.18` [-21.7%], Cost `$0.3362 → $0.3165` [-5.9%], MeanTok `21,585 → 19,167` [-11.2%]**!). Achieved `26W/0L/0T` vs `HeadroomCrush` & `ObsMask` and `2W/0L/24T` ZERO losses vs `v0.0.10`! |
+| **`v67`** | 94.1 | 98.8% | 0.2% | 0.24 | $8.1217 | 69.9% | 11,417 | 100% | 3.18 | 0 | Gated `lookahead_demand_paging_active` strictly on real working-set pressure (`verified_ws_horizon >= 2 || active_tokens > effective_window`), and upgraded `W26_Lookahead` to a genuine 5-stage two-phase pipeline exceeding `L_eff = 12,288` with bulky scan interference (`v0.0.10` scored `79.2`, losing to `B3:ObsMask` `79.3`, while `v0.0.11` beat both at **`79.7` Goldi, `-12.5%` Rot, `-7.4%` Cost** → **`3W/0L/23T` vs `v0.0.10`, `26W/0L/0T` vs `HeadroomCrush` & `ObsMask`**!). |
+| **`v68` (`v0.0.11`)** | **94.1** | **98.8%** | **0.2%** | **0.24** | **$8.1105** | **69.9%** | **11,413** | **100%** | **3.09** | **0** | Added `TransitionLookaheadTable::predict_from_chain` bridging exact 2-step lookahead over unseen 1-hit scan noise (`A_{t-1} -> [scan A_t] -> X_{t+1}`, mirroring MSA2 $n-2 \to n$ lookahead), lowering `W26` Rot (`1.12 → 1.11`), Cost (`$2.1795 → $2.1684`), and MeanTok (`17,297 → 17,209`). **#1 overall (`94.1` Goldi, `98.8%` Recall, `0.2%` Fault%, `0.24` Rot [-7.7%], `$8.1105` Cost [-6.48% / -$0.5619 vs `v0.0.10`], `11,413` MeanTok [-309], `100%` Inv, `0` Crashes, `3.09 ms` p95 [faster than `v0.0.10`!], `26W/0L/0T` vs `HeadroomCrush` & `ObsMask` `p=0.00000`, `3W/0L/23T` ZERO LOSSES vs `v0.0.10`, `11W/0L/15T` `p=0.00098` vs `v0.0.9`, 100.0000% bit-exact determinism across 442/442 records, 54/54 tests green)!** |
+
+### Final 26-Workload × 17-Strategy Arena (`LATTICE v0.0.11` vs. `v0.0.10`–`v0.0.1` vs. 7 Baselines)
+
+| Strategy | Goldi ↑ | Recall% ↑ | Fault% ↓ | Rot ↓ | TotCost ($) ↓ | KVHit% ↑ | MeanTok ↓ | Inv% ↑ | p95ms | Crash ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`LATTICE(v0.0.11)`** | **94.1** | **98.8%** | **0.2%** | **0.24** | **$8.1105** | **69.9%** | **11,413** | **100%** | **3.09** | **0** |
+| `LATTICE(v0.0.10)` | 93.9 | 98.8% | 0.2% | 0.26 | $8.6724 | 70.0% | 11,722 | 100% | 3.19 | 0 |
+| `LATTICE(v0.0.9)` | 93.7 | 98.8% | 0.2% | 0.28 | $9.0862 | 70.4% | 12,995 | 100% | 3.19 | 0 |
+| `LATTICE(v0.0.8)` | 91.5 | 98.6% | 0.2% | 0.43 | $9.8578 | 72.5% | 15,824 | 99% | 3.00 | 1 |
+| `LATTICE(v0.0.7)` | 91.0 | 97.8% | 1.0% | 0.57 | $12.7506 | 70.8% | 19,430 | 99% | 3.64 | 0 |
+| `LATTICE(v0.0.6)` | 91.0 | 97.6% | 0.9% | 0.57 | $12.7206 | 70.9% | 19,409 | 99% | 3.61 | 0 |
+| `LATTICE(v0.0.5)` | 91.0 | 97.6% | 0.9% | 0.57 | $12.6818 | 70.9% | 19,294 | 99% | 3.56 | 0 |
+| `LATTICE(v0.0.3)` | 90.6 | 97.7% | 0.9% | 0.60 | $12.5821 | 70.8% | 19,203 | 98% | 3.71 | 0 |
+| `LATTICE(v0.0.2)` | 90.2 | 96.3% | 1.0% | 0.59 | $12.3195 | 71.1% | 18,933 | 98% | 3.27 | 0 |
+| `LATTICE(v0.0.1)` | 89.0 | 95.6% | 1.0% | 0.61 | $14.7159 | 69.0% | 20,035 | 94% | 3.14 | 0 |
+| `B2:Fixed80%` | 83.1 | 96.2% | 0.4% | 1.73 | $22.5575 | 75.4% | 41,602 | 81% | 0.03 | 1 |
+| `B4:PureLRU` | 81.8 | 82.6% | 10.0% | 0.51 | $30.1198 | 41.8% | 19,497 | 95% | 0.02 | 0 |
+| `B6:HeadroomCrush` | 80.2 | 97.4% | 0.0% | 1.66 | $26.8077 | 77.2% | 37,636 | 95% | 0.32 | 96 |
+| `B3:ObsMask(M=10)` | 77.3 | 78.2% | 0.9% | 0.70 | $47.1927 | 23.2% | 23,526 | 96% | 0.02 | 8 |
+| `B5:LossyLLMSum` | 74.8 | 81.4% | 7.2% | 0.47 | $33.1063 | 65.3% | 18,300 | 53% | 9.71 | 2 |
+| `B0:KeepAll` | 68.9 | 97.4% | 0.0% | 2.11 | $38.4787 | 76.4% | 57,755 | 95% | 0.03 | 154 |
+| `B1:SlidingWin(10)` | 62.7 | 77.3% | 0.9% | 0.68 | $48.8790 | 14.2% | 22,725 | 26% | 0.02 | 8 |
+
+**Paired Exact Two-Sided McNemar Significance (`just bench`):**
+* **`LATTICE(v0.0.11)` vs `B6:HeadroomCrush`:** **`26W / 0L / 0T`** (**exact two-sided $p = 0.00000 < 0.05$**, unanimous 26/26 clean sweep!)
+* **`LATTICE(v0.0.11)` vs `B3:ObsMask(M=10)`:** **`26W / 0L / 0T`** (**exact two-sided $p = 0.00000 < 0.05$**, unanimous 26/26 clean sweep!)
+* **`LATTICE(v0.0.11)` vs `LATTICE(v0.0.10)`:** **`3W / 0L / 23T`** (**zero losses across all 26 workloads!**)
+* **`LATTICE(v0.0.11)` vs `LATTICE(v0.0.9)`:** **`11W / 0L / 15T`** (**exact two-sided $p = 0.00098 < 0.05$**, zero losses!)
+
+### Key `v0.0.11` Causal Ablation Proofs (54-Variant Study, Zero Regressions Across All 3 New Flags)
+* **`-WarmupLookahead`:** Grand Goldi drops **`94.1 → 93.9` (-0.2)**, Rot worsens **`0.24 → 0.26`**, Total Cost rises **`$8.1105 → $8.6527` (+$0.5422 / +6.7%)**, MeanTok rises **`11,413 → 11,629` (+216)** (`W4_CyclicLoop`: **`82.5 → 80.2` (-2.3)**, Rot `0.46 → 0.86`, Cost `$0.9527 → $1.3095`; `W26_Lookahead`: **`79.7 → 79.2` (-0.5)**, Rot `1.11 → 1.28`, Cost `$2.1684 → $2.3537`; zero negative trade-offs across all 26 workloads!).
+* **`-MFlashKvTier`:** Grand Goldi drops **`94.1 → 94.0` (-0.1)**, Total Cost rises **`$8.1105 → $8.1303` (+$0.0198)**, MeanTok rises **`11,413 → 11,506` (+93)** (`W25_MFlashKvTier`: **`95.1 → 94.8` (-0.3)**, Rot `0.18 → 0.23`, Cost `$0.3165 → $0.3362`, MeanTok `19,167 → 21,585`; zero negative trade-offs!).
+* **`-PureLruPack`:** Exact neutral on in-memory benchmark (`94.1`, `$8.1105`, `11,413`, 0 regressions) while delivering bounded $O(1)$ multi-tenant `PureLruPool` eviction/reload and 4 KiB page-aligned cold packfile batch I/O + GDPR zero-fill purge (directly verified in `test_v011_pure_lru_pool_*`, `test_v011_merkle_4kib_*`, and `test_v011_mcp_38th_tool_*`).
 
 ---
 

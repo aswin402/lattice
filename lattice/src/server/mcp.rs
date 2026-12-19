@@ -5,6 +5,7 @@
 //! compressors, SQLite FTS5 cold search, progressive BM25 tool catalog, DOX `ContractLattice`,
 //! and Personalized PageRank Repo Map.
 
+use crate::cache::{PureLruPool, PureLruStats};
 use crate::compiler::{GlossaryLink, GlossaryLinkKind};
 use crate::engine::LatticeEngine;
 use crate::error::Result;
@@ -21,10 +22,10 @@ use std::path::{Path, PathBuf};
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Stateful MCP JSON-RPC 2.0 server wrapping a default `LatticeEngine` plus
-/// isolated multi-tenant namespace engines (`namespace` tool argument).
+/// bounded exact-LRU (`PureLruPool`) isolated multi-tenant namespace engines (`namespace` tool argument).
 pub struct McpServer {
     engine: LatticeEngine,
-    namespaces: BTreeMap<String, LatticeEngine>,
+    namespaces: PureLruPool<String, LatticeEngine>,
     state_dir: Option<PathBuf>,
     model: ModelSpec,
     initialized: bool,
@@ -32,7 +33,7 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Creates an in-memory MCP server instance.
+    /// Creates an in-memory MCP server instance (default bounded `PureLruPool` capacity = 256 namespaces).
     pub fn in_memory(model: ModelSpec) -> Result<Self> {
         let engine = LatticeEngine::new(
             "LATTICE MCP Context Server",
@@ -41,7 +42,7 @@ impl McpServer {
         )?;
         Ok(Self {
             engine,
-            namespaces: BTreeMap::new(),
+            namespaces: PureLruPool::new(256),
             state_dir: None,
             model,
             initialized: false,
@@ -61,12 +62,28 @@ impl McpServer {
         )?;
         Ok(Self {
             engine,
-            namespaces: BTreeMap::new(),
+            namespaces: PureLruPool::new(256),
             state_dir: Some(dir_buf),
             model,
             initialized: false,
             requests_handled: 0,
         })
+    }
+
+    /// v0.0.11 (MiniMax `PureLRU` multi-tenant pool): Configures maximum non-default namespaces
+    /// held hot in RAM before exact-LRU eviction transparently persists idle tenant state to disk.
+    pub fn with_max_namespaces(mut self, max_namespaces: usize) -> Self {
+        let cap = max_namespaces.max(1);
+        let mut new_pool = PureLruPool::new(cap);
+        for key in self.namespaces.keys_mru_to_lru().into_iter().rev() {
+            if let Some(eng) = self.namespaces.remove(&key) {
+                if let Some((_ev_k, ev_eng)) = new_pool.insert(key, eng) {
+                    let _ = ev_eng.persist_epistemic_state();
+                }
+            }
+        }
+        self.namespaces = new_pool;
+        self
     }
 
     pub fn engine(&self) -> &LatticeEngine {
@@ -79,6 +96,10 @@ impl McpServer {
 
     pub fn namespace_count(&self) -> usize {
         1 + self.namespaces.len()
+    }
+
+    pub fn namespace_pool_stats(&self) -> PureLruStats {
+        self.namespaces.stats()
     }
 
     fn engine_for_args_mut(
@@ -108,7 +129,9 @@ impl McpServer {
                 ),
             }
             .map_err(|e| format!("failed to initialize namespace '{ns}': {e}"))?;
-            self.namespaces.insert(ns.clone(), eng);
+            if let Some((_evicted_ns, evicted_eng)) = self.namespaces.insert(ns.clone(), eng) {
+                let _ = evicted_eng.persist_epistemic_state();
+            }
         }
         self.namespaces
             .get_mut(&ns)
@@ -254,6 +277,27 @@ impl McpServer {
     }
 
     fn dispatch_tool(&mut self, name: &str, args: &Value) -> std::result::Result<Value, String> {
+        if name == "lattice_inspect_storage_and_prefetch" {
+            let pool_stats = self.namespaces.stats();
+            let engine = self.engine_for_args_mut(args)?;
+            let out = engine
+                .execute_tool(HarnessToolCall::InspectStorageAndPrefetch)
+                .map_err(|e| format!("inspect_storage_and_prefetch failed: {e}"))?;
+            return match out {
+                HarnessToolOutput::StorageAndPrefetch(rep) => {
+                    let mut val = serde_json::to_value(&rep)
+                        .map_err(|e| format!("serialization error: {e}"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "namespace_pool".to_string(),
+                            serde_json::to_value(pool_stats).unwrap_or_else(|_| json!({})),
+                        );
+                    }
+                    Ok(val)
+                }
+                _ => Err("unexpected tool output variant".to_string()),
+            };
+        }
         let engine = self.engine_for_args_mut(args)?;
         match name {
             "lattice_compress" => {
@@ -1605,6 +1649,14 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "lattice_inspect_loop_and_backstops",
             "description": "Returns 3-tier cycle/marathon-thinking/drift guard diagnostics, Agent-R lowest_clean_ancestor rewind target, Deterministic Host Backstops (pending/completed asks, plan, live subagents), and Ski-Rental clear_thinking verdict.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "lattice_inspect_storage_and_prefetch",
+            "description": "Inspects v0.0.11 MFlashKV/MSA2/PureLRU storage & prefetch telemetry: prefill/phase warmup seeds, 2-step Markov lookahead hit rate, 2-tier HBM+SSD split, 4 KiB page-aligned Merkle packfile pages, and multi-tenant PureLRU pool stats.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

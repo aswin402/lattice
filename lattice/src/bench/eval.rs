@@ -4,7 +4,7 @@
 //! turn-by-turn through:
 //! 1. **Raw Passthrough** (unmodified baseline wire tokens & invoice)
 //! 2. **Headroom-Style Stateless Crush** (live-zone crushing without frozen-prefix alignment or SSA/LazySweep)
-//! 3. **LATTICE (v0.0.10)** (4-frontier-lab synthesis: Engram conditional memory, CSA2/DSA/NSA/MSA2/HCA, Twilight Top-p, Markovian reset & Host Backstops, Skip-Obs BOCPD, 3-Tier Loop Guards, TITO & multimodal tiering)
+//! 3. **LATTICE (v0.0.11)** (MiniMax MFlashKV/MSA2/PureLRU + 4-frontier-lab synthesis: prefill/phase warmup, 2-step Markov lookahead demand paging, 2-tier HBM+SSD LazySweep, bounded PureLRU pool & 4 KiB packfile)
 //!    skeletonizer + JSON/Log/Diff/Tabular crushing + Closed-Block Ward Tree + SSA/PDG/Goldilocks/LazySweep)
 //!
 //! Also supports optional `--live-url <http://...>` probing against a live proxy or local LLM endpoint.
@@ -500,7 +500,7 @@ fn eval_lattice_v003(
     }
 
     Ok(build_summary(
-        "LATTICE(v0.0.10)",
+        "LATTICE(v0.0.11)",
         turns.len(),
         total_toks,
         raw_baseline_tokens,

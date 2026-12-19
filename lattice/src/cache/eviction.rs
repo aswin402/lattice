@@ -1,5 +1,5 @@
 use crate::types::{NodeId, ResourceKey};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 /// Bounded 4-bit TinyLFU Count-Min Sketch (Einziger et al., ACM TOS 2017):
@@ -205,6 +205,51 @@ impl AdaptiveCachePrior {
     pub fn is_frequent_anchor(&self, key: &CacheKey) -> bool {
         let freq = self.freq.get(key).copied().unwrap_or(0);
         freq >= 1 || self.t2.contains(key) || self.s3_main.contains(key)
+    }
+
+    /// v0.0.11 (MiniMax MFlashKV PureLRU Prefill Warmup):
+    /// Deterministically warms `TinyLFU`, `FSRS` stability, and `T1`/`S3-Small` residency slots
+    /// from structurally reachable Turn-1 / phase-shift / Markov-reset / branch-switch anchor keys
+    /// WITHOUT faking `T2`/`S3-Main` immortality (preserving v0.0.8 zero-scan-pollution!).
+    /// Returns the number of distinct anchor keys warmed.
+    pub fn warmup_from_anchors(&mut self, anchors: &[CacheKey], default_tokens: usize) -> usize {
+        let w = default_tokens.max(128);
+        let mut warmed = 0usize;
+        let mut seen: HashSet<CacheKey> = HashSet::new();
+        for key in anchors.iter().take(16) {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            // Seed bounded TinyLFU frequency (+2) so genuinely anchored phase files clear 1-hit filters.
+            self.tinylfu.increment(key);
+            self.tinylfu.increment(key);
+            // Seed FSRS stability floor and fresh activity timestamp.
+            let stab = self.fsrs_stability.entry(key.clone()).or_insert(6.0);
+            if *stab < 6.0 {
+                *stab = 6.0;
+            }
+            self.last_activity_time
+                .insert(key.clone(), self.activity_clock);
+            self.weights.entry(key.clone()).or_insert(w);
+
+            // Seed T1 / S3-Small residency only if absent (never forge T2 / S3-Main promotion!).
+            if !self.t1.contains(key) && !self.t2.contains(key) {
+                self.t1.push_back(key.clone());
+                self.evict_arc_to_capacity();
+            }
+            if !self.s3_small.contains(key) && !self.s3_main.contains(key) {
+                self.s3_small.push_back(key.clone());
+                self.rebalance_s3_fifo();
+            }
+            if !self.lru_stack.contains(key) {
+                self.lru_stack.push_front(key.clone());
+                if self.lru_stack.len() > 256 {
+                    self.lru_stack.pop_back();
+                }
+            }
+            warmed += 1;
+        }
+        warmed
     }
 
     /// Resets the verified Denning working-set shield when a JSD task phase shift occurs.
@@ -675,5 +720,212 @@ fn remove_from_deque(dq: &mut VecDeque<CacheKey>, target: &CacheKey) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// v0.0.11 Layer 5a (MiniMax MSA2 2-Layer Pre-MoE Lookahead generalized to agent trajectories):
+/// Strictly deterministic 1-step & 2-step empirical Markov transition table over `ResourceKey`s.
+///
+/// Tracks observed `A -> B` (1-step) and `A -> C` (2-step) chains across Read/Write/Error-Fix loops,
+/// computing Laplace-smoothed posteriors `P(X | A) = c(A, X) / (sum_y c(A, y) + 1.0)` to shield
+/// imminent successors from eviction and proactively pre-page offloaded cold stubs from `MerkleStore`
+/// BEFORE the agent suffers an SSA page fault!
+#[derive(Debug, Default, Clone)]
+pub struct TransitionLookaheadTable {
+    step1: BTreeMap<ResourceKey, BTreeMap<ResourceKey, u32>>,
+    step2: BTreeMap<ResourceKey, BTreeMap<ResourceKey, u32>>,
+    prev1: Option<ResourceKey>,
+    prev2: Option<ResourceKey>,
+    total_observations: u64,
+}
+
+impl TransitionLookaheadTable {
+    const MAX_SOURCE_KEYS: usize = 256;
+    const MAX_DEST_PER_SOURCE: usize = 32;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a resource access, updating 1-step (`prev1 -> res`) and 2-step (`prev2 -> res`)
+    /// empirical Markov counts while suppressing trivial consecutive self-loops (`A -> A`).
+    pub fn record_resource(&mut self, res: &ResourceKey) {
+        if self.prev1.as_ref() == Some(res) {
+            return;
+        }
+        self.total_observations += 1;
+        if let Some(p1) = self.prev1.clone() {
+            Self::bump_edge(&mut self.step1, p1, res.clone());
+        }
+        if let Some(p2) = self.prev2.clone() {
+            if &p2 != res {
+                Self::bump_edge(&mut self.step2, p2, res.clone());
+            }
+        }
+        self.prev2 = self.prev1.take();
+        self.prev1 = Some(res.clone());
+    }
+
+    fn bump_edge(
+        table: &mut BTreeMap<ResourceKey, BTreeMap<ResourceKey, u32>>,
+        src: ResourceKey,
+        dst: ResourceKey,
+    ) {
+        if !table.contains_key(&src) && table.len() >= Self::MAX_SOURCE_KEYS {
+            // Deterministic bounded eviction: drop source key with lowest total outgoing count.
+            let victim = table
+                .iter()
+                .map(|(k, m)| (m.values().copied().sum::<u32>(), k.clone()))
+                .min()
+                .map(|(_, k)| k);
+            if let Some(v) = victim {
+                table.remove(&v);
+            }
+        }
+        let row = table.entry(src).or_default();
+        if !row.contains_key(&dst) && row.len() >= Self::MAX_DEST_PER_SOURCE {
+            let victim = row
+                .iter()
+                .map(|(k, &c)| (c, k.clone()))
+                .min()
+                .map(|(_, k)| k);
+            if let Some(v) = victim {
+                row.remove(&v);
+            }
+        }
+        let cnt = row.entry(dst).or_insert(0);
+        *cnt = cnt.saturating_add(1);
+    }
+
+    /// Predicts up to `max_k` high-confidence imminent successor resources from `current`,
+    /// combining 1-step `P1(X | A)` and 2-step `0.85 * P2(X | A)` Laplace-smoothed posteriors.
+    /// Enforces `count >= min_count` (proves recurrence; zero speculative bloat on one-hit scans!).
+    pub fn predict_next(
+        &self,
+        current: &ResourceKey,
+        min_conf: f64,
+        min_count: u32,
+        max_k: usize,
+    ) -> Vec<(ResourceKey, f64)> {
+        if max_k == 0 {
+            return Vec::new();
+        }
+        let mut scores: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+
+        if let Some(row1) = self.step1.get(current) {
+            let total1: f64 = row1.values().copied().sum::<u32>() as f64;
+            let denom1 = total1 + 1.0;
+            for (dst, &cnt) in row1 {
+                if cnt >= min_count && dst != current {
+                    let p1 = (cnt as f64) / denom1;
+                    if p1 >= min_conf {
+                        let e = scores.entry(dst.clone()).or_insert(0.0);
+                        if p1 > *e {
+                            *e = p1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(row2) = self.step2.get(current) {
+            let total2: f64 = row2.values().copied().sum::<u32>() as f64;
+            let denom2 = total2 + 1.0;
+            for (dst, &cnt) in row2 {
+                if cnt >= min_count && dst != current {
+                    let p2 = 0.85 * ((cnt as f64) / denom2);
+                    if p2 >= min_conf {
+                        let e = scores.entry(dst.clone()).or_insert(0.0);
+                        if p2 > *e {
+                            *e = p2;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(ResourceKey, f64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_k);
+        ranked
+    }
+
+    /// v0.0.11 (MiniMax MSA2 exact 2-hop lookahead over transient noise):
+    /// Combines `predict_next(current)` with the 2-step lookahead launched from the preceding
+    /// distinct resource `prev2` (`A_{t-1} -> [transient 1-hit scan A_t] -> X_{t+1}`), so
+    /// intervening one-hit noise reads never blind the 2nd-order Markov predictor!
+    pub fn predict_from_chain(
+        &self,
+        current: &ResourceKey,
+        min_conf: f64,
+        min_count: u32,
+        max_k: usize,
+    ) -> Vec<(ResourceKey, f64)> {
+        if max_k == 0 {
+            return Vec::new();
+        }
+        let mut scores: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+        for (rk, conf) in self.predict_next(current, min_conf, min_count, max_k * 2) {
+            scores.insert(rk, conf);
+        }
+        // Check 2-step transition landing at t+1 from the preceding resource (`prev2`, since
+        // `record_resource(current)` already shifted the previous resource into `self.prev2`).
+        if let Some(prev_src) = &self.prev2 {
+            if prev_src != current {
+                if let Some(row2) = self.step2.get(prev_src) {
+                    let total2: f64 = row2.values().copied().sum::<u32>() as f64;
+                    let denom2 = total2 + 1.0;
+                    for (dst, &cnt) in row2 {
+                        if cnt >= min_count && dst != current {
+                            let p2 = 0.85 * ((cnt as f64) / denom2);
+                            if p2 >= min_conf {
+                                let e = scores.entry(dst.clone()).or_insert(0.0);
+                                if p2 > *e {
+                                    *e = p2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(ResourceKey, f64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_k);
+        ranked
+    }
+
+    /// Halves historical transition weights on verified phase shift and resets recent chain
+    /// so old-phase resource transitions decay gracefully without cross-phase contamination.
+    pub fn on_phase_shift(&mut self) {
+        self.clear_recent_chain();
+        Self::decay_table(&mut self.step1);
+        Self::decay_table(&mut self.step2);
+    }
+
+    fn decay_table(table: &mut BTreeMap<ResourceKey, BTreeMap<ResourceKey, u32>>) {
+        table.retain(|_, row| {
+            row.retain(|_, c| {
+                *c >>= 1;
+                *c > 0
+            });
+            !row.is_empty()
+        });
+    }
+
+    /// Breaks the immediate predecessor chain on branch switches, rewinds, or Markov resets.
+    pub fn clear_recent_chain(&mut self) {
+        self.prev1 = None;
+        self.prev2 = None;
+    }
+
+    pub fn transition_edge_count(&self) -> usize {
+        let e1: usize = self.step1.values().map(BTreeMap::len).sum();
+        let e2: usize = self.step2.values().map(BTreeMap::len).sum();
+        e1 + e2
+    }
+
+    pub fn total_observations(&self) -> u64 {
+        self.total_observations
     }
 }

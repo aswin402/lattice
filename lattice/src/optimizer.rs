@@ -375,7 +375,7 @@ pub fn solve_goldilocks_context_v9(
 }
 
 /// Layer 5b + 3e (v0.0.10): Unified Quartic-Barrier Monotone CELF + AdaGReS Pool-Adaptive Redundancy
-/// + Twilight (`arXiv:2502.02770`) Sort-Free Binary-Search Top-p Nucleus Tail Attenuation.
+/// + Twilight (`arXiv:2502.02770`) Sort-Free Binary-Search Top-p Nucleus Tail Attenuation (frozen wrapper).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_goldilocks_context_v10(
     ordered_nodes: &[&DagNode],
@@ -387,6 +387,81 @@ pub fn solve_goldilocks_context_v10(
     blendable_nodes: Option<&HashSet<NodeId>>,
     blend_recompute_ratio: f64,
     verified_ws_nodes: Option<&HashSet<NodeId>>,
+    enable_causal_stem_match: bool,
+    enable_fast_kernels: bool,
+    enable_unified_quartic_celf: bool,
+    enable_adagres_beta: bool,
+    enable_twilight_nucleus: bool,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
+    solve_goldilocks_context_v11(
+        ordered_nodes,
+        pinned_set,
+        killed_set,
+        tree_pruned_nodes,
+        incumbent_live,
+        hysteresis_margin,
+        blendable_nodes,
+        blend_recompute_ratio,
+        verified_ws_nodes,
+        None,
+        enable_causal_stem_match,
+        enable_fast_kernels,
+        enable_unified_quartic_celf,
+        enable_adagres_beta,
+        enable_twilight_nucleus,
+        frontier_texts,
+        ppr_scores,
+        bm25_scores,
+        bm25_index,
+        cache_scores,
+        frequent_anchors,
+        pdg_distances,
+        articulation_nodes,
+        communities,
+        standalone_c_cache,
+        session_median_density,
+        weights,
+        lambda_t,
+        effective_window,
+        usable_window,
+        soft_envelope,
+        enable_zstd_info,
+        enable_submodular,
+    )
+}
+
+/// Layer 5b + 3e (v0.0.11): Extends `solve_goldilocks_context_v10` with exact physical 2-Tier
+/// MFlashKV HBM + 4 KiB NVMe SSD marginal storage-cost step `(hbm_hot_pool_tokens, c_ssd / c_cache)`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context_v11(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    tree_pruned_nodes: Option<&HashSet<NodeId>>,
+    incumbent_live: Option<&HashSet<NodeId>>,
+    hysteresis_margin: f64,
+    blendable_nodes: Option<&HashSet<NodeId>>,
+    blend_recompute_ratio: f64,
+    verified_ws_nodes: Option<&HashSet<NodeId>>,
+    mflashkv_tier_params: Option<(usize, f64)>,
     enable_causal_stem_match: bool,
     enable_fast_kernels: bool,
     enable_unified_quartic_celf: bool,
@@ -967,6 +1042,17 @@ pub fn solve_goldilocks_context_v10(
             && blendable_nodes.is_some_and(|bn| bn.contains(&c.id))
         {
             delta_cost *= blend_recompute_ratio.clamp(0.10, 1.0);
+        }
+        // v0.0.11 (MiniMax MFlashKV 2-Tier HBM + 4 KiB NVMe SSD): exact physical storage-tier cost
+        // step when marginal tokens overflow `hbm_hot_pool_tokens` into the higher-rent SSD tier!
+        if let Some((hbm_pool, ssd_ratio)) = mflashkv_tier_params {
+            if hbm_pool > 0 && curr_toks + c.tokens > hbm_pool {
+                let spill_frac = ((curr_toks + c.tokens - hbm_pool) as f64
+                    / c.tokens.max(1) as f64)
+                    .clamp(0.0, 1.0);
+                let tier_mult = 1.0 + spill_frac * (ssd_ratio - 1.0).max(0.0);
+                delta_cost *= tier_mult;
+            }
         }
 
         // Pairwise supermodular semantic distractor interference (never penalizes distinct

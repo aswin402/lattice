@@ -1,4 +1,6 @@
-use crate::cache::{AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision};
+use crate::cache::{
+    AdaptiveCachePrior, CacheKey, LazySweepScheduler, SweepDecision, TransitionLookaheadTable,
+};
 use crate::compiler::{
     extract_causal_micro_pools, extract_markdown_footnote_ids, find_sese_fold_candidates,
     BitemporalIndex, GlossaryGraph, GlossaryLink, LineSpan, PageFaultKind, PdgEdgeKind,
@@ -15,9 +17,9 @@ use crate::features::{
     LoopAndBackstopsReport, MarkovResetReport, MaterializedPrompt, NodeAttributionEntry,
     OkfIngestReport, OkfTrustTier, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
     PrefixCacheAligner, PrefixStabilityMonitor, ProtocolAdapter, ScopedContract,
-    SubagentCoordinator, SymbolBodyReport, SymbolEntry, SymbolListingReport,
-    TokenAttributionReport, ToolSkillRouter, ToolTelemetryMatrix, TrustLattice,
-    TrustLatticeSnapshot, TrustTier, TtsrEngine,
+    StorageAndPrefetchReport, SubagentCoordinator, SymbolBodyReport, SymbolEntry,
+    SymbolListingReport, TokenAttributionReport, ToolSkillRouter, ToolTelemetryMatrix,
+    TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
 };
 use crate::graph::{
     build_contextualized_ast_header, build_query_sparse_vec, build_repo_map,
@@ -29,7 +31,7 @@ use crate::info::{
 };
 use crate::ingress::IngressGate;
 use crate::invariants::InvariantGuard;
-use crate::optimizer::{solve_goldilocks_context_v10, OptimizationResult};
+use crate::optimizer::{solve_goldilocks_context_v11, OptimizationResult};
 use crate::rewrite::{RewriteAudit, RewriteEngine};
 use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
 use crate::types::{
@@ -179,6 +181,13 @@ pub struct LatticeEngine {
     last_sweep_turn: u64,
     last_turn_was_user: bool,
     last_closed_blocks_count: usize,
+    /// v0.0.11 (MiniMax MFlashKV PureLRU Prefill Warmup + MSA2 2-Layer Lookahead):
+    lookahead: TransitionLookaheadTable,
+    pending_lookahead_resources: BTreeSet<ResourceKey>,
+    warmup_seeds_total: u64,
+    lookahead_shields_total: u64,
+    lookahead_prefetches_total: u64,
+    lookahead_hits_total: u64,
 }
 
 impl LatticeEngine {
@@ -213,7 +222,11 @@ impl LatticeEngine {
     ) -> Result<Self> {
         let dir = state_dir.as_ref();
         fs::create_dir_all(dir)?;
-        let merkle = MerkleStore::open_disk(dir.join("merkle"))?;
+        let merkle = if ablation.enable_pure_lru_pool_and_packfile {
+            MerkleStore::open_disk_packfile(dir.join("merkle"))?
+        } else {
+            MerkleStore::open_disk(dir.join("merkle"))?
+        };
         let ledger = DagLedger::open_jsonl(dir.join("trajectory.jsonl"))?;
         let fts = FtsIndex::open_disk(dir.join("index.db"))?;
         Self::build_with_stores(
@@ -379,6 +392,12 @@ impl LatticeEngine {
             last_sweep_turn: 0,
             last_turn_was_user: false,
             last_closed_blocks_count: 0,
+            lookahead: TransitionLookaheadTable::new(),
+            pending_lookahead_resources: BTreeSet::new(),
+            warmup_seeds_total: 0,
+            lookahead_shields_total: 0,
+            lookahead_prefetches_total: 0,
+            lookahead_hits_total: 0,
         })
     }
 
@@ -1939,6 +1958,20 @@ impl LatticeEngine {
             &lex_nbrs,
         );
 
+        // v0.0.11 (MiniMax MSA2 2-Step Empirical Markov Lookahead): Track resource transitions
+        // and score exact hit-rate whenever an accessed resource was proactively shielded/pre-paged.
+        if self.ablation.enable_prefill_warmup_and_lookahead
+            && kind != "system"
+            && !resources.is_empty()
+        {
+            for rk in resources {
+                if self.pending_lookahead_resources.remove(rk) {
+                    self.lookahead_hits_total += 1;
+                }
+                self.lookahead.record_resource(rk);
+            }
+        }
+
         // Update Resource-Aware OS cache prior (ARC + S3-FIFO + LIRS + Denning stack).
         // v0.0.8 (`enable_causal_arc_prior`): Eliminate chronological `prev` T2 scan pollution!
         // Only record accesses for this turn's own resources (all explicitly mentioned resources on
@@ -2552,6 +2585,253 @@ impl LatticeEngine {
             }
         }
 
+        // v0.0.11 Pillar 1 & 2 (MiniMax MFlashKV PureLRU Prefill Warmup + MSA2 2-Step Lookahead):
+        // (a) Turn-1 prefill anchor warmup,
+        // (b) Soft priority boosting for already-live Markov successors (NEVER hard-pinning them into
+        //     `pinned_set`, preserving exact Goldilocks `B*`!),
+        // (c) Ski-Rental break-even active pre-paging of cold `StubStatus::Offloaded` successors from
+        //     `MerkleStore` + zero-KV-bust (`P_buy == 0`) MSA2 lookahead demand paging!
+        let mut lookahead_prefetched_ids: HashSet<NodeId> = HashSet::new();
+        let mut lookahead_boosted_ids: HashMap<NodeId, f64> = HashMap::new();
+        let mut lookahead_current_live_ids: HashSet<NodeId> = HashSet::new();
+        let mut lookahead_demand_paging_active = false;
+        if self.ablation.enable_prefill_warmup_and_lookahead && self.ablation.enable_arc_s3fifo {
+            if self.turn_counter == 1 {
+                if let Some(nid) = new_node {
+                    self.warmup_anchors_from_node(nid);
+                }
+            }
+            if !phase_shift {
+                if let Some(nid) = new_node {
+                    let touched_res: Vec<ResourceKey> = self
+                        .ledger
+                        .get(nid)
+                        .map(|n| n.referenced_resources.iter().cloned().collect())
+                        .unwrap_or_default();
+                    if !touched_res.is_empty() {
+                        // Record authoritative live SSA nodes for this turn's touched resources
+                        // (so `LiveAlias` reads keep their underlying verbatim prefix node protected!).
+                        for rk in &touched_res {
+                            if let Some(st) = self.ssa.resources().get(rk) {
+                                lookahead_current_live_ids.insert(st.writer_or_reader_node);
+                            }
+                        }
+                        let mut merged_preds: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+                        for rk in &touched_res {
+                            for (pred_rk, conf) in
+                                self.lookahead.predict_from_chain(rk, 0.55, 2, 2)
+                            {
+                                if !touched_res.contains(&pred_rk) {
+                                    let e = merged_preds.entry(pred_rk).or_insert(0.0);
+                                    if conf > *e {
+                                        *e = conf;
+                                    }
+                                }
+                            }
+                        }
+                        let mut ranked_preds: Vec<(ResourceKey, f64)> =
+                            merged_preds.into_iter().collect();
+                        ranked_preds
+                            .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        ranked_preds.truncate(2);
+
+                        if !ranked_preds.is_empty() {
+                            // High-confidence Markov predictability on an uncached (`P_buy == 0`) API
+                            // under real working-set pressure enables MSA2-style demand paging:
+                            // pre-page imminent successor on time while letting non-imminent cyclic
+                            // files rest cold in `MerkleStore`!
+                            if !self.model.pricing.supports_prefix_cache
+                                && ranked_preds[0].1 >= 0.55
+                                && (self.cache_prior.verified_ws_horizon() >= 2
+                                    || self.active_token_count() > self.model.effective_window)
+                            {
+                                lookahead_demand_paging_active = true;
+                            }
+                            let mut live_res_now = self.materialized_live_resources();
+                            let total_n = self.ledger.active_lineage_ids().len();
+                            let usable_cap = self.model.usable_window();
+                            let env_cap = if lookahead_demand_paging_active {
+                                usable_cap
+                            } else {
+                                self.controller.soft_envelope()
+                            };
+                            let mut cur_raw = self.active_token_count();
+                            let bpt = self.ingress.bytes_per_token().max(1.0);
+                            let c_write = self.model.pricing.c_write();
+                            let c_cache = self.model.pricing.c_cache();
+                            let write_minus_cache = (c_write - c_cache).max(0.0);
+                            let already_mutating = semantic_unfolded || prepaged_ws_unfolded;
+
+                            for (pred_idx, (pred_rk, conf)) in ranked_preds.into_iter().enumerate() {
+                                if self.pending_lookahead_resources.len() >= 8 {
+                                    if let Some(first_k) =
+                                        self.pending_lookahead_resources.iter().next().cloned()
+                                    {
+                                        self.pending_lookahead_resources.remove(&first_k);
+                                    }
+                                }
+                                self.pending_lookahead_resources.insert(pred_rk.clone());
+
+                                // Check authoritative SSA snapshot first so `find_live_identical_read`
+                                // and `SsaTracker::apply_effects_with_spans` see the exact restored node!
+                                let ssa_auth_id = self
+                                    .ssa
+                                    .resources()
+                                    .get(&pred_rk)
+                                    .map(|st| st.writer_or_reader_node);
+                                let ssa_auth_is_live = ssa_auth_id.is_some_and(|aid| {
+                                    !killed_set.contains(&aid)
+                                        && self.ledger.get(aid).is_some_and(|n| {
+                                            matches!(&n.kind, NodeKind::ToolSpan(ts) if ts.is_full())
+                                        })
+                                });
+
+                                if ssa_auth_is_live {
+                                    if let Some(live_id) = ssa_auth_id {
+                                        lookahead_boosted_ids.insert(live_id, conf);
+                                        // Under active uncached demand paging, shield the exact imminent
+                                        // 1-step successor so the optimizer never drops it before turn t+1!
+                                        if lookahead_demand_paging_active && pred_idx == 0 {
+                                            lookahead_prefetched_ids.insert(live_id);
+                                        }
+                                        self.lookahead_shields_total += 1;
+                                    }
+                                } else if live_res_now.contains(&pred_rk) && ssa_auth_id.is_none() {
+                                    let live_id_opt = self
+                                        .ledger
+                                        .active_nodes()
+                                        .into_iter()
+                                        .rev()
+                                        .find_map(|n| {
+                                            if killed_set.contains(&n.id) {
+                                                return None;
+                                            }
+                                            let NodeKind::ToolSpan(ts) = &n.kind else {
+                                                return None;
+                                            };
+                                            if !ts.is_full() {
+                                                return None;
+                                            }
+                                            let hit = ts.effects.iter().any(|e| match e {
+                                                ToolEffect::Read { key, .. }
+                                                | ToolEffect::Write { key, .. } => key == &pred_rk,
+                                                _ => false,
+                                            });
+                                            if hit {
+                                                Some(n.id)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    if let Some(live_id) = live_id_opt {
+                                        lookahead_boosted_ids.insert(live_id, conf);
+                                        if lookahead_demand_paging_active && pred_idx == 0 {
+                                            lookahead_prefetched_ids.insert(live_id);
+                                        }
+                                        self.lookahead_shields_total += 1;
+                                    }
+                                } else {
+                                    // Cold offloaded successor: ALWAYS target the authoritative SSA snapshot
+                                    // node first (eliminating false SSA page faults on LiveAlias histories!),
+                                    // then fall back to the newest Offloaded node matching `pred_rk`.
+                                    let active_snapshot = self.ledger.active_nodes();
+                                    let mut cand_found: Option<(NodeId, usize, usize, usize)> =
+                                        None;
+                                    let mut suffix_toks_after = 0usize;
+                                    for n in active_snapshot.iter().rev() {
+                                        let is_target = if let Some(aid) = ssa_auth_id {
+                                            n.id == aid && !killed_set.contains(&n.id)
+                                        } else {
+                                            !killed_set.contains(&n.id)
+                                        };
+                                        if is_target {
+                                            if let NodeKind::ToolSpan(ts) = &n.kind {
+                                                if let crate::types::Outcome::Stub {
+                                                    meta,
+                                                    status: crate::types::StubStatus::Offloaded,
+                                                    token_count,
+                                                    ..
+                                                } = &ts.outcome
+                                                {
+                                                    let hit = ssa_auth_id == Some(n.id)
+                                                        || ts.effects.iter().any(|e| match e {
+                                                            ToolEffect::Read { key, .. }
+                                                            | ToolEffect::Write { key, .. } => {
+                                                                key == &pred_rk
+                                                            }
+                                                            _ => false,
+                                                        });
+                                                    if hit {
+                                                        let est_full = (meta.raw_bytes as f64 / bpt)
+                                                            .ceil()
+                                                            as usize;
+                                                        let est_added =
+                                                            est_full.saturating_sub(*token_count);
+                                                        cand_found = Some((
+                                                            n.id,
+                                                            est_full,
+                                                            est_added,
+                                                            suffix_toks_after,
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        suffix_toks_after += n.active_token_count();
+                                    }
+
+                                    if let Some((cand_id, est_full, est_added, suffix_after)) =
+                                        cand_found
+                                    {
+                                        let prefix_bust_free = !self
+                                            .model
+                                            .pricing
+                                            .supports_prefix_cache
+                                            || self.model.pricing.supports_portal_visibility
+                                            || already_mutating;
+                                        let break_even_ok = prefix_bust_free
+                                            || (write_minus_cache * (suffix_after as f64)
+                                                <= c_write * (est_full as f64) * conf);
+                                        let fits_budget = cur_raw + est_added <= env_cap
+                                            && crate::optimizer::projected_wire_tokens(
+                                                cur_raw + est_added,
+                                                total_n,
+                                            ) <= usable_cap;
+                                        if break_even_ok
+                                            && fits_budget
+                                            && RewriteEngine::apply_unfold(
+                                                &mut self.ledger,
+                                                &mut self.merkle,
+                                                &self.ingress,
+                                                cand_id,
+                                            )
+                                            .unwrap_or(false)
+                                        {
+                                            cur_raw = self.active_token_count();
+                                            live_res_now.insert(pred_rk.clone());
+                                            lookahead_prefetched_ids.insert(cand_id);
+                                            lookahead_boosted_ids.insert(cand_id, conf);
+                                            self.lookahead_prefetches_total += 1;
+                                            let unfolded_toks = self
+                                                .ledger
+                                                .get(cand_id)
+                                                .map(|n| n.active_token_count())
+                                                .unwrap_or(est_full);
+                                            self.cache_prior.record_access(
+                                                CacheKey::Resource(pred_rk),
+                                                unfolded_toks,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ordered_refs = self.ledger.active_nodes();
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
         // v0.0.9 Phase-Aware ACT-R/FSRS Activity-Time Clock & T2/S3-Main Demotion + Stale Error Hygiene:
@@ -2609,6 +2889,26 @@ impl LatticeEngine {
             } else {
                 self.cache_prior.on_phase_shift();
             }
+            if self.ablation.enable_prefill_warmup_and_lookahead {
+                self.lookahead.on_phase_shift();
+                self.pending_lookahead_resources.clear();
+                if self.ablation.enable_arc_s3fifo {
+                    if let Some(nid) = new_node {
+                        // Warm ONLY the new phase's explicitly cited resources (never `causal_parents`
+                        // from the abandoned old phase that `on_phase_shift_demote` just demoted!).
+                        let mut anchors: Vec<CacheKey> = Vec::new();
+                        if let Some(node) = self.ledger.get(nid) {
+                            for rk in &node.referenced_resources {
+                                anchors.push(CacheKey::Resource(rk.clone()));
+                            }
+                        }
+                        if !anchors.is_empty() {
+                            let n = self.cache_prior.warmup_from_anchors(&anchors, 512);
+                            self.warmup_seeds_total += n as u64;
+                        }
+                    }
+                }
+            }
         }
         let mut pinned_set = if self.ablation.enable_phase_actr_memory {
             self.invariants.compute_pinned_set_scoped(
@@ -2622,6 +2922,10 @@ impl LatticeEngine {
         pinned_set.extend(semantic_recalled_ids.iter().copied());
         pinned_set.extend(variance_recalled_ids.iter().copied());
         pinned_set.extend(prepaged_ws_ids.iter().copied());
+        pinned_set.extend(lookahead_prefetched_ids.iter().copied());
+        if lookahead_demand_paging_active {
+            pinned_set.extend(lookahead_current_live_ids.iter().copied());
+        }
         if self.ablation.enable_trust_lattice {
             pinned_set.retain(|id| self.trust.is_allowed_for_assembly(*id));
         }
@@ -2920,10 +3224,28 @@ impl LatticeEngine {
                 if self.ablation.enable_denning_proactive_ws
                     && self.cache_prior.is_in_verified_working_set(&ckey)
                 {
+                    let keep_in_ws = !lookahead_demand_paging_active
+                        || new_node == Some(n.id)
+                        || lookahead_current_live_ids.contains(&n.id)
+                        || lookahead_boosted_ids.contains_key(&n.id);
+                    if keep_in_ws {
+                        is_anchor = true;
+                        verified_ws_nodes.insert(n.id);
+                        if c_score < 0.92 {
+                            c_score = 0.92;
+                        }
+                    } else {
+                        // Under proven MSA2 Markov lookahead demand paging on uncached (`P_buy == 0`) APIs,
+                        // non-imminent cyclic siblings can safely rest cold in `MerkleStore` until pre-paged!
+                        is_anchor = false;
+                        c_score *= 0.25;
+                    }
+                }
+                if let Some(&conf) = lookahead_boosted_ids.get(&n.id) {
+                    c_score = (c_score + 0.30 * conf).min(1.0);
                     is_anchor = true;
-                    verified_ws_nodes.insert(n.id);
-                    if c_score < 0.92 {
-                        c_score = 0.92;
+                    if lookahead_demand_paging_active {
+                        verified_ws_nodes.insert(n.id);
                     }
                 }
                 cache_scores.insert(n.id, c_score);
@@ -3063,7 +3385,25 @@ impl LatticeEngine {
         } else {
             (None, 1.0)
         };
-        let opt = solve_goldilocks_context_v10(
+        let mflashkv_tier_params = if self.ablation.enable_mflashkv_two_tier_sweep
+            && self.model.pricing.supports_ssd_kv_tier
+            && self.model.pricing.hbm_hot_pool_tokens > 0
+        {
+            let ratio = (self.model.pricing.c_ssd_cache()
+                / self.model.pricing.c_cache().max(1e-12))
+            .max(1.0);
+            Some((self.model.pricing.hbm_hot_pool_tokens, ratio))
+        } else {
+            None
+        };
+        let eff_soft_envelope = if lookahead_demand_paging_active {
+            self.controller
+                .soft_envelope()
+                .min(self.model.effective_window)
+        } else {
+            self.controller.soft_envelope()
+        };
+        let opt = solve_goldilocks_context_v11(
             &ordered_refs,
             &pinned_set,
             &killed_set,
@@ -3077,6 +3417,7 @@ impl LatticeEngine {
             } else {
                 None
             },
+            mflashkv_tier_params,
             self.ablation.enable_causal_arc_prior,
             self.ablation.enable_fast_kernels,
             self.ablation.enable_deep_cut_lazysweep,
@@ -3097,7 +3438,7 @@ impl LatticeEngine {
             self.controller.lambda(),
             self.model.effective_window,
             self.model.usable_window(),
-            self.controller.soft_envelope(),
+            eff_soft_envelope,
             self.ablation.enable_zstd_info,
             self.ablation.enable_submodular_goldilocks,
         );
@@ -3106,10 +3447,10 @@ impl LatticeEngine {
         let current_tokens = self.active_token_count();
         self.last_blendable_nodes = blendable_nodes;
 
-        // Layer 6a: Unified 4-Regime Online Ski-Rental / LazySweep Scheduler
+        // Layer 6a: Unified 5-Regime Online Ski-Rental / LazySweep Scheduler
         // (Uncached, Strict Prefix with chunk-boundary bleed, LMCache CacheBlend r-scaled, PORTAL,
-        //  + v0.0.9 Deep-Cut + v0.0.10 50:1 extreme discount, hybrid DeltaNet replay & lean clash!).
-        let sweep_decision = self.lazysweep.evaluate_v10(
+        //  + v0.0.9 Deep-Cut + v0.0.10 50:1/DeltaNet/clash + v0.0.11 MFlashKV 2-tier HBM+SSD!).
+        let sweep_decision = self.lazysweep.evaluate_v11(
             &ordered_refs,
             &opt.marked_dead,
             &killed_set,
@@ -3124,6 +3465,7 @@ impl LatticeEngine {
             self.ablation.enable_causal_arc_prior,
             self.ablation.enable_deep_cut_lazysweep,
             self.ablation.enable_frontier_adapters_and_thinking,
+            self.ablation.enable_mflashkv_two_tier_sweep,
             self.controller.lambda(),
             self.observed_stub_tokens_ema.round() as usize,
         );
@@ -3673,6 +4015,13 @@ impl LatticeEngine {
             HarnessToolCall::SwitchBranch { branch_name } => {
                 self.ledger.switch_branch(&branch_name)?;
                 self.ward_tree.reset();
+                if self.ablation.enable_prefill_warmup_and_lookahead {
+                    self.lookahead.clear_recent_chain();
+                    self.pending_lookahead_resources.clear();
+                    if self.ablation.enable_arc_s3fifo {
+                        self.warmup_anchors_from_active_lineage();
+                    }
+                }
                 Ok(HarnessToolOutput::Ack(format!(
                     "switched to branch '{branch_name}'"
                 )))
@@ -3681,6 +4030,10 @@ impl LatticeEngine {
                 self.ledger.rewind(target_node)?;
                 self.ttsr.reset_fired();
                 self.ward_tree.reset();
+                if self.ablation.enable_prefill_warmup_and_lookahead {
+                    self.lookahead.clear_recent_chain();
+                    self.pending_lookahead_resources.clear();
+                }
                 Ok(HarnessToolOutput::Ack(format!(
                     "rewound branch '{}' to {target_node}",
                     self.ledger.active_branch()
@@ -4461,6 +4814,13 @@ impl LatticeEngine {
                 self.repair_dangling_live_aliases();
                 self.markov_resets += 1;
                 self.last_sweep_turn = self.turn_counter;
+                if self.ablation.enable_prefill_warmup_and_lookahead {
+                    self.lookahead.clear_recent_chain();
+                    self.pending_lookahead_resources.clear();
+                    if self.ablation.enable_arc_s3fifo {
+                        self.warmup_anchors_from_active_lineage();
+                    }
+                }
                 let tokens_after = self.active_token_count();
                 Ok(HarnessToolOutput::MarkovReset(MarkovResetReport {
                     state_capsule: capsule,
@@ -4488,6 +4848,84 @@ impl LatticeEngine {
                     heavy_path_order_len: hp_len,
                 }))
             }
+            HarnessToolCall::InspectStorageAndPrefetch => {
+                let active_toks = self.active_token_count();
+                let (hbm_est, ssd_est) = if self.model.pricing.supports_ssd_kv_tier
+                    && self.model.pricing.hbm_hot_pool_tokens > 0
+                {
+                    let h = active_toks.min(self.model.pricing.hbm_hot_pool_tokens);
+                    (h, active_toks.saturating_sub(h))
+                } else {
+                    (active_toks, 0)
+                };
+                let total_actions = self.lookahead_shields_total + self.lookahead_prefetches_total;
+                let hit_rate = if total_actions > 0 {
+                    (self.lookahead_hits_total as f64 / total_actions as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Ok(HarnessToolOutput::StorageAndPrefetch(
+                    StorageAndPrefetchReport {
+                        warmup_seeds_total: self.warmup_seeds_total,
+                        lookahead_edges: self.lookahead.transition_edge_count(),
+                        lookahead_observations: self.lookahead.total_observations(),
+                        lookahead_shields: self.lookahead_shields_total,
+                        lookahead_prefetches: self.lookahead_prefetches_total,
+                        lookahead_hits: self.lookahead_hits_total,
+                        lookahead_hit_rate: hit_rate,
+                        supports_ssd_kv_tier: self.model.pricing.supports_ssd_kv_tier,
+                        hbm_hot_pool_tokens: self.model.pricing.hbm_hot_pool_tokens,
+                        active_hbm_tokens_est: hbm_est,
+                        active_ssd_tokens_est: ssd_est,
+                        cache_block_tokens: self.model.pricing.cache_block_tokens,
+                        packfile_enabled: self.merkle.packfile_enabled(),
+                        packfile_pages_written: self.merkle.packfile_pages_written(),
+                        packfile_live_objects: self.merkle.packfile_live_objects(),
+                        merkle_objects_total: self.merkle.len(),
+                    },
+                ))
+            }
+        }
+    }
+
+    /// v0.0.11 (MiniMax MFlashKV PureLRU Prefill Warmup):
+    /// Seeds `AdaptiveCachePrior` (`TinyLFU`, `FSRS`, `T1/S3-Small`) from structurally reachable
+    /// anchors of `node_id` (mentioned resources + 1-hop PDG/SSA neighbors) without faking `T2`.
+    fn warmup_anchors_from_node(&mut self, node_id: NodeId) {
+        let mut anchors: Vec<CacheKey> = Vec::new();
+        if let Some(node) = self.ledger.get(node_id) {
+            for rk in &node.referenced_resources {
+                anchors.push(CacheKey::Resource(rk.clone()));
+            }
+            for &cp in &node.causal_parents {
+                if let Some(pn) = self.ledger.get(cp) {
+                    for rk in &pn.referenced_resources {
+                        anchors.push(CacheKey::Resource(rk.clone()));
+                    }
+                }
+            }
+        }
+        if !anchors.is_empty() {
+            let n = self.cache_prior.warmup_from_anchors(&anchors, 512);
+            self.warmup_seeds_total += n as u64;
+        }
+    }
+
+    /// v0.0.11: Warms `AdaptiveCachePrior` from live SSA resources & recent lineage anchors
+    /// immediately after a `TriggerMarkovReset` or `SwitchBranch`.
+    fn warmup_anchors_from_active_lineage(&mut self) {
+        let mut anchors: Vec<CacheKey> = Vec::new();
+        for rk in self.ssa.resources().keys().take(12) {
+            anchors.push(CacheKey::Resource(rk.clone()));
+        }
+        for n in self.ledger.active_nodes().into_iter().rev().take(6) {
+            for rk in &n.referenced_resources {
+                anchors.push(CacheKey::Resource(rk.clone()));
+            }
+        }
+        if !anchors.is_empty() {
+            let n = self.cache_prior.warmup_from_anchors(&anchors, 512);
+            self.warmup_seeds_total += n as u64;
         }
     }
 
@@ -5291,6 +5729,10 @@ impl LatticeEngine {
             loop_cycles_caught: self.loop_guard.total_cycles_caught,
             pending_user_asks_count: self.invariants.pending_asks().len(),
             tito_frozen_turns: self.prefix_monitor.tito_frozen_count(),
+            warmup_seeds: self.warmup_seeds_total,
+            lookahead_prefetches: self.lookahead_prefetches_total,
+            lookahead_hits: self.lookahead_hits_total,
+            packfile_pages_written: self.merkle.packfile_pages_written(),
         }
     }
 }

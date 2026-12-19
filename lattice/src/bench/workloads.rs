@@ -110,6 +110,10 @@ pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     list.push(build_w23_hybrid_deltanet_csa2(ModelSpec::qwen_hybrid_linear_256k()));
     // W24: MiniMax-M4 Host Backstops, 3-Tier Loop Guards (k-Cycle, Marathon Thinking, Drift) & Skip-Obs BOCPD.
     list.push(build_w24_loop_and_backstops(ModelSpec::minimax_m4()));
+    // W25: MiniMax MFlashKV + MSA2 2-Tier HBM (20K) + 4 KiB NVMe SSD Overflow & 16-Tok Page Alignment.
+    list.push(build_w25_mflashkv_tiered(ModelSpec::mflashkv_1m()));
+    // W26: PureLRU Prefill/Phase Warmup & 2-Step Empirical Markov Lookahead Pre-Paging under Tight Window.
+    list.push(build_w26_predictive_lookahead(ModelSpec::tight_32k_uncached()));
     list
 }
 
@@ -4478,6 +4482,408 @@ pub fn build_w24_loop_and_backstops(model: ModelSpec) -> BenchmarkWorkload {
         id: "W24_LoopBackstop".to_string(),
         name: "W24: MiniMax-M4 Host Backstops, 3-Tier Loop Guards & Skip-Obs BOCPD".to_string(),
         system_prompt: "You are an autonomous reliability engineer running inside a deterministic sandbox.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W25: MiniMax MFlashKV + MSA2 2-Tier HBM Hot Pool + 4 KiB NVMe SSD Overflow Session.
+/// Simulates a 105-turn DeepSWE-style engineering trajectory on `ModelSpec::mflashkv_1m()`
+/// (`hbm_hot_pool_tokens = 20,480`, 16-tok = 4 KiB NVMe pages, `$0.05/M` HBM hit vs `$0.14/M` SSD
+/// page read vs `$0.80/M` prefill). Bulky archival module reads and build logs push unswept prefixes
+/// past the 20,480-token HBM pool into 2.8x-costlier SSD overflow, rewarding exact 2-tier `LazySweep`
+/// break-even cuts back into the HBM hot pool while preserving core module recall & constraints!
+pub fn build_w25_mflashkv_tiered(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Keep all NVMe page writes 4096-byte aligned and preserve PureLRU exact eviction order".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    let core_mods = [
+        ("src/nvme_ring.rs", "NVME_PAGE_SIZE_4096"),
+        ("src/page_table.rs", "MSA2_BLOCK_TOKENS_16"),
+        ("src/lru_pool.rs", "PURE_LRU_HBM_POOL"),
+    ];
+    let core_keys: Vec<ResourceKey> = core_mods
+        .iter()
+        .map(|(p, _)| ResourceKey::file(*p))
+        .collect();
+    let core_set: HashSet<ResourceKey> = core_keys.iter().cloned().collect();
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Optimize src/nvme_ring.rs, src/page_table.rs, and src/lru_pool.rs for 4 KiB NVMe SSD KV-cache paging while auditing historical storage modules.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Initial reads of the 3 core working-set modules.
+    let mut core_versions = [1usize; 3];
+    for (idx, &(path, marker)) in core_mods.iter().enumerate() {
+        let body = format!(
+            "// {path} v1\npub const {marker}: usize = 4096;\n{}",
+            synthetic_code_file(&format!("mflash_core_{idx}"), 1, 24)
+        );
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w25_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": path}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: core_keys[idx].clone(),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [core_keys[idx].clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // 18 rounds: each round ingests large cold archival modules + verbose benchmark logs pushing total
+    // context > 20,480 HBM hot pool into the SSD tier, interleaved with core working-set edits & checks!
+    let mut stale_set: HashSet<ResourceKey> = HashSet::new();
+    for round in 0..18usize {
+        // Two bulky one-hit cold archival storage files (~1,450 tokens each) -> builds massive SSD overflow pressure.
+        for sub in 0..2usize {
+            let arch_path = format!("crates/archive/src/cold_shard_{round:02}_{sub}.rs");
+            let arch_key = ResourceKey::file(arch_path.clone());
+            let arch_body = synthetic_code_file(&format!("cold_shard_{round}_{sub}"), 1, 68);
+            let ah = MerkleStore::hash_bytes(arch_body.as_bytes());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w25_{cid}"),
+                    tool_name: "read_file".to_string(),
+                    args_json: json!({"path": arch_path}),
+                    raw_output: arch_body,
+                    effects: vec![ToolEffect::Read {
+                        key: arch_key,
+                        content_hash: ah,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: core_set.clone(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: stale_set.clone(),
+            });
+            cid += 1;
+        }
+
+        // Verbose NVMe benchmark log (tests structural log crushing + SSD overflow dead-token rent).
+        let log_body = synthetic_verbose_log(
+            120,
+            10 + (round % 30),
+            &format!("INFO mflashkv_bench round={round} tpot_ms=14.2 hbm_hit=90.5%"),
+        );
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w25_{cid}"),
+                tool_name: "run_bench".to_string(),
+                args_json: json!({"command": format!("mflashkv-replay --round {round}")}),
+                raw_output: log_body,
+                effects: vec![ToolEffect::Command {
+                    command: format!("mflashkv-replay --round {round}"),
+                    read_only: true,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: core_set.clone(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: stale_set.clone(),
+        });
+        cid += 1;
+
+        // Every 3 rounds, update one of the core modules (SSA write kill of old version!) and run a test pass.
+        if round % 3 == 2 {
+            let m_idx = (round / 3) % core_mods.len();
+            core_versions[m_idx] += 1;
+            let ver = core_versions[m_idx];
+            let (path, marker) = core_mods[m_idx];
+            let new_body = format!(
+                "// {path} v{ver}\npub const {marker}: usize = 4096;\npub const REV_{m_idx}: usize = {ver};\n{}",
+                synthetic_code_file(&format!("mflash_core_{m_idx}"), ver, 24)
+            );
+            let nh = MerkleStore::hash_bytes(new_body.as_bytes());
+            stale_set.insert(core_keys[m_idx].clone());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w25_{cid}"),
+                    tool_name: "edit_file".to_string(),
+                    args_json: json!({"path": path}),
+                    raw_output: new_body,
+                    effects: vec![ToolEffect::Write {
+                        key: core_keys[m_idx].clone(),
+                        content_hash: nh,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: core_set.clone(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: stale_set.clone(),
+            });
+            cid += 1;
+        }
+    }
+
+    // Final verification turn confirming all 3 core modules + pinned invariant survive cleanly.
+    let final_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Confirm NVME_PAGE_SIZE_4096 in src/nvme_ring.rs, MSA2_BLOCK_TOKENS_16 in src/page_table.rs, and PURE_LRU_HBM_POOL in src/lru_pool.rs before release.".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: core_set,
+        oracle_required_constraints: constraints,
+        oracle_stale_resources: stale_set,
+    });
+    step_needles.insert(
+        final_idx,
+        vec![
+            rule,
+            "NVME_PAGE_SIZE_4096".to_string(),
+            "MSA2_BLOCK_TOKENS_16".to_string(),
+            "PURE_LRU_HBM_POOL".to_string(),
+        ],
+    );
+
+    BenchmarkWorkload {
+        id: "W25_MFlashKvTier".to_string(),
+        name: "W25: MiniMax MFlashKV 2-Tier HBM+SSD Pool & 16-Tok NVMe Page Economics".to_string(),
+        system_prompt: "You are a distributed inference storage architect optimizing MFlashKV NVMe KV paging.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W26: PureLRU Prefill/Phase Warmup & 2-Step Empirical Markov Lookahead Pre-Paging.
+/// Runs under a tight 32K uncached window (`L_eff = 12,288`) across two abrupt phases, each
+/// executing a 5-stage repeating pipeline (`planner -> fetcher -> executor -> verifier -> reporter`,
+/// then `codec -> framer -> mux -> crc -> ack`, ~11.5K total per pipeline) interleaved with bulky
+/// one-hit scan noise files that exceed `L_eff`. Measures how Turn-1/phase-shift warmup and 2-step
+/// Markov transition lookahead demand paging avoid bloat & rot without incurring extra page faults!
+pub fn build_w26_predictive_lookahead(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Preserve deterministic lookahead ordering across both planner and codec phases".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    // Phase 1: 5-stage repeating pipeline (`~11.5K` total) + bulky scan noise exceeding 12,288 L_eff.
+    let p1_files = [
+        ("src/planner.rs", "PLANNER_STAGE_A"),
+        ("src/fetcher.rs", "FETCHER_STAGE_B"),
+        ("src/executor.rs", "EXECUTOR_STAGE_C"),
+        ("src/verifier.rs", "VERIFIER_STAGE_D"),
+        ("src/reporter.rs", "REPORTER_STAGE_E"),
+    ];
+    let p1_data: Vec<(ResourceKey, String, crate::types::ArtifactHash)> = p1_files
+        .iter()
+        .enumerate()
+        .map(|(i, &(p, marker))| {
+            let body = format!(
+                "// {p}\npub const {marker}: &str = \"{marker}\";\n{}",
+                synthetic_code_file(&format!("phase1_mod_{i}"), 1, 38)
+            );
+            let h = MerkleStore::hash_bytes(body.as_bytes());
+            (ResourceKey::file(p), body, h)
+        })
+        .collect();
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Phase 1: Debug the recurring 5-stage pipeline src/planner.rs -> src/fetcher.rs -> src/executor.rs -> src/verifier.rs -> src/reporter.rs.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    for cycle in 0..5usize {
+        for (idx, (rk, body, hash)) in p1_data.iter().enumerate() {
+            let mut needed = HashSet::new();
+            needed.insert(rk.clone());
+            needed.insert(p1_data[(idx + 1) % p1_data.len()].0.clone());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w26_p1_{cid}"),
+                    tool_name: "read_file".to_string(),
+                    args_json: json!({"path": p1_files[idx].0}),
+                    raw_output: body.clone(),
+                    effects: vec![ToolEffect::Read {
+                        key: rk.clone(),
+                        content_hash: hash.clone(),
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: needed,
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: HashSet::new(),
+            });
+            cid += 1;
+        }
+        // One bulky one-hit peripheral scan file per cycle adds eviction pressure under 12,288 L_eff.
+        let np = format!("crates/scan_p1/src/noise_{cycle}.rs");
+        let nk = ResourceKey::file(np.clone());
+        let nb = synthetic_code_file(&format!("scan_p1_noise_{cycle}"), 1, 52);
+        let nh = MerkleStore::hash_bytes(nb.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w26_p1n_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": np}),
+                raw_output: nb,
+                effects: vec![ToolEffect::Read {
+                    key: nk,
+                    content_hash: nh,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [p1_data[0].0.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // Phase 2: Abrupt task shift to 5-stage binary transport pipeline!
+    let p2_files = [
+        ("src/codec.rs", "CODEC_STAGE_V"),
+        ("src/framer.rs", "FRAMER_STAGE_W"),
+        ("src/mux.rs", "MUX_STAGE_X"),
+        ("src/crc_check.rs", "CRC_STAGE_Y"),
+        ("src/ack_loop.rs", "ACK_STAGE_Z"),
+    ];
+    let p2_data: Vec<(ResourceKey, String, crate::types::ArtifactHash)> = p2_files
+        .iter()
+        .enumerate()
+        .map(|(i, &(p, marker))| {
+            let body = format!(
+                "// {p}\npub const {marker}: &str = \"{marker}\";\n{}",
+                synthetic_code_file(&format!("phase2_wire_{i}"), 1, 38)
+            );
+            let h = MerkleStore::hash_bytes(body.as_bytes());
+            (ResourceKey::file(p), body, h)
+        })
+        .collect();
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Phase 2 switch: Planner is complete. Now optimize the 5-stage binary transport pipeline src/codec.rs -> src/framer.rs -> src/mux.rs -> src/crc_check.rs -> src/ack_loop.rs.".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    for cycle in 0..5usize {
+        for (idx, (rk, body, hash)) in p2_data.iter().enumerate() {
+            let mut needed = HashSet::new();
+            needed.insert(rk.clone());
+            needed.insert(p2_data[(idx + 1) % p2_data.len()].0.clone());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w26_p2_{cid}"),
+                    tool_name: "read_file".to_string(),
+                    args_json: json!({"path": p2_files[idx].0}),
+                    raw_output: body.clone(),
+                    effects: vec![ToolEffect::Read {
+                        key: rk.clone(),
+                        content_hash: hash.clone(),
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: needed,
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: HashSet::new(),
+            });
+            cid += 1;
+        }
+        let np = format!("crates/scan_p2/src/telemetry_{cycle}.rs");
+        let nk = ResourceKey::file(np.clone());
+        let nb = synthetic_code_file(&format!("scan_p2_telemetry_{cycle}"), 1, 52);
+        let nh = MerkleStore::hash_bytes(nb.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w26_p2n_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": np}),
+                raw_output: nb,
+                effects: vec![ToolEffect::Read {
+                    key: nk,
+                    content_hash: nh,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [p2_data[0].0.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    let final_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Verify CODEC_STAGE_V in src/codec.rs, CRC_STAGE_Y in src/crc_check.rs, and ACK_STAGE_Z in src/ack_loop.rs.".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: [p2_data[0].0.clone(), p2_data[3].0.clone(), p2_data[4].0.clone()]
+            .into_iter()
+            .collect(),
+        oracle_required_constraints: constraints,
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(
+        final_idx,
+        vec![
+            rule,
+            "CODEC_STAGE_V".to_string(),
+            "CRC_STAGE_Y".to_string(),
+            "ACK_STAGE_Z".to_string(),
+        ],
+    );
+
+    BenchmarkWorkload {
+        id: "W26_Lookahead".to_string(),
+        name: "W26: PureLRU Prefill/Phase Warmup & 2-Step Markov Lookahead Pre-Paging".to_string(),
+        system_prompt: "You are a systems engineer optimizing tight-window multi-phase agent pipelines.".to_string(),
         model,
         steps,
         step_needles,

@@ -25,8 +25,8 @@ pub use harness_tools::{
     ArtifactTrailEntry, BranchMergeReport, BudgetForecastReport, ContextStateSnapshot,
     ContextTreeEntry, ContextTreeReport, FocusedCompactionReport, HandoffPacket, HarnessToolCall,
     HarnessToolOutput, LoopAndBackstopsReport, MarkovResetReport, NodeAttributionEntry,
-    PhiMergeEntry, PinInventoryReport, PinLeaseEntry, SymbolBodyReport, SymbolEntry,
-    SymbolListingReport, TokenAttributionReport,
+    PhiMergeEntry, PinInventoryReport, PinLeaseEntry, StorageAndPrefetchReport, SymbolBodyReport,
+    SymbolEntry, SymbolListingReport, TokenAttributionReport,
 };
 pub use okf::{
     export_okf_bundle, extract_wikilinks, parse_okf_bundle, parse_okf_frontmatter,

@@ -13,6 +13,7 @@
 //! - **Live Telemetry Feedback:** Parses upstream `usage` blocks (Anthropic & OpenAI schemas)
 //!   to calibrate `bytes_per_token` and expose `GET /lattice/stats` + `GET /health`.
 
+use crate::cache::PureLruPool;
 use crate::engine::LatticeEngine;
 use crate::error::{LatticeError, Result};
 use crate::features::prefix_aligner::{
@@ -22,7 +23,7 @@ use crate::store::MerkleStore;
 use crate::types::{AblationConfig, ApiUsageReport, ArtifactHash, ModelSpec, ProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -48,6 +49,9 @@ pub struct ProxyConfig {
     /// Optional `lmcache.v1.api_server` HTTP base URL (e.g. `http://127.0.0.1:9000`) for advisory
     /// fail-open `POST /evict` broadcasts on `POST /lattice/forget` (10th erasure layer).
     pub lmcache_controller_url: Option<String>,
+    /// v0.0.11 (MiniMax `PureLRU` multi-tenant pool): Maximum non-default namespaces held hot in RAM
+    /// before exact-LRU eviction transparently flushes idle tenant state to disk (`default: 256`).
+    pub max_namespaces: usize,
 }
 
 impl Default for ProxyConfig {
@@ -60,6 +64,7 @@ impl Default for ProxyConfig {
             inject_cache_salt: false,
             cache_salt_secret: None,
             lmcache_controller_url: None,
+            max_namespaces: 256,
         }
     }
 }
@@ -96,6 +101,12 @@ pub struct ProxyStats {
     pub proxy_chunk_hit_ratio_est: f64,
     #[serde(default)]
     pub lmcache_evictions_sent: u64,
+    #[serde(default)]
+    pub namespace_lru_hits: u64,
+    #[serde(default)]
+    pub namespace_lru_evictions: u64,
+    #[serde(default)]
+    pub namespace_capacity_limit: usize,
 }
 
 struct NamespaceBucket {
@@ -113,7 +124,7 @@ struct NamespaceBucket {
 
 struct ProxyState {
     default_bucket: NamespaceBucket,
-    namespaces: BTreeMap<String, NamespaceBucket>,
+    namespaces: PureLruPool<String, NamespaceBucket>,
     state_dir: Option<PathBuf>,
     model: ModelSpec,
     inject_cache_salt: bool,
@@ -127,7 +138,8 @@ impl ProxyState {
         if ns == "default" {
             return Ok(&mut self.default_bucket);
         }
-        if !self.namespaces.contains_key(ns) {
+        let key = ns.to_string();
+        if !self.namespaces.contains_key(&key) {
             let engine = match &self.state_dir {
                 Some(dir) => LatticeEngine::open_persistent(
                     dir.join(format!("ns_{ns}")),
@@ -141,8 +153,8 @@ impl ProxyState {
                     AblationConfig::default(),
                 )?,
             };
-            self.namespaces.insert(
-                ns.to_string(),
+            if let Some((_evicted_ns, evicted_bucket)) = self.namespaces.insert(
+                key.clone(),
                 NamespaceBucket {
                     engine,
                     frozen_transform_cache: HashMap::new(),
@@ -150,10 +162,12 @@ impl ProxyState {
                     last_msg_hashes: Vec::new(),
                     last_chunk_chain: Vec::new(),
                 },
-            );
+            ) {
+                let _ = evicted_bucket.engine.persist_epistemic_state();
+            }
         }
         self.namespaces
-            .get_mut(ns)
+            .get_mut(&key)
             .ok_or_else(|| LatticeError::ProtocolViolation(format!("namespace '{ns}' missing")))
     }
 
@@ -168,6 +182,14 @@ impl ProxyState {
 
     fn namespaces_active(&self) -> usize {
         1 + self.namespaces.len()
+    }
+
+    fn sync_pool_stats(&self, snap: &mut ProxyStats) {
+        let ps = self.namespaces.stats();
+        snap.namespaces_active = self.namespaces_active();
+        snap.namespace_lru_hits = ps.hits;
+        snap.namespace_lru_evictions = ps.evictions;
+        snap.namespace_capacity_limit = ps.capacity_limit;
     }
 }
 
@@ -223,6 +245,11 @@ impl LatticeProxy {
             }
         };
 
+        let max_ns = if config.max_namespaces == 0 {
+            256
+        } else {
+            config.max_namespaces
+        };
         let state = Arc::new(Mutex::new(ProxyState {
             default_bucket: NamespaceBucket {
                 engine,
@@ -231,7 +258,7 @@ impl LatticeProxy {
                 last_msg_hashes: Vec::new(),
                 last_chunk_chain: Vec::new(),
             },
-            namespaces: BTreeMap::new(),
+            namespaces: PureLruPool::new(max_ns),
             state_dir: config.state_dir.clone(),
             model: config.model.clone(),
             inject_cache_salt,
@@ -240,6 +267,7 @@ impl LatticeProxy {
             stats: ProxyStats {
                 calibrated_bytes_per_token: bpt,
                 namespaces_active: 1,
+                namespace_capacity_limit: max_ns,
                 ..ProxyStats::default()
             },
         }));
@@ -267,7 +295,7 @@ impl LatticeProxy {
                 let mut snap = st.stats.clone();
                 snap.merkle_objects = st.total_merkle_objects();
                 snap.calibrated_bytes_per_token = st.default_bucket.engine.bytes_per_token();
-                snap.namespaces_active = st.namespaces_active();
+                st.sync_pool_stats(&mut snap);
                 snap
             }
             Err(_) => ProxyStats::default(),
@@ -349,7 +377,7 @@ fn handle_connection(
                 let mut s = st.stats.clone();
                 s.merkle_objects = st.total_merkle_objects();
                 s.calibrated_bytes_per_token = st.default_bucket.engine.bytes_per_token();
-                s.namespaces_active = st.namespaces_active();
+                st.sync_pool_stats(&mut s);
                 s
             }
             Err(_) => ProxyStats::default(),
@@ -1011,9 +1039,13 @@ fn intercept_llm_payload(
                 obj.remove("frequency_penalty");
             }
         }
-        // - MiniMax OpenAI-compatible wire format: preserve `reasoning_split: true` so interleaved
-        //   thinking stays cleanly separated in `reasoning_details` instead of polluting `content`.
-        if st.model.provider == ProviderKind::MiniMax && !path.contains("/messages") {
+        // - MiniMax / MFlashKV OpenAI-compatible wire format: preserve `reasoning_split: true` so
+        //   interleaved thinking stays cleanly separated in `reasoning_details` instead of polluting `content`.
+        if matches!(
+            st.model.provider,
+            ProviderKind::MiniMax | ProviderKind::MFlashKv
+        ) && !path.contains("/messages")
+        {
             obj.entry("reasoning_split".to_string())
                 .or_insert(Value::Bool(true));
         }

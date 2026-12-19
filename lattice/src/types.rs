@@ -584,6 +584,8 @@ pub enum ProviderKind {
     QwenDashScope,
     /// v0.0.10: Qwen3-Next / Qwen3.5 / Qwen3.6 3:1 Hybrid Gated DeltaNet (75% recurrent state + 25% full attention; checkpoint-aligned suffix replay).
     QwenHybridLinear,
+    /// v0.0.11: MiniMax MFlashKV + MSA2 GPU-direct NVMe SSD 2-tier KV serving (16-tok = 4 KiB NVMe page, HBM hot pool + SSD cold tier).
+    MFlashKv,
     Generic,
 }
 
@@ -682,6 +684,15 @@ pub struct ProviderPricing {
     /// v0.0.10 (MiniMax / GLM-5.4 / Anthropic / Qwen3.6): Default interleaved thinking retention across tool loops.
     #[serde(default)]
     pub interleaved_thinking_default: bool,
+    /// v0.0.11 (MiniMax MFlashKV + MSA2): True when serving engine tiers KV blocks across HBM hot pool + direct NVMe SSD pages.
+    #[serde(default)]
+    pub supports_ssd_kv_tier: bool,
+    /// v0.0.11 (MiniMax MFlashKV): Effective per-session hot HBM token pool before prefix overflow spills to 4 KiB NVMe SSD pages.
+    #[serde(default)]
+    pub hbm_hot_pool_tokens: usize,
+    /// v0.0.11 (MiniMax MFlashKV): Effective cost per 1M cached prefix tokens read from NVMe SSD tier (`c_cache < c_ssd < c_write`).
+    #[serde(default)]
+    pub ssd_cache_read_per_mtok: f64,
 }
 
 fn default_blend_recompute_ratio() -> f64 {
@@ -706,6 +717,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -726,6 +740,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -746,6 +763,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -767,6 +787,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -788,6 +811,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -809,6 +835,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -830,6 +859,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -851,6 +883,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -872,6 +907,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -893,6 +931,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -914,6 +955,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -935,6 +979,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -956,6 +1003,9 @@ impl ProviderPricing {
             supports_defer_loading: true,
             hybrid_recurrent_ratio: 0.75,
             interleaved_thinking_default: true,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -976,6 +1026,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -996,6 +1049,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -1017,6 +1073,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -1038,6 +1097,9 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
@@ -1059,10 +1121,38 @@ impl ProviderPricing {
             supports_defer_loading: false,
             hybrid_recurrent_ratio: 0.0,
             interleaved_thinking_default: false,
+            supports_ssd_kv_tier: false,
+            hbm_hot_pool_tokens: 0,
+            ssd_cache_read_per_mtok: 0.0,
         }
     }
 
-    /// Cost per single token for prefill, cache write, and cache read.
+    /// MiniMax MFlashKV + MSA2 2-tier HBM + direct NVMe SSD serving (`$0.80` prefill, `$0.05` HBM hit, `$0.14` 4 KiB SSD page hit, 16-tok blocks).
+    pub fn mflashkv_ssd() -> Self {
+        Self {
+            prefill_per_mtok: 0.80,
+            cache_write_per_mtok: 0.80,
+            cache_read_per_mtok: 0.05,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 16,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 7200,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+            supports_ssd_kv_tier: true,
+            // Calibrated to MiniMax MFlashKV DeepSWE benchmark (5.45M HBM / ~665-768 concurrent sessions = 512 x 16-tok pages)
+            hbm_hot_pool_tokens: 8_192,
+            ssd_cache_read_per_mtok: 0.14,
+        }
+    }
+
+    /// Cost per single token for prefill, cache write, HBM cache read, and SSD-tier cache read.
     pub fn c_prefill(&self) -> f64 {
         self.prefill_per_mtok / 1_000_000.0
     }
@@ -1076,6 +1166,35 @@ impl ProviderPricing {
             self.cache_read_per_mtok / 1_000_000.0
         } else {
             self.c_prefill()
+        }
+    }
+
+    /// v0.0.11: Cost per single cached token fetched from the NVMe SSD overflow tier (falls back to `c_cache()` when 2-tier is inactive).
+    pub fn c_ssd_cache(&self) -> f64 {
+        if self.supports_ssd_kv_tier && self.ssd_cache_read_per_mtok > 0.0 {
+            self.ssd_cache_read_per_mtok / 1_000_000.0
+        } else {
+            self.c_cache()
+        }
+    }
+
+    /// Exact symmetric physical turn input billing across all 5 serving regimes:
+    /// - Standard / Prefix / CacheBlend / PORTAL: `shared * c_cache + uncached * c_write`
+    /// - 2-Tier HBM + NVMe SSD (`supports_ssd_kv_tier`): cached prefix tokens up to `hbm_hot_pool_tokens`
+    ///   hit HBM (`c_cache`), overflow cached prefix tokens read from 4 KiB NVMe SSD pages (`c_ssd_cache`),
+    ///   and uncached tokens pay `c_write`.
+    pub fn turn_input_cost(&self, shared_toks: usize, uncached_toks: usize) -> f64 {
+        if !self.supports_prefix_cache {
+            return ((shared_toks + uncached_toks) as f64) * self.c_prefill();
+        }
+        if self.supports_ssd_kv_tier && self.hbm_hot_pool_tokens > 0 {
+            let hbm_shared = shared_toks.min(self.hbm_hot_pool_tokens);
+            let ssd_shared = shared_toks.saturating_sub(hbm_shared);
+            (hbm_shared as f64) * self.c_cache()
+                + (ssd_shared as f64) * self.c_ssd_cache()
+                + (uncached_toks as f64) * self.c_write()
+        } else {
+            (shared_toks as f64) * self.c_cache() + (uncached_toks as f64) * self.c_write()
         }
     }
 
@@ -1312,6 +1431,18 @@ impl ModelSpec {
         }
     }
 
+    /// v0.0.11: MiniMax-M4 + MFlashKV 2-tier HBM + 4 KiB NVMe SSD KV-cache serving (1M ctx, 16-tok NVMe pages).
+    pub fn mflashkv_1m() -> Self {
+        Self {
+            model_id: "minimax-m4-mflashkv".to_string(),
+            provider: ProviderKind::MFlashKv,
+            nominal_window: 1_000_000,
+            max_output_tokens: 32_768,
+            effective_window: 40_000,
+            pricing: ProviderPricing::mflashkv_ssd(),
+        }
+    }
+
     /// Strict usable input token ceiling: W_model - R_output - R_safety(2% of usable).
     /// Prevents raw-vs-usable deadlock (Codex #40095).
     pub fn usable_window(&self) -> usize {
@@ -1490,6 +1621,13 @@ pub struct AblationConfig {
     /// v0.0.10 Layer 1d/5b/7 (Tongyi ReMe + Zhipu CompactionRL/SAO + Twilight + Agent-R + qwen-code/M1/GLM-5.4): Wilson-UCB/E-Value memory
     /// utility pruning, cross-segment blame + EXP3-IX, Skip-Observation BOCPD, Twilight Top-p nucleus cap & 3-tier cycle/marathon-thinking guards.
     pub enable_utility_credit_and_loop_guards: bool,
+    /// v0.0.11 Layer 5a/6b (MiniMax MFlashKV PureLRU Prefill Warmup + MSA2 2-Layer Lookahead):
+    /// Anchor prefill/phase/reset warmup & 2-step empirical Markov transition lookahead eviction shielding + break-even pre-paging.
+    pub enable_prefill_warmup_and_lookahead: bool,
+    /// v0.0.11 Layer 6a/6c (MiniMax MFlashKV + MSA2): 5th serving regime modeling 2-tier HBM hot pool + 4 KiB NVMe SSD page overflow in LazySweep.
+    pub enable_mflashkv_two_tier_sweep: bool,
+    /// v0.0.11 Layer 0a/Server (MiniMax PureLRU + 4 KiB NVMe Page Geometry): Bounded O(1) exact-LRU multi-tenant pool & 4 KiB page-aligned cold packfile.
+    pub enable_pure_lru_pool_and_packfile: bool,
 }
 
 impl Default for AblationConfig {
@@ -1539,6 +1677,9 @@ impl Default for AblationConfig {
             enable_frontier_adapters_and_thinking: true,
             enable_markov_twoscale_and_host_backstops: true,
             enable_utility_credit_and_loop_guards: true,
+            enable_prefill_warmup_and_lookahead: true,
+            enable_mflashkv_two_tier_sweep: true,
+            enable_pure_lru_pool_and_packfile: true,
         }
     }
 }
@@ -1580,6 +1721,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1616,6 +1760,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1651,6 +1798,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1682,6 +1832,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1708,6 +1861,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1730,6 +1886,9 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
@@ -1747,11 +1906,14 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.9` reference configuration (v0.0.10 4-Frontier-Lab layers disabled).
+    /// Frozen `LATTICE v0.0.9` reference configuration (v0.0.10–v0.0.11 layers disabled).
     pub fn v0_0_9_reference() -> Self {
         Self {
             enable_engram_phrase_memory: false,
@@ -1759,6 +1921,19 @@ impl AblationConfig {
             enable_frontier_adapters_and_thinking: false,
             enable_markov_twoscale_and_host_backstops: false,
             enable_utility_credit_and_loop_guards: false,
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.10` reference configuration (v0.0.11 MFlashKV/MSA2/PureLRU layers disabled).
+    pub fn v0_0_10_reference() -> Self {
+        Self {
+            enable_prefill_warmup_and_lookahead: false,
+            enable_mflashkv_two_tier_sweep: false,
+            enable_pure_lru_pool_and_packfile: false,
             ..Self::default()
         }
     }

@@ -21,6 +21,7 @@ pub mod transform;
 pub mod types;
 
 pub use bench::{mcnemar_exact_p, McNemarReport};
+pub use cache::{PureLruPool, PureLruStats, TransitionLookaheadTable};
 pub use compiler::{
     extract_markdown_footnote_ids, AllenRelation, BitemporalIndex, BitemporalRecord,
     GlossaryGraph, GlossaryLink, GlossaryLinkKind, RelationKind, TimeInterval,
@@ -40,10 +41,10 @@ pub use features::{
     LoopAndBackstopsReport, MarkovResetReport, MaterializedPrompt, NodeAttributionEntry,
     OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport, OkfTrustTier,
     OkfValidationIssue, OkfValidationReport, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
-    PrefixCacheAligner, ProfileSnapshot, ScopedContract, SourceRef, SubagentAccessMode,
-    SubagentBrief, SubagentHandoff, SubagentSplitDecision, SymbolBodyReport, SymbolEntry,
-    SymbolListingReport, TokenAttributionReport, ToolTelemetryMatrix, TrustLattice, TrustTier,
-    LMCACHE_BLEND_SEPARATOR,
+    PrefixCacheAligner, ProfileSnapshot, ScopedContract, SourceRef, StorageAndPrefetchReport,
+    SubagentAccessMode, SubagentBrief, SubagentHandoff, SubagentSplitDecision, SymbolBodyReport,
+    SymbolEntry, SymbolListingReport, TokenAttributionReport, ToolTelemetryMatrix, TrustLattice,
+    TrustTier, LMCACHE_BLEND_SEPARATOR,
 };
 pub use graph::{ClosedBlockWardTree, TreeRetrievalReport};
 pub use info::{

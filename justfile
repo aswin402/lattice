@@ -40,7 +40,7 @@ fmt:
 fmt-check:
     forge fmt --manifest-path {{manifest}} -- --check
 
-# Run full 24-workload x 16-strategy benchmark arena (LATTICE v0.0.10 vs v0.0.9..v0.0.1 vs 7 baselines)
+# Run full 26-workload x 17-strategy benchmark arena (LATTICE v0.0.11 vs v0.0.10..v0.0.1 vs 7 baselines)
 bench *args: (release args)
     ./{{bin_rel}} bench
 

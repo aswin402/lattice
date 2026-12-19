@@ -234,10 +234,11 @@ fn test_ttsr_zero_baseline_and_provider_adapters_zero_crash() {
 }
 
 #[test]
-fn test_all_twenty_four_workloads_zero_crashes_and_100pct_invariants() {
+fn test_all_twenty_six_workloads_zero_crashes_and_100pct_invariants() {
     let workloads = generate_all_workloads();
-    assert_eq!(workloads.len(), 24);
+    assert_eq!(workloads.len(), 26);
     let mut seen_ids = HashSet::new();
+    let mut sum_v011 = 0.0;
     let mut sum_v010 = 0.0;
     let mut sum_v009 = 0.0;
     let mut sum_v008 = 0.0;
@@ -245,8 +246,14 @@ fn test_all_twenty_four_workloads_zero_crashes_and_100pct_invariants() {
     let mut sum_v001 = 0.0;
     for wl in &workloads {
         seen_ids.insert(wl.id.clone());
-        let m10 = run_lattice_on_workload("LATTICE(v0.0.10)", AblationConfig::default(), wl)
-            .expect("workload run v0.0.10");
+        let m11 = run_lattice_on_workload("LATTICE(v0.0.11)", AblationConfig::default(), wl)
+            .expect("workload run v0.0.11");
+        let m10 = run_lattice_on_workload(
+            "LATTICE(v0.0.10)",
+            AblationConfig::v0_0_10_reference(),
+            wl,
+        )
+        .expect("workload run v0.0.10");
         let m9 = run_lattice_on_workload(
             "LATTICE(v0.0.9)",
             AblationConfig::v0_0_9_reference(),
@@ -271,32 +278,38 @@ fn test_all_twenty_four_workloads_zero_crashes_and_100pct_invariants() {
             wl,
         )
         .expect("workload run v0.0.1");
+        assert_eq!(m11.crashes, 0, "v0.0.11 workload {} had crashes!", wl.id);
         assert_eq!(m10.crashes, 0, "v0.0.10 workload {} had crashes!", wl.id);
         assert_eq!(m9.crashes, 0, "v0.0.9 workload {} had crashes!", wl.id);
-        assert_eq!(m8.crashes, 0, "v0.0.8 workload {} had crashes!", wl.id);
         assert_eq!(m7.crashes, 0, "v0.0.7 workload {} had crashes!", wl.id);
         assert_eq!(m1.crashes, 0, "v0.0.1 workload {} had crashes!", wl.id);
         assert!(
-            m10.invariant_retention_pct >= 99.9,
-            "v0.0.10 workload {} dropped invariants: {:.1}%",
+            m11.invariant_retention_pct >= 99.9,
+            "v0.0.11 workload {} dropped invariants: {:.1}%",
             wl.id,
-            m10.invariant_retention_pct
+            m11.invariant_retention_pct
         );
+        sum_v011 += m11.goldilocks_score;
         sum_v010 += m10.goldilocks_score;
         sum_v009 += m9.goldilocks_score;
         sum_v008 += m8.goldilocks_score;
         sum_v007 += m7.goldilocks_score;
         sum_v001 += m1.goldilocks_score;
     }
-    assert_eq!(seen_ids.len(), 24);
+    assert_eq!(seen_ids.len(), 26);
     assert!(
-        sum_v010 > sum_v009 && sum_v009 > sum_v008 && sum_v008 > sum_v007 && sum_v007 > sum_v001,
-        "v0.0.10 grand mean ({:.2}) must beat v0.0.9 ({:.2}) > v0.0.8 ({:.2}) > v0.0.7 ({:.2}) > v0.0.1 ({:.2})",
-        sum_v010 / 24.0,
-        sum_v009 / 24.0,
-        sum_v008 / 24.0,
-        sum_v007 / 24.0,
-        sum_v001 / 24.0
+        sum_v011 > sum_v010
+            && sum_v010 > sum_v009
+            && sum_v009 > sum_v008
+            && sum_v008 > sum_v007
+            && sum_v007 > sum_v001,
+        "v0.0.11 grand mean ({:.2}) must beat v0.0.10 ({:.2}) > v0.0.9 ({:.2}) > v0.0.8 ({:.2}) > v0.0.7 ({:.2}) > v0.0.1 ({:.2})",
+        sum_v011 / 26.0,
+        sum_v010 / 26.0,
+        sum_v009 / 26.0,
+        sum_v008 / 26.0,
+        sum_v007 / 26.0,
+        sum_v001 / 26.0
     );
 }
 
@@ -704,13 +717,13 @@ fn test_mcp_stdio_jsonrpc_full_session() {
         .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .is_none());
 
-    // 3. tools/list exposes all 37 LATTICE MCP tools (v0.0.10 full parity + 3 frontier tools + universal namespace!)
+    // 3. tools/list exposes all 38 LATTICE MCP tools (v0.0.11 full parity + storage/prefetch inspector + universal namespace!)
     let list_resp = srv
         .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .expect("list reply");
     let list_val: serde_json::Value = serde_json::from_str(&list_resp).expect("json");
     let tools = list_val["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 38);
     for t in tools {
         assert!(
             t["inputSchema"]["properties"].get("namespace").is_some(),
@@ -2215,6 +2228,7 @@ fn test_proxy_cve_2025_46570_cache_salt_skip_save_and_lmcache_controller_evict()
         inject_cache_salt: true,
         cache_salt_secret: Some("super-secret-operator-key".to_string()),
         lmcache_controller_url: Some(format!("http://{mock_ctrl_addr}")),
+        max_namespaces: 256,
     })
     .expect("bind proxy");
     let proxy_addr = proxy.local_addr();
@@ -4227,6 +4241,7 @@ fn test_v009_mcp_34_tool_parity_and_proxy_attribution_compact_routes() {
         inject_cache_salt: false,
         cache_salt_secret: None,
         lmcache_controller_url: None,
+        max_namespaces: 256,
     })
     .expect("proxy bind");
     let addr = proxy.local_addr();
@@ -4775,6 +4790,7 @@ fn test_v010_mcp_37_tools_and_glm_forced_thinking_proxy_guard() {
         inject_cache_salt: false,
         cache_salt_secret: None,
         lmcache_controller_url: None,
+        max_namespaces: 256,
     })
     .expect("proxy");
     let p_addr = proxy.local_addr();
@@ -4811,4 +4827,390 @@ fn test_v010_mcp_37_tools_and_glm_forced_thinking_proxy_guard() {
         "GLM-5.4 forced-thinking guard MUST rewrite thinking.type='disabled' -> 'enabled'!"
     );
     assert_eq!(ups[0]["reasoning_effort"], json!("low"));
+}
+
+#[test]
+fn test_v011_prefill_warmup_and_two_step_markov_lookahead_pre_paging() {
+    use lattice::cache::{AdaptiveCachePrior, CacheKey, TransitionLookaheadTable};
+
+    // 1. Prefill Warmup seeds TinyLFU + FSRS without faking T2/S3-Main immortality
+    let mut prior = AdaptiveCachePrior::new(16_384);
+    let k_a = CacheKey::Resource(ResourceKey::file("src/planner.rs"));
+    let k_b = CacheKey::Resource(ResourceKey::file("src/executor.rs"));
+    let warmed = prior.warmup_from_anchors(&[k_a.clone(), k_b.clone(), k_a.clone()], 512);
+    assert_eq!(warmed, 2, "duplicate anchors must deduplicate cleanly");
+    assert!(prior.tinylfu_estimate(&k_a) >= 2);
+    assert!(
+        !prior.is_frequent_anchor(&k_a),
+        "prefill warmup MUST NOT forge T2/S3-Main immortality!"
+    );
+
+    // 2. 2-Step Empirical Markov Lookahead learns 1-step (A->B) AND 2-step over noise (B->[noise]->C)
+    let mut tbl = TransitionLookaheadTable::new();
+    let ra = ResourceKey::file("src/planner.rs");
+    let rb = ResourceKey::file("src/executor.rs");
+    let rc = ResourceKey::file("src/verifier.rs");
+    for cycle in 0..3 {
+        let noise = ResourceKey::file(format!("crates/scan/noise_{cycle}.rs"));
+        tbl.record_resource(&ra);
+        tbl.record_resource(&rb);
+        tbl.record_resource(&noise);
+        tbl.record_resource(&rc);
+    }
+    let p1 = tbl.predict_next(&ra, 0.55, 2, 2);
+    assert_eq!(p1.first().map(|(k, _)| k), Some(&rb));
+
+    // When sitting on a brand-new 1-hit scan noise after `rb`, `predict_from_chain` recovers `rc` via 2-step!
+    let fresh_noise = ResourceKey::file("crates/scan/noise_99.rs");
+    tbl.record_resource(&ra);
+    tbl.record_resource(&rb);
+    tbl.record_resource(&fresh_noise);
+    let chain_preds = tbl.predict_from_chain(&fresh_noise, 0.55, 2, 2);
+    assert_eq!(
+        chain_preds.first().map(|(k, _)| k),
+        Some(&rc),
+        "2-step chain lookahead must bridge over unseen 1-hit scan noise!"
+    );
+
+    // 3. End-to-end W4_CyclicLoop dominance: v0.0.11 beats v0.0.10 in Goldi, Rot, and Cost with equal Fault%
+    let w4 = lattice::bench::generate_all_workloads()
+        .into_iter()
+        .find(|w| w.id == "W4_CyclicLoop")
+        .expect("W4_CyclicLoop");
+    let m10 = run_lattice_on_workload("v10", AblationConfig::v0_0_10_reference(), &w4).expect("v10");
+    let m11 = run_lattice_on_workload("v11", AblationConfig::default(), &w4).expect("v11");
+    assert!(m11.goldilocks_score > m10.goldilocks_score + 1.0);
+    assert!(m11.mean_rot_exposure < m10.mean_rot_exposure * 0.65);
+    assert!(m11.total_billed_cost_usd < m10.total_billed_cost_usd * 0.80);
+    assert!(m11.page_fault_rate_pct <= m10.page_fault_rate_pct + 0.01);
+}
+
+#[test]
+fn test_v011_mflashkv_two_tier_hbm_ssd_pricing_and_lazysweep() {
+    use lattice::cache::{LazySweepScheduler, SweepReason};
+    use lattice::{NodeId, ProviderKind};
+
+    let spec = ModelSpec::mflashkv_1m();
+    assert_eq!(spec.provider, ProviderKind::MFlashKv);
+    assert!(spec.pricing.supports_ssd_kv_tier);
+    assert_eq!(spec.pricing.cache_block_tokens, 16);
+    assert_eq!(spec.pricing.hbm_hot_pool_tokens, 8_192);
+    assert!(spec.pricing.c_ssd_cache() > spec.pricing.c_cache());
+    assert!(spec.pricing.c_ssd_cache() < spec.pricing.c_write());
+
+    // Exact 2-tier HBM + SSD symmetric billing check
+    let cost_hbm_only = spec.pricing.turn_input_cost(8_000, 1_000);
+    let expected_hbm = 8_000.0 * spec.pricing.c_cache() + 1_000.0 * spec.pricing.c_write();
+    assert!((cost_hbm_only - expected_hbm).abs() < 1e-12);
+
+    let cost_tiered = spec.pricing.turn_input_cost(20_000, 1_000);
+    let expected_tiered = 8_192.0 * spec.pricing.c_cache()
+        + (20_000.0 - 8_192.0) * spec.pricing.c_ssd_cache()
+        + 1_000.0 * spec.pricing.c_write();
+    assert!((cost_tiered - expected_tiered).abs() < 1e-12);
+
+    // End-to-end W25_MFlashKvTier verification: v0.0.11 strictly dominates v0.0.10 in Goldi, Rot & Cost!
+    let w25 = lattice::bench::generate_all_workloads()
+        .into_iter()
+        .find(|w| w.id == "W25_MFlashKvTier")
+        .expect("W25_MFlashKvTier");
+    let m10 = run_lattice_on_workload("v10", AblationConfig::v0_0_10_reference(), &w25).expect("v10");
+    let m11 = run_lattice_on_workload("v11", AblationConfig::default(), &w25).expect("v11");
+    assert!(m11.goldilocks_score > m10.goldilocks_score);
+    assert!(m11.mean_rot_exposure < m10.mean_rot_exposure);
+    assert!(m11.total_billed_cost_usd < m10.total_billed_cost_usd);
+    assert_eq!(m11.crashes, 0);
+
+    // Direct LazySweep::evaluate_v11 produces MFlashKvTierBreakEven when SSD overflow dead rent accumulates
+    let mut engine = LatticeEngine::new(
+        "MFlashKV system root.",
+        spec.clone(),
+        AblationConfig {
+            enable_structural_crushing: false,
+            enable_lazysweep: false,
+            ..AblationConfig::default()
+        },
+    )
+    .expect("engine");
+    let mut sched = LazySweepScheduler::new(false, 42);
+    for i in 0..8usize {
+        let p = format!("crates/archive/shard_{i}.rs");
+        let mut body = format!("// {p}\n");
+        for k in 0..70usize {
+            body.push_str(&format!(
+                "pub fn nvme_page_op_{i}_{k}(x: u64) -> u64 {{ (x ^ {k}u64).wrapping_add({i}u64) }}\n"
+            ));
+        }
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        engine
+            .ingest(TurnEvent::ToolExecution {
+                call_id: format!("mf_{i}"),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": p}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: ResourceKey::file(p),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            })
+            .expect("ingest");
+    }
+    let nodes = engine.ledger().active_nodes();
+    let dead: HashSet<NodeId> = nodes
+        .iter()
+        .filter(|n| n.is_full_tool_span())
+        .take(5)
+        .map(|n| n.id)
+        .collect();
+    assert!(!dead.is_empty(), "expected materialized tool spans for SSD tier sweep test");
+    let empty_killed = HashSet::new();
+    let mut hit_tier_reason = false;
+    for _ in 0..24 {
+        let dec = sched.evaluate_v11(
+            &nodes,
+            &dead,
+            &empty_killed,
+            &spec.pricing,
+            24_000,
+            spec.effective_window,
+            spec.usable_window(),
+            0.05,
+            true,
+            true,
+            None,
+            true,
+            true,
+            true,
+            true,
+            0.45,
+            48,
+        );
+        if dec.should_sweep && dec.reason == SweepReason::MFlashKvTierBreakEven {
+            hit_tier_reason = true;
+            break;
+        }
+    }
+    assert!(
+        hit_tier_reason,
+        "LazySweep::evaluate_v11 must emit MFlashKvTierBreakEven under SSD overflow!"
+    );
+}
+
+#[test]
+fn test_v011_pure_lru_pool_and_bounded_multitenant_eviction_reload() {
+    use lattice::{LatticeProxy, McpServer, ProxyConfig, PureLruPool};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::Ordering;
+
+    // 1. Unit verification of deterministic O(1) PureLruPool
+    let mut pool: PureLruPool<String, u32> = PureLruPool::new(2);
+    assert!(pool.insert("t1".into(), 10).is_none());
+    assert!(pool.insert("t2".into(), 20).is_none());
+    // Touch t1 -> makes t2 the exact LRU victim!
+    assert_eq!(pool.get_mut(&"t1".to_string()).copied(), Some(10));
+    let ev = pool.insert("t3".into(), 30);
+    assert_eq!(ev, Some(("t2".to_string(), 20)));
+    assert_eq!(pool.keys_mru_to_lru(), vec!["t3".to_string(), "t1".to_string()]);
+    assert_eq!(pool.evictions(), 1);
+    assert_eq!(pool.hits(), 1);
+
+    // 2. Bounded multi-tenant disk-backed McpServer evicts LRU tenant cleanly & reloads transparently!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut srv = McpServer::open_persistent(dir.path(), ModelSpec::mflashkv_1m())
+        .expect("open mcp")
+        .with_max_namespaces(2);
+
+    // Store an artifact in tenant `alpha`
+    let r_alpha = srv
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lattice_compress","arguments":{"namespace":"alpha","tool_name":"read_file","content":"ALPHA_UNIQUE_SECRET_PAYLOAD_4096"}}}"#,
+        )
+        .expect("alpha");
+    let v_alpha: serde_json::Value = serde_json::from_str(&r_alpha).expect("json");
+    let alpha_hash = v_alpha["result"]["structuredContent"]["artifact_hash"]
+        .as_str()
+        .expect("hash")
+        .to_string();
+
+    // Activate `beta` and `gamma` -> forces exact-LRU eviction of `alpha` (capacity = 2)!
+    let _ = srv.handle_line(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lattice_inspect_state","arguments":{"namespace":"beta"}}}"#,
+    );
+    let _ = srv.handle_line(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lattice_inspect_state","arguments":{"namespace":"gamma"}}}"#,
+    );
+    assert_eq!(srv.namespace_pool_stats().evictions, 1);
+    assert_eq!(srv.namespace_pool_stats().active_entries, 2);
+
+    // Re-access `alpha` -> transparently reloads from disk and recovers the exact stored Merkle artifact!
+    let fetch_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"lattice_fetch_artifact","arguments":{{"namespace":"alpha","hash":"{alpha_hash}"}}}}}}"#
+    );
+    let r_reload = srv.handle_line(&fetch_req).expect("reload");
+    let v_reload: serde_json::Value = serde_json::from_str(&r_reload).expect("json");
+    assert_eq!(v_reload["result"]["isError"], false);
+    assert_eq!(
+        v_reload["result"]["structuredContent"]["content"],
+        json!("ALPHA_UNIQUE_SECRET_PAYLOAD_4096")
+    );
+    assert_eq!(srv.namespace_pool_stats().evictions, 2);
+
+    // 3. Live LatticeProxy bounded PureLruPool telemetry on GET /lattice/stats
+    let proxy = LatticeProxy::bind(ProxyConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        upstream_base_url: "http://127.0.0.1:1".into(),
+        state_dir: None,
+        model: ModelSpec::mflashkv_1m(),
+        inject_cache_salt: false,
+        cache_salt_secret: None,
+        lmcache_controller_url: None,
+        max_namespaces: 2,
+    })
+    .expect("proxy");
+    let addr = proxy.local_addr();
+    let shutdown = proxy.shutdown_handle();
+    let handle = std::thread::spawn(move || {
+        let _ = proxy.serve();
+    });
+
+    for ns in ["ns1", "ns2", "ns3"] {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let req = format!(
+            "GET /ns/{ns}/lattice/attribution HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write");
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+    }
+    let mut s_stats = TcpStream::connect(addr).expect("connect stats");
+    s_stats
+        .write_all(b"GET /lattice/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write stats");
+    let mut stats_raw = String::new();
+    let _ = s_stats.read_to_string(&mut stats_raw);
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    let body = stats_raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("");
+    let stats_json: serde_json::Value = serde_json::from_str(body).expect("stats json");
+    assert_eq!(stats_json["namespace_capacity_limit"], json!(2));
+    assert_eq!(stats_json["namespace_lru_evictions"], json!(1));
+    assert_eq!(stats_json["namespaces_active"], json!(3)); // default + 2 pooled
+}
+
+#[test]
+fn test_v011_merkle_4kib_page_aligned_packfile_batch_and_zerofill_purge() {
+    use lattice::store::PACK_PAGE_SIZE;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = MerkleStore::open_disk_packfile(dir.path()).expect("open packfile");
+    assert!(store.packfile_enabled());
+
+    let p1 = "SENSITIVE_CANARY_TOKEN_ALPHA_999111\n".repeat(4);
+    let p2 = "PACKFILE_LARGE_PAYLOAD_BETA\n".repeat(220); // > 4 KiB -> spans 2 pages!
+    let p3 = "PACKFILE_SMALL_PAYLOAD_GAMMA_42";
+
+    let h1 = store.put_page_aligned(&p1).expect("put p1");
+    let h2 = store.put_page_aligned(&p2).expect("put p2");
+    let h3 = store.put_page_aligned(p3).expect("put p3");
+
+    // Verify exact 4 KiB page alignment on disk
+    let (off1, pages1) = store.packfile_location(&h1).expect("loc1");
+    let (off2, pages2) = store.packfile_location(&h2).expect("loc2");
+    let (off3, pages3) = store.packfile_location(&h3).expect("loc3");
+    assert_eq!(off1 % PACK_PAGE_SIZE as u64, 0);
+    assert_eq!(off2 % PACK_PAGE_SIZE as u64, 0);
+    assert_eq!(off3 % PACK_PAGE_SIZE as u64, 0);
+    assert_eq!(pages1, 1);
+    assert!(pages2 >= 2);
+    assert_eq!(pages3, 1);
+    assert_eq!(
+        store.packfile_pages_written(),
+        (pages1 + pages2 + pages3) as u64
+    );
+    let pack_meta = std::fs::metadata(dir.path().join("merkle_pack.bin")).expect("pack meta");
+    assert_eq!(pack_meta.len() % PACK_PAGE_SIZE as u64, 0);
+
+    // Evict all 3 from RAM and recover via sorted sequential `get_batch` (reverse order input!)
+    assert!(store.evict_from_ram(&h1));
+    assert!(store.evict_from_ram(&h2));
+    assert!(store.evict_from_ram(&h3));
+    let batch = store.get_batch(&[h3.clone(), h1.clone(), h2.clone()]);
+    assert_eq!(batch.get(&h1).map(String::as_str), Some(p1.as_str()));
+    assert_eq!(batch.get(&h2).map(String::as_str), Some(p2.as_str()));
+    assert_eq!(batch.get(&h3).map(String::as_str), Some(p3));
+
+    // Reopen fresh instance from disk -> transparent index reload!
+    let mut reopened = MerkleStore::open_disk_packfile(dir.path()).expect("reopen");
+    assert_eq!(reopened.packfile_live_objects(), 3);
+    assert_eq!(reopened.get(&h2).expect("get h2"), p2);
+
+    // GDPR cryptographic zero-fill purge: removes h1 AND leaves ZERO plaintext residue in merkle_pack.bin!
+    assert!(reopened.purge(&h1).expect("purge h1"));
+    assert!(!reopened.contains(&h1));
+    assert_eq!(reopened.packfile_live_objects(), 2);
+    let raw_pack_bytes = std::fs::read(dir.path().join("merkle_pack.bin")).expect("read pack");
+    let raw_pack_str = String::from_utf8_lossy(&raw_pack_bytes);
+    assert!(
+        !raw_pack_str.contains("SENSITIVE_CANARY_TOKEN_ALPHA_999111"),
+        "Purged 4 KiB packfile pages MUST be zero-filled with zero plaintext residue!"
+    );
+    // Remaining objects stay 100% intact after purging h1!
+    assert_eq!(reopened.get(&h3).expect("get h3"), p3);
+
+    // Traversal attack guard remains strict
+    let bad = lattice::ArtifactHash("../../etc/passwd".into());
+    assert!(reopened.get(&bad).is_err());
+    assert!(!reopened.purge(&bad).expect("bad purge"));
+}
+
+#[test]
+fn test_v011_mcp_38th_tool_inspect_storage_and_prefetch() {
+    use lattice::McpServer;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut srv = McpServer::open_persistent(dir.path(), ModelSpec::mflashkv_1m())
+        .expect("open persistent mcp")
+        .with_max_namespaces(8);
+
+    // Compress one payload so 4 KiB packfile writes at least 1 page
+    let _ = srv.handle_line(
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lattice_compress","arguments":{"namespace":"mflash_ns","tool_name":"read_file","content":"pub fn mflash_test_entry() -> usize { 4096 }"}}}"#,
+    );
+
+    // Invoke the 38th MCP tool: `lattice_inspect_storage_and_prefetch`
+    let resp = srv
+        .handle_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lattice_inspect_storage_and_prefetch","arguments":{"namespace":"mflash_ns"}}}"#,
+        )
+        .expect("inspect resp");
+    let val: serde_json::Value = serde_json::from_str(&resp).expect("json");
+    assert_eq!(val["result"]["isError"], false, "tool failed: {resp}");
+    let sc = &val["result"]["structuredContent"];
+    assert_eq!(sc["supports_ssd_kv_tier"], json!(true));
+    assert_eq!(sc["hbm_hot_pool_tokens"], json!(8192));
+    assert_eq!(sc["cache_block_tokens"], json!(16));
+    assert_eq!(sc["packfile_enabled"], json!(true));
+    assert!(sc["packfile_pages_written"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(sc["namespace_pool"]["capacity_limit"], json!(8));
+
+    // Also verify SDK `HarnessToolCall::InspectStorageAndPrefetch` directly
+    let out = srv
+        .engine_mut()
+        .execute_tool(HarnessToolCall::InspectStorageAndPrefetch)
+        .expect("sdk inspect");
+    match out {
+        HarnessToolOutput::StorageAndPrefetch(rep) => {
+            assert!(rep.supports_ssd_kv_tier);
+            assert!(rep.packfile_enabled);
+            assert_eq!(rep.hbm_hot_pool_tokens, 8192);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }

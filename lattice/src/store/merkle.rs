@@ -1,20 +1,39 @@
 use crate::error::{LatticeError, Result};
 use crate::types::ArtifactHash;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// v0.0.11 (MiniMax MFlashKV + MSA2 NVMe Page Geometry): 4 KiB physical page alignment
+/// eliminating read amplification during cold artifact recovery and enabling sorted sequential I/O.
+pub const PACK_PAGE_SIZE: usize = 4096;
+const PACK_MAGIC: &[u8; 4] = b"LPK1";
+const PACK_HEADER_BYTES: usize = 4 + 4 + 32; // magic(4) + byte_len(u32 LE) + sha256_raw(32)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackEntry {
+    page_offset: u64,
+    byte_len: usize,
+    page_count: usize,
+}
 
 /// Layer 0a: Immutable Content-Addressed Merkle Artifact Store (M).
 /// Guarantees Zero-Loss Information Conservation: H(H_t | D_t, M) = 0.
 /// Subagents reference parent payloads by hash (eliminating multi-GB duplication).
+/// Supports optional 4 KiB page-aligned append-only cold packfile (`merkle_pack.bin` + `.idx`)
+/// with sorted sequential `get_batch` recovery and cryptographic zero-fill `purge`.
 #[derive(Debug, Default)]
 pub struct MerkleStore {
     objects: HashMap<ArtifactHash, String>,
     disk_dir: Option<PathBuf>,
     total_bytes_stored: usize,
     dedup_hits: u64,
+    packfile_enabled: bool,
+    pack_index: BTreeMap<ArtifactHash, PackEntry>,
+    next_pack_offset: u64,
+    pack_pages_written: u64,
 }
 
 impl MerkleStore {
@@ -32,7 +51,114 @@ impl MerkleStore {
             disk_dir: Some(dir),
             total_bytes_stored: 0,
             dedup_hits: 0,
+            packfile_enabled: false,
+            pack_index: BTreeMap::new(),
+            next_pack_offset: 0,
+            pack_pages_written: 0,
         })
+    }
+
+    /// v0.0.11: Opens a disk-backed Merkle store with 4 KiB page-aligned append-only cold packfile
+    /// (`merkle_pack.bin` + `merkle_pack.idx`), transparently loading any prior index on restart.
+    pub fn open_disk_packfile(dir: impl AsRef<Path>) -> Result<Self> {
+        let mut store = Self::open_disk(dir)?;
+        store.enable_packfile_mode()?;
+        Ok(store)
+    }
+
+    /// Enables 4 KiB page-aligned packfile persistence on a disk-backed store and loads existing index.
+    pub fn enable_packfile_mode(&mut self) -> Result<()> {
+        let Some(dir) = self.disk_dir.clone() else {
+            return Ok(());
+        };
+        let pack_path = dir.join("merkle_pack.bin");
+        let idx_path = dir.join("merkle_pack.idx");
+        let mut max_end: u64 = 0;
+
+        if idx_path.exists() {
+            if let Ok(raw_idx) = fs::read_to_string(&idx_path) {
+                for line in raw_idx.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() != 4 {
+                        continue;
+                    }
+                    let hash = ArtifactHash(parts[0].to_string());
+                    if !Self::is_valid_hash(&hash) {
+                        continue;
+                    }
+                    let Ok(page_offset) = parts[1].parse::<u64>() else {
+                        continue;
+                    };
+                    let Ok(byte_len) = parts[2].parse::<usize>() else {
+                        continue;
+                    };
+                    let Ok(page_count) = parts[3].parse::<usize>() else {
+                        continue;
+                    };
+                    if page_offset % (PACK_PAGE_SIZE as u64) != 0 || page_count == 0 {
+                        continue;
+                    }
+                    let end = page_offset.saturating_add((page_count * PACK_PAGE_SIZE) as u64);
+                    if end > max_end {
+                        max_end = end;
+                    }
+                    self.pack_index.insert(
+                        hash,
+                        PackEntry {
+                            page_offset,
+                            byte_len,
+                            page_count,
+                        },
+                    );
+                }
+            }
+        }
+        if pack_path.exists() {
+            if let Ok(meta) = fs::metadata(&pack_path) {
+                let len = meta.len();
+                let aligned = len.div_ceil(PACK_PAGE_SIZE as u64) * (PACK_PAGE_SIZE as u64);
+                if aligned > max_end {
+                    max_end = aligned;
+                }
+            }
+        }
+        self.next_pack_offset = max_end;
+        self.pack_pages_written = max_end / (PACK_PAGE_SIZE as u64);
+        self.packfile_enabled = true;
+        Ok(())
+    }
+
+    pub fn packfile_enabled(&self) -> bool {
+        self.packfile_enabled
+    }
+
+    pub fn packfile_pages_written(&self) -> u64 {
+        self.pack_pages_written
+    }
+
+    pub fn packfile_live_objects(&self) -> usize {
+        self.pack_index.len()
+    }
+
+    /// Returns the exact 4 KiB-aligned byte offset and page count for a packfile-stored hash.
+    pub fn packfile_location(&self, hash: &ArtifactHash) -> Option<(u64, usize)> {
+        self.pack_index
+            .get(hash)
+            .map(|e| (e.page_offset, e.page_count))
+    }
+
+    /// Drops an object from the in-memory hot map (for cold-tier disk read-back / RAM bounding)
+    /// strictly when a durable disk copy exists in the packfile or `.art` directory.
+    pub fn evict_from_ram(&mut self, hash: &ArtifactHash) -> bool {
+        let on_disk = self.pack_index.contains_key(hash)
+            || self
+                .disk_dir
+                .as_ref()
+                .is_some_and(|d| d.join(format!("{}.art", hash.0)).exists());
+        if !on_disk {
+            return false;
+        }
+        self.objects.remove(hash).is_some()
     }
 
     /// Computes canonical SHA-256 content hash.
@@ -53,31 +179,143 @@ impl MerkleStore {
     }
 
     /// Stores payload once by SHA-256 hash. Deduplicates identical content in O(1).
+    /// When `packfile_enabled` is active on a disk-backed store, writes on exact 4 KiB page boundaries!
     pub fn put(&mut self, payload: &str) -> Result<ArtifactHash> {
         let hash = Self::hash_bytes(payload.as_bytes());
-        if self.objects.contains_key(&hash) {
+        if self.objects.contains_key(&hash) || self.pack_index.contains_key(&hash) {
             self.dedup_hits += 1;
+            if !self.objects.contains_key(&hash) {
+                self.objects.insert(hash.clone(), payload.to_string());
+            }
             return Ok(hash);
         }
-        if let Some(dir) = &self.disk_dir {
-            let final_path = dir.join(format!("{}.art", hash.0));
-            if !final_path.exists() {
-                let tmp_path = dir.join(format!("{}.tmp", hash.0));
-                {
-                    let mut f = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&tmp_path)?;
-                    f.write_all(payload.as_bytes())?;
-                    f.sync_all()?;
+        if let Some(dir) = self.disk_dir.clone() {
+            if self.packfile_enabled {
+                self.write_packfile_record(&dir, &hash, payload.as_bytes())?;
+            } else {
+                let final_path = dir.join(format!("{}.art", hash.0));
+                if !final_path.exists() {
+                    let tmp_path = dir.join(format!("{}.tmp", hash.0));
+                    {
+                        let mut f = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&tmp_path)?;
+                        f.write_all(payload.as_bytes())?;
+                        f.sync_all()?;
+                    }
+                    fs::rename(&tmp_path, &final_path)?;
                 }
-                fs::rename(&tmp_path, &final_path)?;
             }
         }
         self.total_bytes_stored += payload.len();
         self.objects.insert(hash.clone(), payload.to_string());
         Ok(hash)
+    }
+
+    /// Explicit 4 KiB page-aligned cold write helper (enables packfile mode if disk-backed).
+    pub fn put_page_aligned(&mut self, payload: &str) -> Result<ArtifactHash> {
+        if self.disk_dir.is_some() && !self.packfile_enabled {
+            self.enable_packfile_mode()?;
+        }
+        self.put(payload)
+    }
+
+    fn write_packfile_record(
+        &mut self,
+        dir: &Path,
+        hash: &ArtifactHash,
+        payload_bytes: &[u8],
+    ) -> Result<()> {
+        let byte_len = payload_bytes.len();
+        let total_raw = PACK_HEADER_BYTES.saturating_add(byte_len);
+        let page_count = total_raw.div_ceil(PACK_PAGE_SIZE).max(1);
+        let padded_len = page_count * PACK_PAGE_SIZE;
+        let page_offset = self.next_pack_offset;
+
+        let mut page_buf = vec![0u8; padded_len];
+        page_buf[0..4].copy_from_slice(PACK_MAGIC);
+        page_buf[4..8].copy_from_slice(&(byte_len as u32).to_le_bytes());
+        if let Ok(raw_digest) = hex::decode(&hash.0) {
+            if raw_digest.len() == 32 {
+                page_buf[8..40].copy_from_slice(&raw_digest);
+            }
+        }
+        page_buf[PACK_HEADER_BYTES..PACK_HEADER_BYTES + byte_len].copy_from_slice(payload_bytes);
+
+        let pack_path = dir.join("merkle_pack.bin");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&pack_path)?;
+            f.seek(SeekFrom::Start(page_offset))?;
+            f.write_all(&page_buf)?;
+            f.sync_all()?;
+        }
+
+        let idx_path = dir.join("merkle_pack.idx");
+        {
+            let mut idx_f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&idx_path)?;
+            writeln!(idx_f, "{} {} {} {}", hash.0, page_offset, byte_len, page_count)?;
+            idx_f.sync_all()?;
+        }
+
+        self.pack_index.insert(
+            hash.clone(),
+            PackEntry {
+                page_offset,
+                byte_len,
+                page_count,
+            },
+        );
+        self.next_pack_offset = page_offset.saturating_add(padded_len as u64);
+        self.pack_pages_written = self.pack_pages_written.saturating_add(page_count as u64);
+        Ok(())
+    }
+
+    fn read_packfile_entry(pack_file: &mut File, entry: PackEntry) -> Result<String> {
+        pack_file.seek(SeekFrom::Start(entry.page_offset))?;
+        let mut header = [0u8; PACK_HEADER_BYTES];
+        pack_file.read_exact(&mut header)?;
+        if &header[0..4] != PACK_MAGIC {
+            return Err(LatticeError::MissingArtifact(
+                "corrupted packfile header".to_string(),
+            ));
+        }
+        let stored_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if stored_len != entry.byte_len || stored_len > entry.page_count * PACK_PAGE_SIZE {
+            return Err(LatticeError::MissingArtifact(
+                "packfile length mismatch".to_string(),
+            ));
+        }
+        let mut buf = vec![0u8; stored_len];
+        pack_file.read_exact(&mut buf)?;
+        String::from_utf8(buf)
+            .map_err(|_| LatticeError::MissingArtifact("packfile utf8 decode error".to_string()))
+    }
+
+    fn rewrite_pack_index(&self, dir: &Path) -> Result<()> {
+        let idx_path = dir.join("merkle_pack.idx");
+        let tmp_path = dir.join("merkle_pack.idx.tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            for (h, e) in &self.pack_index {
+                writeln!(f, "{} {} {} {}", h.0, e.page_offset, e.byte_len, e.page_count)?;
+            }
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &idx_path)?;
+        Ok(())
     }
 
     /// Exact O(1) lossless recovery (`R_unfold` / `fetch_artifact`).
@@ -89,7 +327,16 @@ impl MerkleStore {
         if let Some(val) = self.objects.get(hash) {
             return Ok(val.clone());
         }
-        if let Some(dir) = &self.disk_dir {
+        if let Some(dir) = self.disk_dir.clone() {
+            if let Some(&entry) = self.pack_index.get(hash) {
+                let pack_path = dir.join("merkle_pack.bin");
+                if pack_path.exists() {
+                    let mut f = File::open(&pack_path)?;
+                    let data = Self::read_packfile_entry(&mut f, entry)?;
+                    self.objects.insert(hash.clone(), data.clone());
+                    return Ok(data);
+                }
+            }
             let path = dir.join(format!("{}.art", hash.0));
             if path.exists() {
                 let data = fs::read_to_string(&path)?;
@@ -98,6 +345,50 @@ impl MerkleStore {
             }
         }
         Err(LatticeError::MissingArtifact(hash.0.clone()))
+    }
+
+    /// v0.0.11 (MiniMax MFlashKV Batched Sequential 4 KiB Page Reads):
+    /// Recovers multiple artifacts in a single deterministic batch, sorting cold packfile misses
+    /// strictly by ascending `page_offset` to maximize sequential NVMe/OS read-ahead throughput!
+    pub fn get_batch(&mut self, hashes: &[ArtifactHash]) -> BTreeMap<ArtifactHash, String> {
+        let mut results: BTreeMap<ArtifactHash, String> = BTreeMap::new();
+        let mut pack_misses: Vec<(u64, ArtifactHash, PackEntry)> = Vec::new();
+        let mut other_misses: Vec<ArtifactHash> = Vec::new();
+
+        for h in hashes {
+            if !Self::is_valid_hash(h) || results.contains_key(h) {
+                continue;
+            }
+            if let Some(val) = self.objects.get(h) {
+                results.insert(h.clone(), val.clone());
+            } else if let Some(&entry) = self.pack_index.get(h) {
+                pack_misses.push((entry.page_offset, h.clone(), entry));
+            } else {
+                other_misses.push(h.clone());
+            }
+        }
+
+        if !pack_misses.is_empty() {
+            pack_misses.sort_by_key(|(offset, _, _)| *offset);
+            if let Some(dir) = self.disk_dir.clone() {
+                let pack_path = dir.join("merkle_pack.bin");
+                if let Ok(mut f) = File::open(&pack_path) {
+                    for (_, h, entry) in pack_misses {
+                        if let Ok(data) = Self::read_packfile_entry(&mut f, entry) {
+                            self.objects.insert(h.clone(), data.clone());
+                            results.insert(h, data);
+                        }
+                    }
+                }
+            }
+        }
+
+        for h in other_misses {
+            if let Ok(data) = self.get(&h) {
+                results.insert(h, data);
+            }
+        }
+        results
     }
 
     /// Exact slice retrieval (line range) for surgical artifact dereference without flooding context.
@@ -121,7 +412,7 @@ impl MerkleStore {
         if !Self::is_valid_hash(hash) {
             return false;
         }
-        if self.objects.contains_key(hash) {
+        if self.objects.contains_key(hash) || self.pack_index.contains_key(hash) {
             return true;
         }
         if let Some(dir) = &self.disk_dir {
@@ -131,11 +422,11 @@ impl MerkleStore {
     }
 
     pub fn len(&self) -> usize {
-        self.objects.len()
+        self.objects.len().max(self.pack_index.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.objects.is_empty() && self.pack_index.is_empty()
     }
 
     pub fn total_bytes_stored(&self) -> usize {
@@ -146,7 +437,8 @@ impl MerkleStore {
         self.dedup_hits
     }
 
-    /// Cryptographically scrubs an artifact from memory and disk storage (called by `ErasureCoordinator`).
+    /// Cryptographically scrubs an artifact from memory, 4 KiB packfile pages (zero-fill overwrite),
+    /// and legacy `.art` disk storage (called by `ErasureCoordinator`).
     /// Returns `true` if an object was removed.
     pub fn purge(&mut self, hash: &ArtifactHash) -> Result<bool> {
         if !Self::is_valid_hash(hash) {
@@ -157,7 +449,21 @@ impl MerkleStore {
             self.total_bytes_stored = self.total_bytes_stored.saturating_sub(old.len());
             removed = true;
         }
-        if let Some(dir) = &self.disk_dir {
+        if let Some(dir) = self.disk_dir.clone() {
+            if let Some(entry) = self.pack_index.remove(hash) {
+                let pack_path = dir.join("merkle_pack.bin");
+                if pack_path.exists() {
+                    let mut f = OpenOptions::new().write(true).open(&pack_path)?;
+                    f.seek(SeekFrom::Start(entry.page_offset))?;
+                    let zero_page = [0u8; PACK_PAGE_SIZE];
+                    for _ in 0..entry.page_count {
+                        f.write_all(&zero_page)?;
+                    }
+                    f.sync_all()?;
+                }
+                self.rewrite_pack_index(&dir)?;
+                removed = true;
+            }
             let path = dir.join(format!("{}.art", hash.0));
             if path.exists() {
                 fs::remove_file(&path)?;
@@ -167,9 +473,9 @@ impl MerkleStore {
         Ok(removed)
     }
 
-    /// Scans stored Merkle objects (including standalone MCP/Proxy compressed blobs not attached
-    /// to a DAG node) for case-insensitive substring matches so `ErasureCoordinator` guarantees
-    /// zero verbatim residue across all ingress paths.
+    /// Scans stored Merkle objects (including cold 4 KiB packfile blobs and standalone `.art` files
+    /// not attached to a DAG node) for case-insensitive substring matches so `ErasureCoordinator`
+    /// guarantees zero verbatim residue across all ingress paths.
     pub fn find_hashes_matching(&self, needle_lower: &str) -> Vec<ArtifactHash> {
         if needle_lower.is_empty() {
             return Vec::new();
@@ -181,6 +487,20 @@ impl MerkleStore {
             }
         }
         if let Some(dir) = &self.disk_dir {
+            if !self.pack_index.is_empty() {
+                let pack_path = dir.join("merkle_pack.bin");
+                if let Ok(mut f) = File::open(&pack_path) {
+                    for (h, &entry) in &self.pack_index {
+                        if !hits.contains(h) && !self.objects.contains_key(h) {
+                            if let Ok(data) = Self::read_packfile_entry(&mut f, entry) {
+                                if data.to_ascii_lowercase().contains(needle_lower) {
+                                    hits.insert(h.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();

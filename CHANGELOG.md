@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.11] - 2026-12-19
+
+### Added
+
+#### 1. MiniMax `MFlashKV` + `MSA2` + `PureLRU` SSD KV-Cache Research (`research/13_minimax_mflashkv_ssd_kv_cache.md`) & Prefill/Phase Warmup + 2-Step Markov Lookahead Demand Paging (`enable_prefill_warmup_and_lookahead`)
+- **Research Dossier (`research/13_minimax_mflashkv_ssd_kv_cache.md`):** Verified technical synthesis of MiniMax's open-source **`MFlashKV`** (`github.com/MiniMax-AI/MFlashKV`, `docs/MFlashKV-MiniMax.pdf`), **`MSA2`** (`arXiv:2612.07395`, 16-token = 4 KiB exact NVMe SSD page geometry + 2-layer pre-MoE lookahead), and **`PureLRU`** (shared exact-LRU pool + prefill warmup `81.6% → 90.5%`), cleanly separating serving-kernel primitives from 5 universal harness-level mathematical & systems upgrades.
+- **Prefill / Phase / Reset / Branch Anchor Warmup (`cache/eviction.rs`, `engine.rs`):** Added `AdaptiveCachePrior::warmup_from_anchors` seeding `TinyLFU` (+2), `FSRS` stability floor ($\ge 6.0$), and `T1`/`S3-Small` slots from structurally reachable anchors on Turn 1, verified BOCPD/JSD phase shifts (strictly new-phase targets without un-demoting old-phase parents), `TriggerMarkovReset`, and `SwitchBranch` — without forging `T2`/`S3-Main` scan immortality.
+- **2-Step Empirical Markov Transition Lookahead & Zero-KV-Bust Demand Paging (`TransitionLookaheadTable`, `engine.rs`):** Deterministic bounded `BTreeMap` tracking 1-step $c_1(A \to B)$ and 2-step $c_2(A \to C)$ resource transitions with Laplace-smoothed posteriors (`predict_next` + `predict_from_chain` bridging over intervening unseen 1-hit scan noise $A_{t-1} \to [\text{scan } A_t] \to X_{t+1}$, mirroring MSA2's $n-2 \to n$ lookahead). Soft-boosts live successors inside Goldilocks without hard-pin bloat, pre-pages cold `StubStatus::Offloaded` authoritative SSA snapshots under exact Ski-Rental break-even, and enables zero-KV-bust ($P_{\text{buy}} = 0$) demand paging under tight uncached cyclic pressure (**`W4_CyclicLoop`: `80.2 → 82.5` Goldi [+2.3], Rot `0.86 → 0.46` [-46.5%], Cost `$1.3095 → $0.9527` [-27.2%], MeanTok `15,226 → 11,077` [-27.2%] with identical `2.4%` faults & `91.9%` recall**; **`W26_Lookahead`: `79.2 → 79.7` Goldi [+0.5, overtaking `B3:ObsMask` `79.3`!], Rot `1.28 → 1.11` [-13.3%], Cost `$2.3537 → $2.1684` [-7.9%], MeanTok `18,680 → 17,209`**).
+
+#### 2. 5th Serving Regime: `ProviderKind::MFlashKv` + 2-Tier HBM & 4 KiB NVMe SSD `LazySweep` + Goldilocks Tier Costing (`enable_mflashkv_two_tier_sweep`)
+- **14th Provider & 18th CLI `--model` Preset (`types.rs`, `features/adapters.rs`, `server/proxy.rs`, `main.rs`):** Added `ProviderKind::MFlashKv`, `ProviderPricing::mflashkv_ssd()` (`$0.80/M` prefill, `$0.05/M` HBM hot-pool read up to `hbm_hot_pool_tokens = 8,192` calibrated to MiniMax's 5.45M HBM / ~665–768 DeepSWE sessions, `$0.14/M` 4 KiB NVMe SSD overflow read, 16-tok exact NVMe blocks), `ModelSpec::mflashkv_1m()` (`--model mflashkv-1m`), symmetric `ProviderPricing::turn_input_cost` across all benchmark strategies, Interleaved Thinking adapter support, and proxy `reasoning_split: true`.
+- **Exact 2-Tier Piecewise-Linear Rent & Goldilocks Step (`cache/lazysweep.rs`, `optimizer.rs`):** Added `LazySweepScheduler::evaluate_v11` + `SweepReason::MFlashKvTierBreakEven` (keeping `evaluate_v10`/`evaluate_v9` 100% bit-exact frozen!) and `solve_goldilocks_context_v11` with exact physical SSD-to-HBM marginal cost step $c_{\text{ssd}} / c_{\text{cache}}$ past `hbm_hot_pool_tokens` (**`W25_MFlashKvTier`: `94.8 → 95.1` Goldi [+0.3], Rot `0.23 → 0.18` [-21.7%], Cost `$0.3362 → $0.3165` [-5.9%], PeakTok `35,642 → 31,988` [-10.3%], MeanTok `21,585 → 19,167` [-11.2%], `100.0%` Recall, `0.0%` Faults**).
+
+#### 3. Deterministic $O(1)$ `PureLruPool<K, V>`, 4 KiB Page-Aligned Cold Packfile & 38th MCP Tool (`enable_pure_lru_pool_and_packfile`)
+- **`PureLruPool<K, V>` (`cache/pure_lru.rs`, `server/proxy.rs`, `server/mcp.rs`, `main.rs`):** Zero-`unsafe`, zero-`.unwrap()` slab-backed exact-LRU pool bounding multi-tenant `LatticeProxy` and `McpServer` namespaces (`--max-namespaces <N>`, default `256`). Transparently flushes `persist_epistemic_state()` on LRU eviction and reloads transparently from disk on re-access, exposing `namespace_lru_hits`, `namespace_lru_evictions`, and `namespace_capacity_limit` on `GET /lattice/stats`.
+- **4 KiB Page-Aligned Append-Only Cold Packfile (`store/merkle.rs`):** Added `PACK_PAGE_SIZE = 4096` (`merkle_pack.bin` + `merkle_pack.idx`), `open_disk_packfile`, `put_page_aligned`, `evict_from_ram`, sorted-offset sequential `get_batch(&[ArtifactHash])`, and GDPR-compliant cryptographic zero-fill page overwrite in `purge(&hash)` (leaving zero plaintext residue on disk while preserving strict 64-char hex traversal protection). Auto-enabled in `LatticeEngine::open_persistent`.
+- **37th SDK Tool & 38th Universal-Namespace MCP Tool (`features/harness_tools.rs`, `engine.rs`, `server/mcp.rs`):** Added `HarnessToolCall::InspectStorageAndPrefetch` / `lattice_inspect_storage_and_prefetch` (`StorageAndPrefetchReport` + live `namespace_pool` stats) and extended `ContextStateSnapshot` with `warmup_seeds`, `lookahead_prefetches`, `lookahead_hits`, and `packfile_pages_written`.
+
+#### 4. Expanded Arena (`26` Workloads × `17` Strategies), `54`-Variant Ablations & `54` Integration Tests
+- Added 2 new stress workloads (`W25_MFlashKvTier`, `W26_Lookahead`), froze `LATTICE(v0.0.10)` via `AblationConfig::v0_0_10_reference()`, added 3 new `v0.0.11` controlled ablations (`-WarmupLookahead`, `-MFlashKvTier`, `-PureLruPack`) → **54-variant ablation suite**, and added **5 new integration tests** → **54/54 integration tests passing offline**.
+
+### Verified `v0.0.11` Grand Summary (`v64 → v68`, 26 Workloads × 17 Strategies)
+- **Goldilocks Score:** **`94.1`** (**#1 overall**, **`+0.2`** over frozen `v0.0.10` `93.9`, **`+0.4`** over `v0.0.9` `93.7`, **`+13.9`** over `B6:HeadroomCrush` `80.2`, **`+16.8`** over `B3:ObsMask(M=10)` `77.3`)
+- **Live Recall% / SSA Page Fault%:** **`98.8%` Recall** (**#1 overall** — higher than `KeepAll` `97.4%`) · **`0.2%` Fault%** (50× lower than `B4:PureLRU` `10.0%`)
+- **Context Rot:** **`0.24`** (**`-7.7%`** lower than `v0.0.10` `0.26`, **`6.9×`** lower than `HeadroomCrush` `1.66`, **`8.8×`** lower than `KeepAll` `2.11`)
+- **Total 26-Workload API Cost:** **`$8.1105`** (**`-6.48%` / `-$0.5619`** cheaper than `v0.0.10` `$8.6724`, **`3.31×`** cheaper than `HeadroomCrush` `$26.8077`, **`4.74×`** cheaper than `KeepAll` `$38.4787`, **`5.82×`** cheaper than `ObsMask` `$47.1927`)
+- **KV Prefix Hit% / MeanTok:** **`69.9%` KVHit** · **`11,413` MeanTok** (**`-309` tokens** leaner than `v0.0.10` `11,722`, **`3.30×`** leaner than `HeadroomCrush` `37,636`, **`5.06×`** leaner than `KeepAll` `57,755`)
+- **Invariants / Crashes / Latency / Determinism:** **`100%` Invariants**, **`0` Crashes** (vs `96` on `HeadroomCrush`, `154` on `KeepAll`), **`3.09 ms` p95** (faster than `v0.0.10`'s `3.19 ms`), **100.0000% bit-exact determinism** (`442/442` records × 16 non-timing fields = 0 diffs), **54/54 tests passing**, **0 unwraps / 0 Clippy warnings**.
+- **Paired Exact Two-Sided McNemar Significance:**
+  - `LATTICE(v0.0.11)` vs `B6:HeadroomCrush`: **`26W / 0L / 0T` (`p = 0.00000 < 0.05`)** — unanimous 26/26 clean sweep!
+  - `LATTICE(v0.0.11)` vs `B3:ObsMask(M=10)`: **`26W / 0L / 0T` (`p = 0.00000 < 0.05`)** — unanimous 26/26 clean sweep!
+  - `LATTICE(v0.0.11)` vs `LATTICE(v0.0.10)`: **`3W / 0L / 23T`** — zero losses across all 26 workloads!
+  - `LATTICE(v0.0.11)` vs `LATTICE(v0.0.9)`: **`11W / 0L / 15T` (`p = 0.00098 < 0.05`)** — zero losses & statistically significant!
+
+---
+
 ## [0.0.10] - 2026-12-19
 
 ### Added

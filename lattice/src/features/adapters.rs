@@ -951,7 +951,7 @@ pub fn select_reasoning_with_policy(
         ProviderKind::Anthropic | ProviderKind::OpenAiResponses => {
             (Some(rb.content.clone()), rb.signature.clone())
         }
-        ProviderKind::MiniMax => {
+        ProviderKind::MiniMax | ProviderKind::MFlashKv => {
             // MiniMax Interleaved Thinking MUST stay verbatim inside active epoch and stays preserved
             // across completed epochs unless Ski-Rental break-even explicitly flips.
             if node_epoch == current_epoch || keep_prior {

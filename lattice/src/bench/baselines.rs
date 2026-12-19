@@ -464,12 +464,7 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
             0
         };
         let uncached_toks = active_tokens.saturating_sub(shared_toks);
-        let mut turn_cost = if model.pricing.supports_prefix_cache {
-            (shared_toks as f64) * model.pricing.c_cache()
-                + (uncached_toks as f64) * model.pricing.c_write()
-        } else {
-            (active_tokens as f64) * model.pricing.c_prefill()
-        };
+        let mut turn_cost = model.pricing.turn_input_cost(shared_toks, uncached_toks);
         // Empirical JetBrains Complexity Trap +15% trajectory elongation overhead for LossySummaryLlm.
         if kind == BaselineKind::LossySummaryLlm {
             turn_cost *= 1.15;

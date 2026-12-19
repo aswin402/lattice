@@ -28,6 +28,8 @@ pub enum SweepReason {
     AblationImmediateSweep,
     /// v0.0.10 (Tongyi IterResearch / DeepSeek-V3.2 BrowseComp): Clean-slate deterministic Markovian reset.
     MarkovHorizonReset,
+    /// v0.0.11 (MiniMax MFlashKV + MSA2): 2-tier HBM hot pool + 4 KiB NVMe SSD overflow Ski-Rental break-even.
+    MFlashKvTierBreakEven,
 }
 
 /// v0.0.10 (GLM-4.7..5.4 / MiniMax / Qwen3.6): Exact zero-constant Ski-Rental break-even decision
@@ -264,11 +266,7 @@ impl LazySweepScheduler {
         )
     }
 
-    /// v0.0.10 Frontier-Aware Unified 4-Regime Ski-Rental Evaluator:
-    /// Preserves `evaluate_v9` bit-exact while adding:
-    /// - 30:1–50:1 extreme discount horizon cap (`h_cap = 48.0` for DeepSeek-V4 / V4.1-Flash),
-    /// - Hybrid Gated-DeltaNet recurrent-state suffix replay cost multiplier (`1 + 0.35 * hybrid_ratio`),
-    /// - Lean-prompt high Context-Clash sweep boost (`stale_clash_ratio >= 0.22`) for multimodal sessions.
+    /// v0.0.10 Frontier-Aware Unified 4-Regime Ski-Rental Evaluator (frozen bit-exact wrapper).
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_v10(
         &mut self,
@@ -286,6 +284,52 @@ impl LazySweepScheduler {
         enable_stale_clash_floor: bool,
         enable_deep_cut_v9: bool,
         enable_frontier_v10: bool,
+        lambda_t: f64,
+        observed_stub_tokens: usize,
+    ) -> SweepDecision {
+        self.evaluate_v11(
+            ordered_nodes,
+            marked_dead,
+            killed_set,
+            pricing,
+            current_tokens,
+            effective_window,
+            usable_window,
+            rot_rent_delta,
+            enable_lazysweep,
+            enable_chunk_alignment,
+            blendable_per_pos,
+            enable_stale_clash_floor,
+            enable_deep_cut_v9,
+            enable_frontier_v10,
+            false,
+            lambda_t,
+            observed_stub_tokens,
+        )
+    }
+
+    /// v0.0.11 Unified 5-Regime Ski-Rental Evaluator:
+    /// Preserves `evaluate_v10` and `evaluate_v9` 100% bit-exact when `enable_mflashkv_two_tier`
+    /// is false or `!pricing.supports_ssd_kv_tier`, and models exact 2-tier HBM hot pool +
+    /// 4 KiB NVMe SSD page overflow rent/rewrite calculus (`C_cached(T)`) under MiniMax MFlashKV!
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_v11(
+        &mut self,
+        ordered_nodes: &[&DagNode],
+        marked_dead: &HashSet<NodeId>,
+        killed_set: &HashSet<NodeId>,
+        pricing: &ProviderPricing,
+        current_tokens: usize,
+        effective_window: usize,
+        usable_window: usize,
+        rot_rent_delta: f64,
+        enable_lazysweep: bool,
+        enable_chunk_alignment: bool,
+        blendable_per_pos: Option<&[bool]>,
+        enable_stale_clash_floor: bool,
+        enable_deep_cut_v9: bool,
+        enable_frontier_v10: bool,
+        enable_mflashkv_two_tier: bool,
         lambda_t: f64,
         observed_stub_tokens: usize,
     ) -> SweepDecision {
@@ -430,8 +474,23 @@ impl LazySweepScheduler {
             };
         }
 
-        // Case 4: Prefix-cached / CacheBlend API -> Exact per-turn rent r_t and O(t) optimal cut frontier i*.
+        // Case 4: Prefix-cached / CacheBlend / MFlashKV 2-Tier HBM+SSD -> Exact per-turn rent r_t & optimal cut i*.
         let c_cache = pricing.c_cache();
+        let c_ssd = pricing.c_ssd_cache();
+        let ssd_tier_active = enable_mflashkv_two_tier
+            && pricing.supports_ssd_kv_tier
+            && pricing.hbm_hot_pool_tokens > 0;
+        let hbm_pool = pricing.hbm_hot_pool_tokens;
+        // Exact piecewise-linear cached-read cost C_cached(T) across HBM [0..H_hot] & SSD (H_hot..inf).
+        let tiered_cached_cost = |toks: usize| -> f64 {
+            if ssd_tier_active {
+                let h = toks.min(hbm_pool) as f64;
+                let s = toks.saturating_sub(hbm_pool) as f64;
+                h * c_cache + s * c_ssd
+            } else {
+                (toks as f64) * c_cache
+            }
+        };
         let l_eff_f = effective_window.max(2048) as f64;
         let phi_quartic = |toks: usize| -> f64 {
             let u = toks as f64 / l_eff_f;
@@ -483,7 +542,12 @@ impl LazySweepScheduler {
             * stale_clash_ratio
             * clash_util
             * clash_mult;
-        let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot + clash_rent;
+        let dead_cache_rent = if ssd_tier_active {
+            (tiered_cached_cost(current_tokens) - tiered_cached_cost(live_after_full)).max(0.0)
+        } else {
+            c_cache * (total_reclaimable as f64)
+        };
+        let r_t = dead_cache_rent + rot_economic_weight * excess_rot + clash_rent;
         self.accumulated_rent += r_t;
 
         // O(t) prefix/suffix sum scan including exact physical chunk-boundary backward bleed AND
@@ -515,15 +579,20 @@ impl LazySweepScheduler {
             1
         };
 
-        // Horizon estimate H_hat derived from break-even ratio (write - cache) / cache (no magic constant!).
-        // Supports extreme 30:1–50:1 discounts (DeepSeek-V4-Pro / DeepSeek-V4.1-Flash) cleanly without
-        // disturbing existing 10:1 trajectories (`h_cap = 32.0` when `discount_ratio >= 0.05`).
+        // Horizon estimate H_hat derived from break-even ratio (write - rent) / rent (no magic constant!).
+        // Under 2-tier MFlashKV HBM+SSD, use the true marginal rent rate across the active tier!
         let h_cap = if enable_frontier_v10 && pricing.discount_ratio() < 0.05 {
             48.0
         } else {
             32.0
         };
-        let h_hat = (write_minus_cache / c_cache.max(1e-12)).clamp(2.0, h_cap);
+        let eff_rent_per_tok = if ssd_tier_active && total_reclaimable > 0 {
+            (dead_cache_rent / total_reclaimable as f64).max(c_cache)
+        } else {
+            c_cache
+        };
+        let eff_write_minus_rent = (pricing.c_write() - eff_rent_per_tok).max(0.0);
+        let h_hat = (eff_write_minus_rent / eff_rent_per_tok.max(1e-12)).clamp(2.0, h_cap);
         // v0.0.10 (Qwen3-Next / 3.5 / 3.6 3:1 Gated DeltaNet): Prefix edits invalidate checkpointed
         // recurrent state matrices S_t across `hybrid_recurrent_ratio` layers, adding suffix-replay overhead!
         let recurrent_replay_mult = if enable_frontier_v10 {
@@ -539,11 +608,13 @@ impl LazySweepScheduler {
             0
         };
         let mut best_bleed = init_bleed;
-        let mut best_buy = write_minus_cache
-            * recurrent_replay_mult
-            * (blend_r * (suffix_blended[best_cut.min(n)] as f64)
-                + (suffix_unblended[best_cut.min(n)] as f64)
-                + (init_bleed as f64));
+        let compute_buy = |_prefix_toks: usize, eff_recompute: f64| -> f64 {
+            write_minus_cache * recurrent_replay_mult * eff_recompute
+        };
+        let init_eff_recompute = blend_r * (suffix_blended[best_cut.min(n)] as f64)
+            + (suffix_unblended[best_cut.min(n)] as f64)
+            + (init_bleed as f64);
+        let mut best_buy = compute_buy(prefix_live[best_cut.min(n)], init_eff_recompute);
 
         for i in 0..n {
             // Only consider cut positions that actually reclaim dead tokens in [i..n).
@@ -573,12 +644,17 @@ impl LazySweepScheduler {
             let effective_recompute_toks = blend_r * (suffix_blended[i] as f64)
                 + (suffix_unblended[i] as f64)
                 + (bleed_i as f64);
-            let buy_i = write_minus_cache * recurrent_replay_mult * effective_recompute_toks;
+            let buy_i = compute_buy(prefix_live[i], effective_recompute_toks);
             // Exact post-sweep residual rent: cache rent on unswept prefix_dead[i], PLUS residual
             // attention-rot rent! Under v0.0.9 deep-cut mode, use the exact quartic post-sweep
             // barrier `Phi(post_sweep_toks) - Phi(live_after_full)` so tail micro-sweeps that leave
             // 20K–40K dead prefix unswept incur their true quartic dilution penalty!
             let post_sweep_toks = current_tokens.saturating_sub(reclaimed_from_i);
+            let residual_dead_cache_rent = if ssd_tier_active {
+                (tiered_cached_cost(post_sweep_toks) - tiered_cached_cost(live_after_full)).max(0.0)
+            } else {
+                c_cache * (prefix_dead[i] as f64)
+            };
             let residual_turn_rent = if enable_deep_cut_v9 {
                 let res_phi = (phi_quartic(post_sweep_toks) - phi_quartic(live_after_full)).max(0.0);
                 // Penalize shallow micro-sweeps that still leave prompt above L_eff despite reclaimable prefix!
@@ -597,7 +673,7 @@ impl LazySweepScheduler {
                     * post_stale_ratio
                     * clash_util
                     * clash_mult;
-                c_cache * (prefix_dead[i] as f64)
+                residual_dead_cache_rent
                     + rot_economic_weight * res_phi
                     + super_eff_pen
                     + res_clash
@@ -610,7 +686,7 @@ impl LazySweepScheduler {
                     } else {
                         0.0
                     };
-                c_cache * (prefix_dead[i] as f64)
+                residual_dead_cache_rent
                     + rot_economic_weight * excess_rot * residual_rot_frac
             };
             let residual_rent_i = h_hat * residual_turn_rent;
@@ -641,6 +717,8 @@ impl LazySweepScheduler {
                 chunk_bleed_tokens: best_bleed,
                 reason: if pricing.supports_cache_blend && enable_chunk_alignment {
                     SweepReason::CacheBlendBreakEven
+                } else if ssd_tier_active && current_tokens > hbm_pool {
+                    SweepReason::MFlashKvTierBreakEven
                 } else {
                     SweepReason::LazySweepBreakEven
                 },

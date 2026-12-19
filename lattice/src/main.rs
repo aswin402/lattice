@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 24-workload x 16-strategy benchmark arena (LATTICE v0.0.10 vs v0.0.9..v0.0.1 vs 7 baselines)
+    /// Run full 26-workload x 17-strategy benchmark arena (LATTICE v0.0.11 vs v0.0.10..v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -50,9 +50,12 @@ enum Command {
         /// Optional persistent state directory (Merkle store + DAG WAL + SQLite FTS5)
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Target model pricing & context-window preset (anthropic-200k, openai-128k, deepseek-128k, local-32k, lmcache-prefix, lmcache-blend, portal-128k)
+        /// Target model pricing & context-window preset (anthropic-200k, openai-200k, deepseek-v4.1-flash, minimax-m4, mflashkv-1m, glm-5.4, qwen-hybrid, local-32k, portal-128k)
         #[arg(long, default_value = "anthropic-200k")]
         model: String,
+        /// Maximum non-default tenant namespaces kept hot in PureLRU RAM pool before transparent disk spill
+        #[arg(long, default_value_t = 256)]
+        max_namespaces: usize,
     },
     /// Run drop-in local HTTP/1.1 reverse proxy for Anthropic (/v1/messages) and OpenAI/DeepSeek (/v1/chat/completions, /v1/responses)
     Proxy {
@@ -65,7 +68,7 @@ enum Command {
         /// Optional persistent state directory for lossless Merkle recovery across restarts
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Target model pricing & context-window preset (anthropic-200k, openai-128k, deepseek-128k, local-32k, lmcache-prefix, lmcache-blend, portal-128k)
+        /// Target model pricing & context-window preset (anthropic-200k, openai-200k, deepseek-v4.1-flash, minimax-m4, mflashkv-1m, glm-5.4, qwen-hybrid, local-32k, portal-128k)
         #[arg(long, default_value = "anthropic-200k")]
         model: String,
         /// Inject proxy-derived HMAC-SHA256 `cache_salt` and `kv_transfer_params` for vLLM/LMCache/SGLang upstreams (CVE-2025-46570)
@@ -77,6 +80,9 @@ enum Command {
         /// Optional `lmcache.v1.api_server` HTTP base URL for fail-open `/evict` broadcasts on `/lattice/forget`
         #[arg(long)]
         lmcache_controller: Option<String>,
+        /// Maximum non-default tenant namespaces kept hot in PureLRU RAM pool before transparent disk spill
+        #[arg(long, default_value_t = 256)]
+        max_namespaces: usize,
     },
     /// Evaluate LATTICE against a recorded OpenAI/Anthropic/SWE-bench JSONL conversation trace (or built-in sample)
     Eval {
@@ -128,12 +134,17 @@ fn main() -> Result<()> {
         Command::DemoTools => {
             run_tools_demo()?;
         }
-        Command::Mcp { state_dir, model } => {
+        Command::Mcp {
+            state_dir,
+            model,
+            max_namespaces,
+        } => {
             let spec = parse_model_preset(&model);
             let mut server = match state_dir {
                 Some(dir) => McpServer::open_persistent(dir, spec)?,
                 None => McpServer::in_memory(spec)?,
-            };
+            }
+            .with_max_namespaces(max_namespaces);
             server.run_stdio()?;
         }
         Command::Proxy {
@@ -144,6 +155,7 @@ fn main() -> Result<()> {
             inject_cache_salt,
             cache_salt_secret,
             lmcache_controller,
+            max_namespaces,
         } => {
             let spec = parse_model_preset(&model);
             let proxy = LatticeProxy::bind(ProxyConfig {
@@ -154,6 +166,7 @@ fn main() -> Result<()> {
                 inject_cache_salt,
                 cache_salt_secret,
                 lmcache_controller_url: lmcache_controller,
+                max_namespaces,
             })?;
             eprintln!(
                 "LATTICE proxy v{} listening on http://{} -> {}",
@@ -217,6 +230,7 @@ fn parse_model_preset(name: &str) -> ModelSpec {
             ModelSpec::deepseek_v41_flash()
         }
         "minimax" | "minimax-m4" => ModelSpec::minimax_m4(),
+        "mflashkv" | "mflashkv-1m" | "minimax-m4-mflashkv" => ModelSpec::mflashkv_1m(),
         "minimax-m3" => ModelSpec::minimax_m3(),
         "minimax-m3.1-flash" | "minimax-m31-flash" => ModelSpec::minimax_m31_flash(),
         "glm" | "glm-5" | "glm-5-200k" => ModelSpec::glm_5_200k(),

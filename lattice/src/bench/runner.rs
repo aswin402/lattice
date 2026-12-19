@@ -55,15 +55,10 @@ pub fn run_lattice_on_workload(
             crashes += 1;
         }
 
-        // Compute exact wire-level billing from actual shared prefix ratio.
+        // Compute exact wire-level billing from actual shared prefix ratio (symmetric across all 5 regimes).
         let shared_toks = ((active_tokens as f64) * prompt.simulated_kv_hit_ratio).round() as usize;
         let uncached_toks = active_tokens.saturating_sub(shared_toks);
-        let turn_cost = if model.pricing.supports_prefix_cache {
-            (shared_toks as f64) * model.pricing.c_cache()
-                + (uncached_toks as f64) * model.pricing.c_write()
-        } else {
-            (active_tokens as f64) * model.pricing.c_prefill()
-        };
+        let turn_cost = model.pricing.turn_input_cost(shared_toks, uncached_toks);
 
         // Feed authoritative simulated API usage back into Layer 7 calibrator.
         // Partition uncached tokens cleanly (matching Anthropic/OpenAI billing: never double-count
@@ -224,7 +219,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 24-workload x 16-strategy benchmark arena (LATTICE v0.0.10 vs v0.0.9..v0.0.1 vs 7 baselines).
+/// Runs the complete 26-workload x 17-strategy benchmark arena (LATTICE v0.0.11 vs v0.0.10..v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -274,6 +269,11 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
         )?);
         all_results.push(run_lattice_on_workload(
             "LATTICE(v0.0.10)",
+            AblationConfig::v0_0_10_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.11)",
             AblationConfig::default(),
             wl,
         )?);
@@ -281,11 +281,12 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     Ok(all_results)
 }
 
-/// Runs controlled scientific ablations removing each mathematical layer one at a time (50 variants).
+/// Runs controlled scientific ablations removing each mathematical layer one at a time (54 variants).
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.10", AblationConfig::default()),
+        ("LATTICE:v0.0.11", AblationConfig::default()),
+        ("LATTICE:v0.0.10", AblationConfig::v0_0_10_reference()),
         ("LATTICE:v0.0.9", AblationConfig::v0_0_9_reference()),
         ("LATTICE:v0.0.8", AblationConfig::v0_0_8_reference()),
         ("LATTICE:v0.0.7", AblationConfig::v0_0_7_reference()),
@@ -294,6 +295,27 @@ pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
         ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
+        (
+            "Ablate:-WarmupLookahead",
+            AblationConfig {
+                enable_prefill_warmup_and_lookahead: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-MFlashKvTier",
+            AblationConfig {
+                enable_mflashkv_two_tier_sweep: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-PureLruPack",
+            AblationConfig {
+                enable_pure_lru_pool_and_packfile: false,
+                ..Default::default()
+            },
+        ),
         (
             "Ablate:-EngramPhrase",
             AblationConfig {
@@ -671,11 +693,11 @@ pub fn format_results_table(results: &[StrategyMetrics]) -> String {
 
     // Paired Exact Two-Sided McNemar Significance Summary (BasinKV scientific benchmark hygiene)
     let pairs_to_check = [
-        ("LATTICE(v0.0.10)", "B6:HeadroomCrush"),
-        ("LATTICE(v0.0.10)", "B3:ObsMask(M=10)"),
-        ("LATTICE(v0.0.10)", "LATTICE(v0.0.9)"),
-        ("LATTICE(v0.0.10)", "LATTICE(v0.0.8)"),
-        ("LATTICE:v0.0.10", "LATTICE:v0.0.9"),
+        ("LATTICE(v0.0.11)", "B6:HeadroomCrush"),
+        ("LATTICE(v0.0.11)", "B3:ObsMask(M=10)"),
+        ("LATTICE(v0.0.11)", "LATTICE(v0.0.10)"),
+        ("LATTICE(v0.0.11)", "LATTICE(v0.0.9)"),
+        ("LATTICE:v0.0.11", "LATTICE:v0.0.10"),
     ];
     let mut mcnemar_lines = Vec::new();
     for (a_name, b_name) in pairs_to_check {

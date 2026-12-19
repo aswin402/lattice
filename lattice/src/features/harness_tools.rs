@@ -176,6 +176,9 @@ pub enum HarnessToolCall {
     /// v0.0.10: Inspects 3-tier loop/marathon-thinking guard state, `Agent-R` clean rewind ancestor,
     /// deterministic Host Backstops (pending/completed asks, plan, live subagents), and `clear_thinking` break-even.
     InspectLoopAndBackstops,
+    /// v0.0.11 (MiniMax MFlashKV + MSA2 + PureLRU): Inspects prefill/phase warmup seeds, 2-step Markov
+    /// lookahead prefetch & eviction-shield telemetry, 2-tier HBM+SSD state, and 4 KiB packfile stats.
+    InspectStorageAndPrefetch,
 }
 
 /// Typed tool execution results returned to the agent harness.
@@ -211,6 +214,7 @@ pub enum HarnessToolOutput {
     SubagentSplit(crate::features::subagents::SubagentSplitDecision),
     MarkovReset(MarkovResetReport),
     LoopAndBackstops(LoopAndBackstopsReport),
+    StorageAndPrefetch(StorageAndPrefetchReport),
     Ack(String),
 }
 
@@ -388,6 +392,28 @@ pub struct LoopAndBackstopsReport {
     pub heavy_path_order_len: usize,
 }
 
+/// v0.0.11 consolidated telemetry for MiniMax MFlashKV / MSA2 / PureLRU prefetch, warmup,
+/// 2-tier HBM+SSD economics, and 4 KiB page-aligned cold packfile storage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageAndPrefetchReport {
+    pub warmup_seeds_total: u64,
+    pub lookahead_edges: usize,
+    pub lookahead_observations: u64,
+    pub lookahead_shields: u64,
+    pub lookahead_prefetches: u64,
+    pub lookahead_hits: u64,
+    pub lookahead_hit_rate: f64,
+    pub supports_ssd_kv_tier: bool,
+    pub hbm_hot_pool_tokens: usize,
+    pub active_hbm_tokens_est: usize,
+    pub active_ssd_tokens_est: usize,
+    pub cache_block_tokens: usize,
+    pub packfile_enabled: bool,
+    pub packfile_pages_written: u64,
+    pub packfile_live_objects: usize,
+    pub merkle_objects_total: usize,
+}
+
 /// Live human- and machine-readable snapshot of all mathematical controller variables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextStateSnapshot {
@@ -475,4 +501,12 @@ pub struct ContextStateSnapshot {
     pub pending_user_asks_count: usize,
     #[serde(default)]
     pub tito_frozen_turns: usize,
+    #[serde(default)]
+    pub warmup_seeds: u64,
+    #[serde(default)]
+    pub lookahead_prefetches: u64,
+    #[serde(default)]
+    pub lookahead_hits: u64,
+    #[serde(default)]
+    pub packfile_pages_written: u64,
 }

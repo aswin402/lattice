@@ -27,6 +27,83 @@ pub struct TurnTelemetry {
     pub calibrated_bytes_per_token: f64,
 }
 
+/// v0.0.9 Dynamically-Tuned Adaptive Conformal Inference (`DtACI`, Gibbs & Candès 2024;
+/// OnlineSCI 2025): maintains a bank of 4 candidate step sizes `gamma_k` aggregated via Hedge
+/// pinball-loss weights to guarantee distribution-free recall calibration `err_bar -> alpha_target`
+/// under arbitrary non-stationary agent fault regimes (zero hardcoded step size!).
+#[derive(Debug, Clone)]
+pub struct DtAciCalibrator {
+    target_alpha: f64,
+    gammas: [f64; 4],
+    alpha_experts: [f64; 4],
+    expert_weights: [f64; 4],
+    steps: u64,
+}
+
+impl Default for DtAciCalibrator {
+    fn default() -> Self {
+        Self::new(0.02)
+    }
+}
+
+impl DtAciCalibrator {
+    pub fn new(target_alpha: f64) -> Self {
+        let a = target_alpha.clamp(0.005, 0.25);
+        Self {
+            target_alpha: a,
+            gammas: [0.02, 0.05, 0.12, 0.25],
+            alpha_experts: [a; 4],
+            expert_weights: [0.25; 4],
+            steps: 0,
+        }
+    }
+
+    /// Current Hedge-aggregated adaptive miscoverage level `alpha_t in [0.002, 0.35]`.
+    pub fn alpha_t(&self) -> f64 {
+        let w_sum: f64 = self.expert_weights.iter().sum::<f64>().max(1e-9);
+        self.alpha_experts
+            .iter()
+            .zip(self.expert_weights.iter())
+            .map(|(&a, &w)| a * (w / w_sum))
+            .sum::<f64>()
+            .clamp(0.002, 0.35)
+    }
+
+    /// Conformal shadow-price scale factor: drops `< 1.0` (admitting more context) when empirical
+    /// fault rate exceeds `target_alpha`, and tightens gently `> 1.0` when long fault-free streaks
+    /// confirm surplus safety margin!
+    pub fn shadow_price_factor(&self) -> f64 {
+        let a_t = self.alpha_t();
+        (a_t / self.target_alpha).clamp(0.60, 1.25)
+    }
+
+    /// Updates all candidate step-size experts from deterministic observed `fault_occurred` indicator.
+    pub fn update(&mut self, fault_occurred: bool) {
+        self.steps += 1;
+        let err = if fault_occurred { 1.0 } else { 0.0 };
+        let eta = (0.35 / (self.steps as f64).sqrt()).clamp(0.02, 0.35);
+        // Pinball loss on each expert's predicted coverage threshold `1 - alpha_k`
+        for i in 0..4 {
+            let a_k = self.alpha_experts[i];
+            let target_err = 1.0 - a_k;
+            let diff = err - (1.0 - target_err);
+            let pinball = if diff >= 0.0 {
+                (1.0 - self.target_alpha) * diff
+            } else {
+                self.target_alpha * (-diff)
+            };
+            self.expert_weights[i] *= (-eta * pinball).exp();
+            // ACI recursion: alpha_{t+1} = alpha_t + gamma_k * (target_alpha - err_t)
+            self.alpha_experts[i] =
+                (a_k + self.gammas[i] * (self.target_alpha - err)).clamp(0.002, 0.35);
+        }
+        let sum: f64 = self.expert_weights.iter().sum::<f64>().max(1e-9);
+        for w in &mut self.expert_weights {
+            *w = (0.96 * (*w / sum) + 0.01).max(0.01);
+        }
+    }
+}
+
 /// Layer 7: Closed-Loop Zero-LLM Online Control Engine.
 ///
 /// Unifies:
@@ -62,6 +139,8 @@ pub struct OnlineController {
     /// radius weights `(z_struct, z_lex)` so noisy lexical prose never masks sharp symbol/resource needles!
     ucb_struct_z: f64,
     ucb_lex_z: f64,
+    /// v0.0.9 Dynamically-Tuned Adaptive Conformal Inference calibrator (fault-rate guaranteed recall!).
+    dtaci: DtAciCalibrator,
 }
 
 impl OnlineController {
@@ -81,7 +160,19 @@ impl OnlineController {
             ucb_spread_z: 1.0,
             ucb_struct_z: 0.35,
             ucb_lex_z: 0.12,
+            dtaci: DtAciCalibrator::default(),
         }
+    }
+
+    /// Synchronizes initial EXP3 signal weights with `SignalWeights::default()` (`v0.0.9` prior fix).
+    pub fn align_v9_signal_prior(&mut self) {
+        let d = SignalWeights::default();
+        self.exp3_weights = [d.ppr, d.bm25, d.ncd, d.cache_prior, d.pdg_causal];
+    }
+
+    /// Returns the live DtACI adaptive conformal miscoverage level `alpha_t`.
+    pub fn dtaci_alpha(&self) -> f64 {
+        self.dtaci.alpha_t()
     }
 
     pub fn ucb_spread_z(&self) -> f64 {
@@ -292,19 +383,73 @@ impl OnlineController {
         last_signal_ranks: &HashMap<NodeId, [f64; 5]>,
         enable_online_control: bool,
     ) -> TurnTelemetry {
+        self.update_turn_v9(
+            turn_index,
+            active_tokens,
+            active_tokens,
+            ssa_page_faults,
+            faulted_nodes,
+            external_refreshes,
+            missing_context_errors,
+            rot_loop_detected,
+            kv_cache_hit_ratio,
+            last_signal_ranks,
+            enable_online_control,
+            false,
+            false,
+        )
+    }
+
+    /// v0.0.9 Closed-Loop Control Update with Physical-Prefix Bloat Feedback (`enable_physical_feedback`)
+    /// and Dynamically-Tuned Adaptive Conformal Inference (`enable_dtaci`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_turn_v9(
+        &mut self,
+        turn_index: u64,
+        active_tokens: usize,
+        physical_tokens: usize,
+        ssa_page_faults: usize,
+        faulted_nodes: &[(NodeId, usize)],
+        external_refreshes: usize,
+        missing_context_errors: usize,
+        rot_loop_detected: bool,
+        kv_cache_hit_ratio: f64,
+        last_signal_ranks: &HashMap<NodeId, [f64; 5]>,
+        enable_online_control: bool,
+        enable_physical_feedback: bool,
+        enable_dtaci: bool,
+    ) -> TurnTelemetry {
         self.step += 1;
         let utilization_eff = active_tokens as f64 / self.effective_window.max(1) as f64;
         // Measure controller pressure against the AIMD-regulated soft_envelope so Mirror Descent
         // does not fight AIMD when verified page faults prove the working set exceeds initial L_eff!
         let utilization_ctrl = active_tokens as f64 / self.soft_envelope.max(1) as f64;
+        let utilization_phys = physical_tokens as f64 / self.soft_envelope.max(1) as f64;
 
         if enable_online_control {
+            if enable_dtaci {
+                self.dtaci
+                    .update(ssa_page_faults > 0 || missing_context_errors > 0);
+            }
             // 1. Primal-Dual Online Mirror Descent on lambda_t (eta_t = 1 / sqrt(t)).
             let eta_t = 0.35 / (self.step as f64).sqrt();
+            // When physical unswept prefix grows far past soft_envelope (e.g. W14 DeepSeek 10:1),
+            // feed gentle bounded physical rot pressure into Mirror Descent so lambda_t rises cleanly.
+            let phys_bloat_rot = if enable_physical_feedback {
+                (utilization_phys - 1.15).max(0.0) * 0.45
+            } else {
+                0.0
+            };
             let psi_rot = (utilization_ctrl - 0.88).max(0.0) * 1.35
+                + phys_bloat_rot
                 + if rot_loop_detected { 0.85 } else { 0.0 };
             let psi_fault = (ssa_page_faults as f64) * 0.90 + (missing_context_errors as f64) * 0.65;
-            let exponent = (eta_t * (psi_rot - psi_fault)).clamp(-0.6, 0.6);
+            let dtaci_bias = if enable_dtaci {
+                (self.dtaci.shadow_price_factor() - 1.0) * 0.35
+            } else {
+                0.0
+            };
+            let exponent = (eta_t * (psi_rot - psi_fault + dtaci_bias)).clamp(-0.6, 0.6);
             self.lambda = (self.lambda * exponent.exp()).clamp(0.04, 6.0);
 
             // 2. TCP-style AIMD Soft Envelope Contraction / Gentle Mean Reversion.

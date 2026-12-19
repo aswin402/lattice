@@ -1,6 +1,5 @@
-use regex::Regex;
+use crate::transform::lexer::{extract_file_paths_zero_regex, extract_symbol_spans};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
 
 /// Extracted symbol definition or reference inside a source file or tool output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,86 +14,38 @@ pub trait SymbolExtractor: Send + Sync {
     fn extract(&self, text: &str) -> ExtractedSymbols;
 }
 
-/// Layer 3a: Fast, zero-dependency universal multi-language symbol & reference extractor.
-/// Supports Rust, Python, TypeScript/JavaScript, Go, C/C++, Java, and stack-trace paths.
+/// Layer 3a: Zero-regex, zero-dependency universal polyglot symbol & reference extractor.
+/// Powered by our single-pass Lexical FSM (`transform/lexer.rs`): handles Rust (incl. lifetimes,
+/// raw strings, `impl Trait for Type`), Go (incl. method receivers), TS/JS (incl. arrow functions),
+/// Python, Ruby, C/C++, Java, C#, and nested + root workspace paths with ZERO regexes!
 #[derive(Debug, Default, Clone)]
 pub struct UniversalSymbolExtractor;
-
-fn def_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(?:unsafe\s+)?(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:fn|struct|enum|trait|impl|mod|module|type|const|static|def|class|interface|func|function)\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]{2,})",
-        )
-        .ok()
-    })
-    .as_ref()
-}
-
-fn py_from_import_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([A-Za-z0-9_,\s]+)").ok()
-    })
-    .as_ref()
-}
-
-fn path_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|py|rb|ts|tsx|js|jsx|go|c|cc|cpp|h|hpp|java|kt|swift|cs|sh|proto|graphql|toml|json|yaml|yml|md|sql)").ok()
-    })
-    .as_ref()
-}
 
 impl SymbolExtractor for UniversalSymbolExtractor {
     fn extract(&self, text: &str) -> ExtractedSymbols {
         let mut definitions = Vec::new();
         let mut def_names = HashSet::new();
         let mut references = BTreeSet::new();
-        let mut file_paths = BTreeSet::new();
 
-        // Single-pass multiline regex with incremental newline counter (skips non-matching log lines via SIMD!).
-        if let Some(re) = def_regex() {
-            let bytes = text.as_bytes();
-            let mut last_byte = 0usize;
-            let mut line_num = 1usize;
-            for cap in re.captures_iter(text) {
-                if let Some(m) = cap.get(1) {
-                    let start = m.start();
-                    if start > last_byte {
-                        line_num += bytes[last_byte..start]
-                            .iter()
-                            .filter(|&&b| b == b'\n')
-                            .count();
-                        last_byte = start;
-                    }
-                    let name = m.as_str();
-                    if !is_keyword(name) {
-                        def_names.insert(name.to_string());
-                        definitions.push((name.to_string(), line_num));
-                    }
-                }
+        // 1. Single-pass Lexical FSM symbol definitions (zero regexes, comment/string/lifetime safe!).
+        for sp in extract_symbol_spans(text) {
+            if sp.name.len() >= 2 && !is_keyword(&sp.name) {
+                def_names.insert(sp.name.clone());
+                definitions.push((sp.name, sp.start_line));
             }
         }
 
-        if let Some(re) = path_regex() {
-            for m in re.find_iter(text) {
-                file_paths.insert(m.as_str().to_string());
-            }
-        }
+        // 2. Zero-regex path extractor (nested paths with ANY valid extension + canonical root files).
+        let file_paths = extract_file_paths_zero_regex(text);
 
-        // Capture Python `from pkg.mod import SymA, SymB` as explicit cross-file references (fast guard!).
-        if text.contains("import ") {
-            if let Some(re) = py_from_import_regex() {
-                for cap in re.captures_iter(text) {
-                    if let Some(imported) = cap.get(2) {
-                        for part in imported.as_str().split(',') {
-                            let name = part
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .trim();
+        // 3. Zero-regex cross-file import reference scanner (Python/JS/TS/Rust/Go/Ruby).
+        if text.contains("import") || text.contains("use ") {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("from ") {
+                    if let Some((_, imported)) = rest.split_once(" import ") {
+                        for part in imported.trim_matches(|c| c == '(' || c == ')').split(',') {
+                            let name = part.split_whitespace().next().unwrap_or("").trim();
                             if name.len() >= 3 && !def_names.contains(name) && !is_keyword(name) {
                                 references.insert(name.to_string());
                             }
@@ -104,8 +55,7 @@ impl SymbolExtractor for UniversalSymbolExtractor {
             }
         }
 
-        // Direct ASCII byte-scanner for high-signal identifiers (CamelCase or snake_case, len >= 4),
-        // replacing regex DFA overhead (~20x faster, 100% equivalent!).
+        // 4. Direct ASCII byte-scanner for high-signal identifiers (CamelCase or snake_case, len >= 4).
         let bytes = text.as_bytes();
         let n = bytes.len();
         let mut i = 0usize;

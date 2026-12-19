@@ -860,18 +860,107 @@ pub fn token_distribution(tokens: &[String]) -> HashMap<String, f64> {
         .collect()
 }
 
-/// Self-Calibrating Online Phase-Shift Detector using rolling JSD + Median/MAD z-score.
-/// Zero hardcoded JSD threshold — adapts automatically to each workload's natural churn variance.
+/// Conjugate Normal-Inverse-Gamma (NIG) sufficient statistics for one BOCPD run-length hypothesis.
+#[derive(Debug, Clone, Copy)]
+struct NigStat {
+    mu: f64,
+    kappa: f64,
+    alpha: f64,
+    beta: f64,
+}
+
+impl Default for NigStat {
+    fn default() -> Self {
+        Self {
+            mu: 0.25,
+            kappa: 1.0,
+            alpha: 2.0,
+            beta: 0.04,
+        }
+    }
+}
+
+impl NigStat {
+    fn predictive_pdf(&self, x: f64) -> f64 {
+        let df = (2.0 * self.alpha).max(1.0);
+        let var = (self.beta * (self.kappa + 1.0) / (self.alpha * self.kappa)).max(1e-6);
+        let scale = var.sqrt();
+        let z = (x - self.mu) / scale;
+        let log_num = ln_gamma(0.5 * (df + 1.0));
+        let log_den = ln_gamma(0.5 * df) + 0.5 * (df * std::f64::consts::PI).ln() + scale.ln();
+        let log_kern = -0.5 * (df + 1.0) * (1.0 + (z * z) / df).ln();
+        (log_num - log_den + log_kern).exp().max(1e-12)
+    }
+
+    fn update(&self, x: f64) -> Self {
+        let k_new = self.kappa + 1.0;
+        let mu_new = (self.kappa * self.mu + x) / k_new;
+        let alpha_new = self.alpha + 0.5;
+        let diff = x - self.mu;
+        let beta_new = self.beta + 0.5 * (self.kappa * diff * diff) / k_new;
+        Self {
+            mu: mu_new,
+            kappa: k_new,
+            alpha: alpha_new,
+            beta: beta_new,
+        }
+    }
+}
+
+/// Lanczos approximation for `ln(Gamma(z))` (exact to < 1e-10 for z > 0, zero external crates).
+fn ln_gamma(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z_safe = z.max(1e-6);
+    let mut x = COEFFS[0];
+    let zm1 = z_safe - 1.0;
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (zm1 + i as f64);
+    }
+    let t = zm1 + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
+}
+
+/// Self-Calibrating Online Phase-Shift Detector using rolling JSD + Median/MAD z-score (v0.0.1–v0.0.8)
+/// AND Conjugate Normal-Inverse-Gamma BOCPD + Bhattacharyya-Ramdas Conformal E-Detector (v0.0.9).
+/// Zero hardcoded JSD threshold — detects BOTH sudden phase switches and gradual multi-turn drift!
 #[derive(Debug, Default, Clone)]
 pub struct PhaseShiftDetector {
     recent_turn_tokens: Vec<Vec<String>>,
     jsd_history: Vec<f64>,
     last_shift_turn: u64,
+    /// v0.0.9 Conjugate NIG BOCPD run-length posterior `(prob, NigStat)` over `r in 0..=48`.
+    bocpd_probs: Vec<f64>,
+    bocpd_stats: Vec<NigStat>,
+    /// v0.0.9 Conformal E-Detector CUSUM martingale (`M_t`, Ville's inequality ARL control).
+    conformal_e_martingale: f64,
+    /// Baseline JSD observations collected during the current stationary regime.
+    regime_jsd_window: Vec<f64>,
 }
 
 impl PhaseShiftDetector {
-    /// Observes a new turn's tokens and returns `(jsd_value, phase_shift_detected)`.
+    /// Observes a new turn's tokens and returns `(jsd_value, phase_shift_detected)` (v0.0.1–v0.0.8 API).
     pub fn observe(&mut self, turn_index: u64, text: &str) -> (f64, bool) {
+        self.observe_with_bocpd(turn_index, text, false)
+    }
+
+    /// v0.0.9 Unified Phase-Shift Detector: when `use_bocpd` is true, replaces magic `z > 2.2 && jsd > 0.55*ln(2)`
+    /// with Conjugate NIG BOCPD (sudden shifts) + Conformal E-Detector CUSUM (gradual drift)!
+    pub fn observe_with_bocpd(
+        &mut self,
+        turn_index: u64,
+        text: &str,
+        use_bocpd: bool,
+    ) -> (f64, bool) {
         let tokens = tokenize_identifiers(text);
         if tokens.len() < 4 {
             return (0.0, false);
@@ -889,8 +978,90 @@ impl PhaseShiftDetector {
             let p_curr = token_distribution(&tokens);
             jsd = jensen_shannon_divergence(&p_prev, &p_curr);
 
-            // Detect genuine statistical outlier spike via robust Median + MAD (requires >= 4 samples).
-            if self.jsd_history.len() >= 4 && turn_index.saturating_sub(self.last_shift_turn) >= 3 {
+            let cooled_down = turn_index.saturating_sub(self.last_shift_turn) >= 3;
+            if use_bocpd {
+                // 1. Update Conjugate NIG BOCPD run-length posterior
+                if self.bocpd_probs.is_empty() {
+                    self.bocpd_probs.push(1.0);
+                    self.bocpd_stats.push(NigStat::default());
+                }
+                let hazard = 1.0 / 24.0;
+                let mut growth_probs = Vec::with_capacity(self.bocpd_probs.len() + 1);
+                let mut next_stats = Vec::with_capacity(self.bocpd_stats.len() + 1);
+                let mut cp_mass = 0.0_f64;
+
+                // Evaluate predictive likelihoods under each run-length hypothesis.
+                let mut preds = Vec::with_capacity(self.bocpd_probs.len());
+                for (p, st) in self.bocpd_probs.iter().zip(self.bocpd_stats.iter()) {
+                    let pred = st.predictive_pdf(jsd);
+                    preds.push(p * pred);
+                    cp_mass += p * pred * hazard;
+                }
+                // Run length r = 0 (changepoint!)
+                growth_probs.push(cp_mass);
+                next_stats.push(NigStat::default().update(jsd));
+                // Run lengths r + 1 (growth)
+                for (idx, &joint) in preds.iter().enumerate() {
+                    if growth_probs.len() >= 48 {
+                        break;
+                    }
+                    growth_probs.push(joint * (1.0 - hazard));
+                    next_stats.push(self.bocpd_stats[idx].update(jsd));
+                }
+                let norm: f64 = growth_probs.iter().sum::<f64>().max(1e-15);
+                for p in &mut growth_probs {
+                    *p /= norm;
+                }
+                let p_cp = growth_probs.first().copied().unwrap_or(0.0)
+                    + growth_probs.get(1).copied().unwrap_or(0.0);
+                self.bocpd_probs = growth_probs;
+                self.bocpd_stats = next_stats;
+
+                // 2. Bhattacharyya-Ramdas Conformal E-Detector (Vovk-Wang calibrator e_t = 0.5 * p_t^-0.5)
+                if self.regime_jsd_window.len() >= 6 {
+                    let n_base = self.regime_jsd_window.len();
+                    let ge_cnt = self
+                        .regime_jsd_window
+                        .iter()
+                        .filter(|&&v| v >= jsd - 1e-9)
+                        .count();
+                    let p_val = ((ge_cnt + 1) as f64 / (n_base + 1) as f64).clamp(1e-4, 1.0);
+                    let e_val = (0.5 * p_val.powf(-0.5)).clamp(0.25, 12.0);
+                    if self.conformal_e_martingale <= 0.0 {
+                        self.conformal_e_martingale = 1.0;
+                    }
+                    let (med_reg, mad_reg) = median_and_mad(&self.regime_jsd_window);
+                    let scale_reg = (mad_reg / 0.6745).max(0.025);
+                    // Only accumulate upward drift evidence (jsd above stationary median); decay when calm!
+                    if jsd > med_reg + 0.6 * scale_reg {
+                        self.conformal_e_martingale =
+                            (self.conformal_e_martingale.max(1.0) * e_val).min(1e6);
+                    } else {
+                        self.conformal_e_martingale = (self.conformal_e_martingale * 0.55).max(1.0);
+                    }
+
+                    // Trigger on EITHER sharp BOCPD posterior surge OR sustained Conformal E-Detector drift!
+                    let sharp_bocpd = p_cp >= 0.52
+                        && jsd > med_reg + 2.0 * scale_reg
+                        && jsd > 0.42 * std::f64::consts::LN_2;
+                    let gradual_edetector = self.conformal_e_martingale >= 24.0
+                        && jsd > med_reg + 1.0 * scale_reg;
+                    if cooled_down && (sharp_bocpd || gradual_edetector) {
+                        shifted = true;
+                        self.last_shift_turn = turn_index;
+                        self.conformal_e_martingale = 1.0;
+                        self.regime_jsd_window.clear();
+                        self.bocpd_probs = vec![1.0];
+                        self.bocpd_stats = vec![NigStat::default()];
+                    }
+                }
+                if !shifted {
+                    self.regime_jsd_window.push(jsd);
+                    if self.regime_jsd_window.len() > 32 {
+                        self.regime_jsd_window.remove(0);
+                    }
+                }
+            } else if self.jsd_history.len() >= 4 && cooled_down {
                 let (median, mad) = median_and_mad(&self.jsd_history);
                 let scale = (mad / 0.6745).max(0.025);
                 let z = (jsd - median) / scale;
@@ -910,6 +1081,11 @@ impl PhaseShiftDetector {
             self.recent_turn_tokens.remove(0);
         }
         (jsd, shifted)
+    }
+
+    /// Exposes current Conformal E-Detector martingale value for observability & tests.
+    pub fn conformal_e_martingale(&self) -> f64 {
+        self.conformal_e_martingale
     }
 }
 

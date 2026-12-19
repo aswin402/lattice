@@ -172,13 +172,85 @@ impl FtsIndex {
         Ok(())
     }
 
-    /// Searches historical trajectory nodes using SQLite FTS5 BM25 ranking.
+    /// Searches historical trajectory nodes using a 3-stage SQLite FTS5 BM25 cascade:
+    /// Stage 1: Exact/Path AND match (preserves `_-:/.` tokenchars for file paths & error codes)
+    /// Stage 2: Prefix match (`"tok"*`) for morphological/identifier stems
+    /// Stage 3: Broad OR fallback (including path-component split terms) deduplicated by `node_id`
     pub fn search_session(&self, raw_query: &str, limit: usize) -> Result<Vec<SessionSearchHit>> {
-        let query = sanitize_fts_query(raw_query);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let terms = extract_fts_terms(raw_query, true);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut stages: Vec<String> = Vec::with_capacity(3);
+        // Stage 1: high-precision implicit AND across exact/path tokens
+        let exact_and = terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        stages.push(exact_and);
+
+        // Stage 2: prefix match (`"tok"*`) when tokens are >= 3 chars
+        let prefix_and = terms
+            .iter()
+            .map(|t| {
+                if t.len() >= 3 && !t.contains('/') && !t.contains(':') {
+                    format!("\"{t}\"*")
+                } else {
+                    format!("\"{t}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if prefix_and != stages[0] {
+            stages.push(prefix_and);
+        }
+
+        // Stage 3: broad OR fallback combining full path tokens + identifier sub-tokens
+        let mut broad_terms = terms.clone();
+        for sub in extract_fts_terms(raw_query, false) {
+            if !broad_terms.contains(&sub) && broad_terms.len() < 16 {
+                broad_terms.push(sub);
+            }
+        }
+        let broad_or = broad_terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if !stages.contains(&broad_or) {
+            stages.push(broad_or);
+        }
+
+        let mut out: Vec<SessionSearchHit> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for stage_query in stages {
+            if out.len() >= limit {
+                break;
+            }
+            let remaining = limit - out.len();
+            let batch = self.run_session_fts_stage(&stage_query, remaining + seen.len())?;
+            for hit in batch {
+                if seen.insert(hit.node_id) {
+                    out.push(hit);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_session_fts_stage(&self, query: &str, limit: usize) -> Result<Vec<SessionSearchHit>> {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT m.node_id, m.turn_index, m.kind, m.artifact_hash,
                     bm25(session_fts, 0.0, 2.0, 1.0) AS score,
                     snippet(session_fts, 2, '[', ']', '...', 18) AS snip
@@ -200,7 +272,7 @@ impl FtsIndex {
                 turn_index: turn as u64,
                 kind,
                 artifact_hash: hash.map(ArtifactHash),
-                bm25_score: -score, // FTS5 bm25() is lower-is-better; invert to higher-is-better
+                bm25_score: -score,
                 snippet,
             })
         })?;
@@ -331,13 +403,34 @@ fn map_catalog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(CatalogEntry, f
     ))
 }
 
-/// Converts arbitrary user/agent queries into safe FTS5 OR-queries without syntax injection.
+fn extract_fts_terms(raw: &str, keep_path_chars: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in raw.split(|c: char| {
+        if keep_path_chars {
+            !c.is_alphanumeric() && !matches!(c, '_' | '-' | ':' | '/' | '.')
+        } else {
+            !c.is_alphanumeric() && c != '_' && c != '-'
+        }
+    }) {
+        let cleaned = piece
+            .trim_matches(|c: char| matches!(c, '.' | ':' | '/'))
+            .replace('"', "");
+        if cleaned.len() >= 2 && !out.contains(&cleaned) {
+            out.push(cleaned);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Converts arbitrary user/agent queries into safe FTS5 OR-queries without syntax injection,
+/// preserving `session_fts` path/symbol tokenchars (`_`, `-`, `:`, `/`, `.`) cleanly.
 pub fn sanitize_fts_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .take(12)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
+    let tokens: Vec<String> = extract_fts_terms(raw, false)
+        .into_iter()
+        .map(|t| format!("\"{t}\""))
         .collect();
     tokens.join(" OR ")
 }

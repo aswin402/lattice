@@ -20,6 +20,8 @@ pub struct FailedAttemptRecord {
 pub struct TailArtifactManifest {
     pub active_constraints: Vec<String>,
     pub loaded_rules: BTreeSet<String>,
+    #[serde(default)]
+    pub loaded_rule_instructions: BTreeMap<String, String>,
     pub read_files: BTreeMap<String, SsaVersion>,
     pub modified_files: BTreeMap<String, SsaVersion>,
     pub unresolved_errors: Vec<FailedAttemptRecord>,
@@ -51,8 +53,15 @@ impl TailArtifactManifest {
             ));
         }
         if !self.loaded_rules.is_empty() {
-            let rules: Vec<&str> = self.loaded_rules.iter().map(String::as_str).collect();
-            lines.push(format!("ActiveRules: {}", rules.join(", ")));
+            let rules: Vec<String> = self
+                .loaded_rules
+                .iter()
+                .map(|id| match self.loaded_rule_instructions.get(id) {
+                    Some(instr) if !instr.trim().is_empty() => format!("{id}: {}", instr.trim()),
+                    _ => id.clone(),
+                })
+                .collect();
+            lines.push(format!("ActiveRules: {}", rules.join(" ; ")));
         }
         if !self.modified_files.is_empty() {
             let mods: Vec<String> = self
@@ -147,6 +156,7 @@ pub struct PinLease {
 pub struct InvariantGuard {
     manual_pins: HashMap<NodeId, PinLease>,
     loaded_rules: BTreeSet<String>,
+    loaded_rule_instructions: BTreeMap<String, String>,
     in_flight_tools: HashSet<NodeId>,
 }
 
@@ -204,8 +214,31 @@ impl InvariantGuard {
         self.manual_pins.get(&id).copied()
     }
 
+    pub fn all_pin_leases(&self) -> Vec<(NodeId, PinLease)> {
+        let mut out: Vec<(NodeId, PinLease)> = self
+            .manual_pins
+            .iter()
+            .map(|(&id, &lease)| (id, lease))
+            .collect();
+        out.sort_by_key(|(id, _)| id.0);
+        out
+    }
+
     pub fn mark_rule_loaded(&mut self, rule_id: impl Into<String>) {
         self.loaded_rules.insert(rule_id.into());
+    }
+
+    pub fn mark_rule_loaded_with_instruction(
+        &mut self,
+        rule_id: impl Into<String>,
+        instruction: impl Into<String>,
+    ) {
+        let id = rule_id.into();
+        let instr = instruction.into();
+        self.loaded_rules.insert(id.clone());
+        if !instr.trim().is_empty() {
+            self.loaded_rule_instructions.insert(id, instr);
+        }
     }
 
     pub fn is_rule_loaded(&self, rule_id: &str) -> bool {
@@ -227,6 +260,20 @@ impl InvariantGuard {
         &self,
         ordered_nodes: &[&DagNode],
         ssa: &SsaTracker,
+    ) -> HashSet<NodeId> {
+        self.compute_pinned_set_scoped(ordered_nodes, ssa, 0)
+    }
+
+    /// Phase-scoped non-evictable floor S_pin(t) (`v0.0.9`):
+    /// Live uncommitted `Write` spans stay hard-pinned strictly within the active task phase
+    /// (`node.turn_index >= phase_boundary_turn`), preventing old-phase writes from leaking
+    /// permanently into `S_pin` across phase shifts or `/model` switches (while preserving 100%
+    /// of them in `TailArtifactManifest::modified_files` and as scored Goldilocks candidates!).
+    pub fn compute_pinned_set_scoped(
+        &self,
+        ordered_nodes: &[&DagNode],
+        ssa: &SsaTracker,
+        phase_boundary_turn: u64,
     ) -> HashSet<NodeId> {
         let mut pinned = HashSet::new();
         let unresolved = ssa.unresolved_error_nodes();
@@ -257,9 +304,11 @@ impl InvariantGuard {
             let is_latest_user = latest_user_id == Some(node.id);
             let is_latest_node = latest_node_id == Some(node.id);
 
-            // Uncommitted session write nodes stay pinned ONLY while they remain the latest live version (not killed!).
-            let is_live_write = matches!(&node.kind, NodeKind::ToolSpan(ts) if !ssa.is_killed(node.id)
-                && ts.effects.iter().any(|e| matches!(e, crate::types::ToolEffect::Write { .. })));
+            // Uncommitted session write nodes stay pinned ONLY while they remain the latest live version
+            // AND belong to the active task phase (`turn_index >= phase_boundary_turn`).
+            let is_live_write = node.turn_index >= phase_boundary_turn
+                && matches!(&node.kind, NodeKind::ToolSpan(ts) if !ssa.is_killed(node.id)
+                    && ts.effects.iter().any(|e| matches!(e, crate::types::ToolEffect::Write { .. })));
 
             if is_system
                 || is_pinned_constraint
@@ -284,6 +333,7 @@ impl InvariantGuard {
     ) -> TailArtifactManifest {
         let mut manifest = TailArtifactManifest {
             loaded_rules: self.loaded_rules.clone(),
+            loaded_rule_instructions: self.loaded_rule_instructions.clone(),
             read_files: ssa.read_resources(),
             modified_files: ssa.modified_resources(),
             resolved_lessons: ssa.resolved_lessons().to_vec(),

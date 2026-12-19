@@ -358,16 +358,97 @@ fn handle_connection(
         return write_json_response(&mut client, "200 OK", &body);
     }
 
+    if req.method == "GET" && effective_path == "/lattice/attribution" {
+        let report_opt = state.lock().ok().and_then(|mut st| {
+            let bucket = st.bucket_mut(&namespace).ok()?;
+            match bucket
+                .engine
+                .execute_tool(crate::features::HarnessToolCall::ExplainTokenAttribution)
+                .ok()?
+            {
+                crate::features::HarnessToolOutput::TokenAttribution(rep) => Some(rep),
+                _ => None,
+            }
+        });
+        return match report_opt {
+            Some(rep) => {
+                let body = serde_json::to_string_pretty(&rep)?;
+                write_json_response(&mut client, "200 OK", &body)
+            }
+            None => write_json_response(
+                &mut client,
+                "500 Internal Server Error",
+                &json!({"error": "failed to compute token attribution"}).to_string(),
+            ),
+        };
+    }
+
+    if req.method == "POST" && effective_path == "/lattice/compact" {
+        let payload: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+        let focus_query = payload
+            .get("focus_query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let preserve_nodes: std::collections::BTreeSet<crate::types::NodeId> = payload
+            .get("preserve_nodes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_u64)
+                    .map(crate::types::NodeId)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let report_opt = state.lock().ok().and_then(|mut st| {
+            let bucket = st.bucket_mut(&namespace).ok()?;
+            match bucket
+                .engine
+                .execute_tool(crate::features::HarnessToolCall::CompactWithFocus {
+                    focus_query,
+                    preserve_nodes,
+                })
+                .ok()?
+            {
+                crate::features::HarnessToolOutput::FocusedCompaction(rep) => Some(rep),
+                _ => None,
+            }
+        });
+        return match report_opt {
+            Some(rep) => {
+                let body = serde_json::to_string_pretty(&rep)?;
+                write_json_response(&mut client, "200 OK", &body)
+            }
+            None => write_json_response(
+                &mut client,
+                "500 Internal Server Error",
+                &json!({"error": "focused compaction failed"}).to_string(),
+            ),
+        };
+    }
+
     if req.method == "GET" && effective_path.starts_with("/lattice/artifact/") {
-        let hash_str = effective_path.trim_start_matches("/lattice/artifact/");
+        let raw_tail = effective_path.trim_start_matches("/lattice/artifact/");
+        let (hash_str, query_str) = raw_tail.split_once('?').unwrap_or((raw_tail, ""));
+        let mut start_line: Option<usize> = None;
+        let mut end_line: Option<usize> = None;
+        for pair in query_str.split('&').filter(|p| !p.is_empty()) {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "start_line" {
+                    start_line = v.parse::<usize>().ok();
+                } else if k == "end_line" {
+                    end_line = v.parse::<usize>().ok();
+                }
+            }
+        }
         let lookup = state.lock().ok().and_then(|mut st| {
             let bucket = st.bucket_mut(&namespace).ok()?;
             match bucket
                 .engine
                 .execute_tool(crate::features::HarnessToolCall::FetchArtifact {
                     hash: ArtifactHash(hash_str.to_string()),
-                    start_line: None,
-                    end_line: None,
+                    start_line,
+                    end_line,
                 })
                 .ok()?
             {
@@ -688,17 +769,59 @@ fn intercept_llm_payload(
 
         // 2. Memoized Live-Zone Structural Crushing across `messages` (or `input` for `/v1/responses`).
         if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+            // Build `tool_use_id -> tool_name` lookup so Anthropic `tool_result` blocks know the
+            // real calling tool (e.g. `read_file` / `Read` vs `web_fetch`) instead of `"tool_result"`.
+            let mut tool_use_names: HashMap<String, String> = HashMap::new();
+            for msg in msgs.iter() {
+                if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    for blk in blocks {
+                        if blk.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            if let (Some(id), Some(name)) = (
+                                blk.get("id").and_then(Value::as_str),
+                                blk.get("name").and_then(Value::as_str),
+                            ) {
+                                tool_use_names.insert(id.to_string(), name.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let (Some(id), Some(name)) = (
+                            tc.get("id").and_then(Value::as_str),
+                            tc.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(Value::as_str),
+                        ) {
+                            tool_use_names.insert(id.to_string(), name.to_string());
+                        }
+                    }
+                }
+            }
+
             for msg in msgs.iter_mut() {
                 let role = msg
                     .get("role")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let resolved_tc_name = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| tool_use_names.get(id))
+                    .cloned();
                 let tool_name = msg
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or(if role == "tool" { "tool_result" } else { "message" })
-                    .to_string();
+                    .map(ToString::to_string)
+                    .or(resolved_tc_name)
+                    .unwrap_or_else(|| {
+                        if role == "tool" {
+                            "tool_result".to_string()
+                        } else {
+                            "message".to_string()
+                        }
+                    });
 
                 if role == "tool" || role == "user" {
                     if let Some(content) = msg.get_mut("content") {
@@ -707,6 +830,7 @@ fn intercept_llm_payload(
                             &tool_name,
                             role == "tool",
                             query_hint.as_deref(),
+                            &tool_use_names,
                             bucket,
                             &mut delta,
                         );
@@ -727,6 +851,17 @@ fn intercept_llm_payload(
                 }
             }
         } else if let Some(input_arr) = obj.get_mut("input").and_then(Value::as_array_mut) {
+            let mut call_names: HashMap<String, String> = HashMap::new();
+            for item in input_arr.iter() {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    if let (Some(cid), Some(name)) = (
+                        item.get("call_id").and_then(Value::as_str),
+                        item.get("name").and_then(Value::as_str),
+                    ) {
+                        call_names.insert(cid.to_string(), name.to_string());
+                    }
+                }
+            }
             for item in input_arr.iter_mut() {
                 let item_type = item
                     .get("type")
@@ -734,12 +869,20 @@ fn intercept_llm_payload(
                     .unwrap_or("")
                     .to_string();
                 if item_type == "function_call_output" {
+                    let resolved_name = item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| call_names.get(id))
+                        .map(String::as_str)
+                        .unwrap_or("function_call_output")
+                        .to_string();
                     if let Some(output_val) = item.get_mut("output") {
                         compress_content_value(
                             output_val,
-                            "function_call_output",
+                            &resolved_name,
                             true,
                             query_hint.as_deref(),
+                            &call_names,
                             bucket,
                             &mut delta,
                         );
@@ -750,9 +893,21 @@ fn intercept_llm_payload(
                         "input",
                         false,
                         query_hint.as_deref(),
+                        &call_names,
                         bucket,
                         &mut delta,
                     );
+                }
+            }
+            // Append hoisted Zone-0 bindings to trailing user item on `/v1/responses` as well!
+            if !hoisted_notes.is_empty() {
+                let note_block = format!("\n[LATTICE_ZONE3_HOIST]\n{}", hoisted_notes.join("\n"));
+                if let Some(last_user) = input_arr
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                {
+                    append_text_to_message(last_user, &note_block);
                 }
             }
         }
@@ -868,27 +1023,38 @@ fn stabilize_anthropic_system(
             }
         }
         Value::Array(blocks) => {
-            for blk in blocks.iter_mut() {
-                if blk.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(txt) =
-                        blk.get("text").and_then(Value::as_str).map(ToString::to_string)
-                    {
-                        let stab = bucket.engine.prefix_aligner_mut().stabilize_zone0(&txt, true);
-                        if stab.volatile_count > 0 {
-                            delta.volatile_zone0_hoists += stab.volatile_count as u64;
-                            if let Some(bobj) = blk.as_object_mut() {
-                                bobj.insert(
-                                    "text".to_string(),
-                                    Value::String(stab.stabilized_text),
-                                );
-                            }
-                            if let Some(tail) =
-                                bucket.engine.prefix_aligner_mut().render_hoisted_tail()
-                            {
-                                hoisted_notes.push(tail);
-                            }
-                        }
+            let text_indices: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, blk)| {
+                    (blk.get("type").and_then(Value::as_str) == Some("text")
+                        && blk.get("text").and_then(Value::as_str).is_some())
+                    .then_some(idx)
+                })
+                .collect();
+            let raw_texts: Vec<String> = text_indices
+                .iter()
+                .filter_map(|&idx| {
+                    blocks[idx]
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            let raw_refs: Vec<&str> = raw_texts.iter().map(String::as_str).collect();
+            let (stabilized_blocks, bindings) = bucket
+                .engine
+                .prefix_aligner_mut()
+                .stabilize_zone0_blocks(&raw_refs, true);
+            if !bindings.is_empty() {
+                delta.volatile_zone0_hoists += bindings.len() as u64;
+                for (blk_idx, stab_text) in text_indices.into_iter().zip(stabilized_blocks) {
+                    if let Some(bobj) = blocks[blk_idx].as_object_mut() {
+                        bobj.insert("text".to_string(), Value::String(stab_text));
                     }
+                }
+                if let Some(tail) = bucket.engine.prefix_aligner_mut().render_hoisted_tail() {
+                    hoisted_notes.push(tail);
                 }
             }
         }
@@ -901,6 +1067,7 @@ fn compress_content_value(
     tool_name: &str,
     always_try: bool,
     query_hint: Option<&str>,
+    tool_use_names: &HashMap<String, String>,
     bucket: &mut NamespaceBucket,
     delta: &mut ProxyStats,
 ) {
@@ -952,12 +1119,20 @@ fn compress_content_value(
                     .unwrap_or("")
                     .to_string();
                 if btype == "tool_result" {
+                    let resolved = blk
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| tool_use_names.get(id))
+                        .map(String::as_str)
+                        .unwrap_or("tool_result")
+                        .to_string();
                     if let Some(inner) = blk.get_mut("content") {
                         compress_content_value(
                             inner,
-                            "tool_result",
+                            &resolved,
                             true,
                             query_hint,
+                            tool_use_names,
                             bucket,
                             delta,
                         );
@@ -969,6 +1144,7 @@ fn compress_content_value(
                             tool_name,
                             always_try,
                             query_hint,
+                            tool_use_names,
                             bucket,
                             delta,
                         );
@@ -1022,10 +1198,7 @@ fn memoized_crush_text(
 }
 
 fn is_trusted_local_workspace_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "read_file" | "edit_file" | "write_file" | "git_diff" | "run_tests"
-    )
+    crate::types::ToolCapabilities::classify(tool_name, &[]).is_trusted_local_workspace()
 }
 
 fn find_header_ci<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -1064,8 +1237,11 @@ fn resolve_namespace_and_path(path: &str, headers: &[(String, String)]) -> (Stri
 }
 
 fn extract_latest_user_query(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    let msgs = obj.get("messages").and_then(Value::as_array)?;
-    for msg in msgs.iter().rev() {
+    let items = obj
+        .get("messages")
+        .or_else(|| obj.get("input"))
+        .and_then(Value::as_array)?;
+    for msg in items.iter().rev() {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
@@ -1073,7 +1249,8 @@ fn extract_latest_user_query(obj: &serde_json::Map<String, Value>) -> Option<Str
             Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.clone()),
             Some(Value::Array(arr)) => {
                 for blk in arr {
-                    if blk.get("type").and_then(Value::as_str) == Some("text") {
+                    let btype = blk.get("type").and_then(Value::as_str);
+                    if btype == Some("text") || btype == Some("input_text") {
                         if let Some(t) = blk.get("text").and_then(Value::as_str) {
                             if !t.trim().is_empty() {
                                 return Some(t.to_string());
@@ -1115,6 +1292,12 @@ pub fn extract_api_usage(resp_json: &Value) -> Option<ApiUsageReport> {
         let cache_read = usage
             .get("cache_read_input_tokens")
             .and_then(Value::as_u64)
+            .or_else(|| {
+                usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+            })
             .unwrap_or(0) as usize;
         let cache_create = usage
             .get("cache_creation_input_tokens")
@@ -1263,8 +1446,13 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
         }
     }
 
+    const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hard DoS ceiling
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(&mut reader, MAX_HTTP_BODY_BYTES)?
+    } else if content_length > MAX_HTTP_BODY_BYTES {
+        return Err(crate::error::LatticeError::ProtocolViolation(format!(
+            "HTTP Content-Length {content_length} exceeds max {MAX_HTTP_BODY_BYTES} bytes"
+        )));
     } else if content_length > 0 {
         let mut buf = vec![0u8; content_length];
         reader.read_exact(&mut buf)?;
@@ -1281,7 +1469,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     }))
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
@@ -1294,6 +1482,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
             let mut trailer = String::new();
             let _ = reader.read_line(&mut trailer);
             break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(crate::error::LatticeError::ProtocolViolation(format!(
+                "HTTP chunked body exceeds max {max_bytes} bytes"
+            )));
         }
         let mut buf = vec![0u8; chunk_len];
         reader.read_exact(&mut buf)?;
@@ -1451,7 +1644,7 @@ fn forward_http_tcp(
     }
 
     let resp_body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(&mut reader, 64 * 1024 * 1024)?
     } else if let Some(cl) = content_length {
         let mut buf = vec![0u8; cl];
         reader.read_exact(&mut buf)?;

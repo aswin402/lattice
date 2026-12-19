@@ -12,6 +12,7 @@
 pub mod code_skeleton;
 pub mod diff_compressor;
 pub mod json_crusher;
+pub mod lexer;
 pub mod log_compressor;
 pub mod tabular_compressor;
 
@@ -27,6 +28,8 @@ pub enum ContentKind {
     LogTrace,
     Tabular,
     SourceCode,
+    /// Structured YAML / TOML / Kubernetes manifests (v0.0.9).
+    Config,
     PlainText,
 }
 
@@ -38,6 +41,7 @@ impl ContentKind {
             Self::LogTrace => "log",
             Self::Tabular => "tabular",
             Self::SourceCode => "code",
+            Self::Config => "config",
             Self::PlainText => "text",
         }
     }
@@ -82,7 +86,10 @@ impl<'a> CrushContext<'a> {
     }
 }
 
-/// Deterministic zero-LLM content-type classifier (`ContentRouter`).
+/// Deterministic zero-LLM structure-first content-type classifier (`ContentRouter`).
+/// Evaluates strict syntactic grammars (`UnifiedDiff` -> `Json`/`JSONL` -> `Tabular` -> `SourceCode` ->
+/// `Config` YAML/TOML -> `LogTrace`) BEFORE weak tool-name tie-breakers so e.g. `bash cat foo.rs`
+/// routes accurately to `SourceCode` instead of `LogTrace`!
 pub fn classify_content(tool_name: &str, text: &str) -> ContentKind {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -97,37 +104,43 @@ pub fn classify_content(tool_name: &str, text: &str) -> ContentKind {
         return ContentKind::UnifiedDiff;
     }
 
-    // 2. JSON object / array
-    if ((trimmed.starts_with('[') && trimmed.ends_with(']'))
+    // 2. JSON object / array OR NDJSON / JSONL stream
+    if (((trimmed.starts_with('[') && trimmed.ends_with(']'))
         || (trimmed.starts_with('{') && trimmed.ends_with('}')))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok())
+        || json_crusher::looks_like_jsonl(trimmed)
     {
         return ContentKind::Json;
     }
 
-    // 3. Tabular data (Markdown pipe table or uniform CSV/TSV)
+    // 3. Tabular data (RFC-4180 CSV, TSV, or standalone/embedded Markdown pipe table)
     if tabular_compressor::looks_tabular(trimmed) {
         return ContentKind::Tabular;
     }
 
-    // 4. Structured / CI / test / runtime logs
+    // 4. Source code via single-pass lexical FSM topology BEFORE tool-name log heuristics!
+    if code_skeleton::looks_like_source_code(trimmed) {
+        return ContentKind::SourceCode;
+    }
+
+    // 5. Structured YAML / TOML / Kubernetes config manifests
+    if looks_like_yaml_or_toml(trimmed) {
+        return ContentKind::Config;
+    }
+
+    // 6. Structured / CI / test / runtime logs (structural log patterns first, tool-name weak tie-breaker)
     let lower_tool = tool_name.to_ascii_lowercase();
     let line_count = trimmed.lines().count();
     if line_count >= 12
-        && (lower_tool.contains("log")
+        && (log_compressor::looks_like_log(trimmed)
+            || lower_tool.contains("log")
             || lower_tool.contains("test")
             || lower_tool.contains("build")
             || lower_tool.contains("bash")
             || lower_tool.contains("shell")
-            || lower_tool.contains("ci")
-            || log_compressor::looks_like_log(trimmed))
+            || lower_tool.contains("ci"))
     {
         return ContentKind::LogTrace;
-    }
-
-    // 5. Source code
-    if code_skeleton::looks_like_source_code(trimmed) {
-        return ContentKind::SourceCode;
     }
 
     ContentKind::PlainText
@@ -150,6 +163,7 @@ pub fn route_and_crush(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult>
         ContentKind::UnifiedDiff => diff_compressor::compress_diff(raw, ctx),
         ContentKind::LogTrace => log_compressor::compress_log(raw, ctx),
         ContentKind::Tabular => tabular_compressor::compress_tabular(raw, ctx),
+        ContentKind::Config => compress_yaml_toml(raw, ctx),
         ContentKind::SourceCode => {
             // Preserve direct source reads verbatim on ingress unless massively oversized (> 2x target)!
             if ctx.is_direct_resource_read && raw_tokens <= ctx.target_tokens.saturating_mul(2) {
@@ -301,14 +315,18 @@ pub fn detect_numeric_change_points(values: &[(usize, f64)]) -> HashSet<usize> {
 }
 
 /// Fast SIMD-backed diagnostic signal check on an already-lowercased string slice (zero heap alloc!).
+/// Covers Rust, Go, Java, Python, TypeScript, C/C++, Kubernetes, and SQL diagnostics.
 #[inline]
 pub fn is_diagnostic_text_lower(lower: &str) -> bool {
     lower.starts_with("error:")
+        || lower.starts_with("panic:")
         || lower.contains("error[")
         || lower.contains("\"error\"")
         || lower.contains("panicked at")
+        || lower.contains("--- fail:")
         || lower.contains("traceback")
         || lower.contains("exception")
+        || lower.contains("caused by:")
         || lower.contains("fatal")
         || lower.contains("failed")
         || lower.contains("timeout")
@@ -318,10 +336,126 @@ pub fn is_diagnostic_text_lower(lower: &str) -> bool {
         || lower.contains("assertion")
         || lower.contains("exit code:")
         || lower.contains("undefined reference")
+        || lower.contains("sigsegv")
+        || lower.contains("addresssanitizer")
+        || lower.contains("crashloopbackoff")
+        || lower.contains("oomkilled")
+        || lower.contains("sqlstate")
+        || lower.contains("valueerror")
+        || lower.contains("keyerror")
+        || lower.contains("importerror")
+        || lower.contains("modulenotfounderror")
         || lower.contains("status\":5")
         || lower.contains("status\":4")
         || lower.contains("\"ok\":false")
         || lower.contains("\"success\":false")
+}
+
+/// Detects structured YAML / TOML / Kubernetes manifests purely from key-value/section topology.
+pub fn looks_like_yaml_or_toml(trimmed: &str) -> bool {
+    let mut kv_hits = 0usize;
+    let mut toml_sections = 0usize;
+    let mut checked = 0usize;
+    for line in trimmed.lines().take(48) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t == "---" {
+            continue;
+        }
+        checked += 1;
+        if t.starts_with('[') && t.ends_with(']') && !t.contains(' ') {
+            toml_sections += 1;
+            kv_hits += 1;
+            continue;
+        }
+        if let Some((k, _)) = t.split_once(':') {
+            let kt = k.trim().trim_start_matches("- ");
+            if !kt.is_empty()
+                && kt.len() <= 48
+                && kt
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            {
+                kv_hits += 1;
+                continue;
+            }
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            let kt = k.trim();
+            if !kt.is_empty()
+                && kt.len() <= 48
+                && kt
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                kv_hits += 1;
+            }
+        }
+    }
+    checked >= 12 && (kv_hits * 4 >= checked * 3 || (toml_sections >= 2 && kv_hits * 2 >= checked))
+}
+
+/// Zero-LLM YAML / TOML / Kubernetes manifest compressor:
+/// Strips blank/comment clutter, preserves top-level headers, query-matching blocks, diagnostics,
+/// and collapses repetitive list items or large static data blocks via Merkle anchors.
+pub fn compress_yaml_toml(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() < 24 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len() / 2 + 4);
+    out.push(format!(
+        "# [LATTICE_CRUSHED kind=config lines={} ref={}]",
+        lines.len(),
+        ctx.hash
+    ));
+
+    let mut kept_signals = 0usize;
+    let mut omitted = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            omitted += 1;
+            i += 1;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_header = indent <= 2
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || trimmed == "---";
+        let is_diag = is_diagnostic_text_lower(&lower);
+        let hits_query = !ctx.query_terms.is_empty()
+            && ctx.query_terms.iter().any(|qt| qt.len() >= 3 && lower.contains(qt.as_str()));
+
+        if is_header || is_diag || hits_query || i < 4 || i + 3 >= lines.len() {
+            if omitted > 0 {
+                out.push(format!("  # ... ({omitted} omitted config lines) ..."));
+                omitted = 0;
+            }
+            out.push(line.to_string());
+            if is_diag || hits_query {
+                kept_signals += 1;
+            }
+        } else {
+            omitted += 1;
+        }
+        i += 1;
+    }
+    if omitted > 0 {
+        out.push(format!("  # ... ({omitted} omitted config lines) ..."));
+    }
+    out.push(format!("# Recover: fetch_artifact(\"{}\")", ctx.hash.0));
+    let body = out.join("\n");
+    let crushed_tokens = ctx.estimate_tokens(&body);
+    Some(CrushResult {
+        kind: ContentKind::Config,
+        body,
+        crushed_tokens,
+        preserved_signals: kept_signals + 1,
+        lossless: false,
+    })
 }
 
 /// Checks whether a text line or string contains explicit error/diagnostic signals.

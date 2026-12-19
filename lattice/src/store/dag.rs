@@ -149,6 +149,20 @@ impl DagLedger {
         self.nodes.get_mut(&id)
     }
 
+    /// Returns all nodes across ALL branches (active + inactive), ordered by NodeId.
+    /// Required by `ErasureCoordinator::forget_semantic` so secrets on inactive branches never survive erasure!
+    pub fn all_nodes(&self) -> Vec<&DagNode> {
+        self.nodes.values().collect()
+    }
+
+    /// Returns all registered branch names and their head node IDs.
+    pub fn list_branches(&self) -> Vec<(String, Option<NodeId>)> {
+        self.branches
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }

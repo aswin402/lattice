@@ -1,5 +1,99 @@
 use crate::types::{NodeId, ResourceKey};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+
+/// Bounded 4-bit TinyLFU Count-Min Sketch (Einziger et al., ACM TOS 2017):
+/// 4 independent hash rows x 256 4-bit saturating counters (512 bytes total) with automatic
+/// periodic halving (doorkeeper aging) so historical burst noise decays gracefully!
+#[derive(Debug, Clone)]
+pub struct TinyLfuSketch {
+    rows: [[u8; 256]; 4],
+    total_increments: u64,
+    reset_window: u64,
+}
+
+impl Default for TinyLfuSketch {
+    fn default() -> Self {
+        Self::new(1024)
+    }
+}
+
+impl TinyLfuSketch {
+    pub fn new(reset_window: u64) -> Self {
+        Self {
+            rows: [[0u8; 256]; 4],
+            total_increments: 0,
+            reset_window: reset_window.max(128),
+        }
+    }
+
+    fn key_hash64(key: &CacheKey, seed: u64) -> u64 {
+        let mut h = DeterministicFnv64(0xcbf2_9ce4_8422_2325 ^ seed);
+        key.hash(&mut h);
+        let mut x = h.0;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    pub fn increment(&mut self, key: &CacheKey) {
+        const SEEDS: [u64; 4] = [
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+            0xd6e8_feb8_6659_fd93,
+        ];
+        for (r, &seed) in SEEDS.iter().enumerate() {
+            let idx = (Self::key_hash64(key, seed) & 0xff) as usize;
+            if self.rows[r][idx] < 15 {
+                self.rows[r][idx] += 1;
+            }
+        }
+        self.total_increments += 1;
+        if self.total_increments >= self.reset_window {
+            self.halve_all();
+            self.total_increments = 0;
+        }
+    }
+
+    pub fn estimate(&self, key: &CacheKey) -> u8 {
+        const SEEDS: [u64; 4] = [
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+            0xd6e8_feb8_6659_fd93,
+        ];
+        let mut min_c = 15u8;
+        for (r, &seed) in SEEDS.iter().enumerate() {
+            let idx = (Self::key_hash64(key, seed) & 0xff) as usize;
+            min_c = min_c.min(self.rows[r][idx]);
+        }
+        min_c
+    }
+
+    pub fn halve_all(&mut self) {
+        for row in &mut self.rows {
+            for c in row.iter_mut() {
+                *c >>= 1;
+            }
+        }
+    }
+}
+
+struct DeterministicFnv64(u64);
+impl Hasher for DeterministicFnv64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
 
 /// Resource-aware cache identity so repeated reads/edits of the same file across different
 /// append-only DAG `NodeId`s properly promote T1 -> T2 (ARC), Small -> Main (S3-FIFO),
@@ -28,7 +122,7 @@ pub struct AdaptiveCachePrior {
     freq: HashMap<CacheKey, u8>,
     s3_small: VecDeque<CacheKey>,
     s3_main: VecDeque<CacheKey>,
-    s3_ghost: HashSet<CacheKey>,
+    s3_ghost: VecDeque<CacheKey>,
     access_seq: u64,
     last_access_step: HashMap<CacheKey, u64>,
     irr: HashMap<CacheKey, u64>,
@@ -43,6 +137,17 @@ pub struct AdaptiveCachePrior {
     /// Denning Working-Set horizon D* and token volume W(t, D*) verified directly from a ghost hit or SSA page fault.
     verified_ws_horizon: usize,
     verified_ws_tokens: usize,
+    /// v0.0.9: 4-bit TinyLFU Count-Min Sketch (bounded-memory frequency admission filter).
+    tinylfu: TinyLfuSketch,
+    /// v0.0.9: ACT-R / FSRS Activity-Time forgetting curve clock (advances faster across JSD phase shifts!).
+    activity_clock: f64,
+    last_activity_time: HashMap<CacheKey, f64>,
+    fsrs_stability: HashMap<CacheKey, f64>,
+    /// v0.0.9: Empirical-Bayes Beta-Binomial bucket hit-rate trackers `(hits, observations)` for T1 vs T2.
+    eb_t2_hits: u64,
+    eb_t2_obs: u64,
+    eb_t1_hits: u64,
+    eb_t1_obs: u64,
 }
 
 impl AdaptiveCachePrior {
@@ -59,7 +164,7 @@ impl AdaptiveCachePrior {
             freq: HashMap::new(),
             s3_small: VecDeque::new(),
             s3_main: VecDeque::new(),
-            s3_ghost: HashSet::new(),
+            s3_ghost: VecDeque::new(),
             access_seq: 0,
             last_access_step: HashMap::new(),
             irr: HashMap::new(),
@@ -70,6 +175,14 @@ impl AdaptiveCachePrior {
             ghost_hits_total: 0,
             verified_ws_horizon: 0,
             verified_ws_tokens: 0,
+            tinylfu: TinyLfuSketch::default(),
+            activity_clock: 0.0,
+            last_activity_time: HashMap::new(),
+            fsrs_stability: HashMap::new(),
+            eb_t2_hits: 0,
+            eb_t2_obs: 0,
+            eb_t1_hits: 0,
+            eb_t1_obs: 0,
         }
     }
 
@@ -98,6 +211,81 @@ impl AdaptiveCachePrior {
     pub fn on_phase_shift(&mut self) {
         self.verified_ws_horizon = 0;
         self.verified_ws_tokens = 0;
+    }
+
+    /// v0.0.9 Phase-Aware `T2` / `S3-Main` Demotion + ACT-R/FSRS Activity-Time Leap:
+    /// When a verified topic/phase shift occurs, demotes all old-phase items NOT in `protected_keys`
+    /// out of `ARC T2` & `S3-Main` back into cold `T1/S3-Small` and accelerates psychological
+    /// forgetting so abandoned phase-1 files stop hogging context budget on phase-2 tasks!
+    pub fn on_phase_shift_demote(&mut self, protected_keys: &HashSet<CacheKey>) {
+        self.on_phase_shift();
+        self.activity_clock += 8.0;
+        self.tinylfu.halve_all();
+
+        // Demote unprotected T2 entries to front of T1 (oldest candidates for eviction).
+        let mut kept_t2 = VecDeque::with_capacity(self.t2.len());
+        let mut demoted_t2 = Vec::new();
+        while let Some(k) = self.t2.pop_front() {
+            if protected_keys.contains(&k) {
+                kept_t2.push_back(k);
+            } else {
+                demoted_t2.push(k);
+            }
+        }
+        self.t2 = kept_t2;
+        for k in demoted_t2.into_iter().rev() {
+            self.t1.push_front(k);
+        }
+
+        // Demote unprotected S3-Main entries to S3-Small and reset 2-bit freq counters.
+        let mut kept_main = VecDeque::with_capacity(self.s3_main.len());
+        let mut demoted_main = Vec::new();
+        while let Some(k) = self.s3_main.pop_front() {
+            if protected_keys.contains(&k) {
+                kept_main.push_back(k);
+            } else {
+                demoted_main.push(k);
+            }
+        }
+        self.s3_main = kept_main;
+        for k in demoted_main {
+            self.freq.insert(k.clone(), 0);
+            self.s3_small.push_front(k);
+        }
+
+        // Halve FSRS stability for unprotected old-phase keys so their retrievability decays cleanly.
+        for (k, stab) in &mut self.fsrs_stability {
+            if !protected_keys.contains(k) {
+                *stab = (*stab * 0.45).max(1.5);
+            }
+        }
+        // Reset frequency counter on any other unprotected key so `is_frequent_anchor` clears cleanly.
+        for (k, f) in &mut self.freq {
+            if !protected_keys.contains(k) {
+                *f = 0;
+            }
+        }
+    }
+
+    /// Advances the ACT-R / FSRS activity-time clock proportionally to turn novelty `jsd`.
+    pub fn advance_activity_time(&mut self, jsd: f64) {
+        let norm_jsd = (jsd / std::f64::consts::LN_2).clamp(0.0, 1.0);
+        self.activity_clock += 1.0 + 3.0 * norm_jsd;
+    }
+
+    /// Computes FSRS power-law retrievability `R(k, t) = (1 + dt / (9 * S_k))^-1` in `[0, 1]`.
+    pub fn fsrs_retrievability(&self, key: &CacheKey) -> f64 {
+        let Some(&last_t) = self.last_activity_time.get(key) else {
+            return 0.15;
+        };
+        let dt = (self.activity_clock - last_t).max(0.0);
+        let stability = self.fsrs_stability.get(key).copied().unwrap_or(4.0).max(1.0);
+        (1.0 + dt / (9.0 * stability)).powi(-1).clamp(0.0, 1.0)
+    }
+
+    /// Returns the TinyLFU 4-bit frequency sketch estimate for `key`.
+    pub fn tinylfu_estimate(&self, key: &CacheKey) -> u8 {
+        self.tinylfu.estimate(key)
     }
 
     /// Returns true iff `key` lies inside a Denning working set W(t, D*) proven to have suffered
@@ -145,6 +333,29 @@ impl AdaptiveCachePrior {
         self.weights.insert(key.clone(), w);
         self.access_seq += 1;
 
+        // v0.0.9: Update Empirical-Bayes bucket hit rates, TinyLFU sketch & FSRS spaced stability!
+        let in_t2 = self.t2.contains(&key);
+        let in_t1 = self.t1.contains(&key);
+        self.eb_t2_obs += 1;
+        self.eb_t1_obs += 1;
+        if in_t2 {
+            self.eb_t2_hits += 1;
+        } else if in_t1 {
+            self.eb_t1_hits += 1;
+        }
+        self.tinylfu.increment(&key);
+        let prev_r = self.fsrs_retrievability(&key);
+        if self.last_activity_time.contains_key(&key) {
+            let stab = self.fsrs_stability.entry(key.clone()).or_insert(4.0);
+            // FSRS spacing law: retrieving a memory after meaningful activity lapse grows stability more!
+            let spacing_gain = 1.0 + 0.85 * (1.0 - prev_r) + 0.15;
+            *stab = (*stab * spacing_gain).clamp(2.0, 256.0);
+        } else {
+            self.fsrs_stability.insert(key.clone(), 4.0);
+        }
+        self.last_activity_time
+            .insert(key.clone(), self.activity_clock);
+
         // 1. Update LIRS Inter-Reference Recency (IRR)
         if let Some(&prev_step) = self.last_access_step.get(&key) {
             let delta = self.access_seq.saturating_sub(prev_step);
@@ -181,7 +392,7 @@ impl AdaptiveCachePrior {
         // 3. Update S3-FIFO (2-bit frequency + Small -> Main promotion)
         let f_entry = self.freq.entry(key.clone()).or_insert(0);
         if *f_entry == 0 && !self.s3_small.contains(&key) && !self.s3_main.contains(&key) {
-            if self.s3_ghost.remove(&key) {
+            if remove_from_deque(&mut self.s3_ghost, &key) {
                 self.ghost_hits_total += 1;
                 *f_entry = 1;
                 self.s3_main.push_back(key.clone());
@@ -243,7 +454,9 @@ impl AdaptiveCachePrior {
             self.b2.push_back(key.clone());
         }
         if remove_from_deque(&mut self.s3_small, key) || remove_from_deque(&mut self.s3_main, key) {
-            self.s3_ghost.insert(key.clone());
+            remove_from_deque(&mut self.s3_ghost, key);
+            self.s3_ghost.push_back(key.clone());
+            self.trim_ghosts();
         }
         self.trim_ghosts();
     }
@@ -293,6 +506,38 @@ impl AdaptiveCachePrior {
         };
 
         (0.35 * arc_score + 0.30 * s3_score + 0.35 * lirs_score).clamp(0.0, 1.0)
+    }
+
+    /// v0.0.9 ACT-R/FSRS + TinyLFU + Empirical-Bayes Retention Prior in `[0, 1]`.
+    /// Preserves full sensitivity for fresh active-phase files while applying FSRS activity-time
+    /// power-law decay ONLY once an item's activity age exceeds its spaced stability grace window,
+    /// plus a bounded TinyLFU boost for multi-hit working-set files!
+    pub fn retention_prior_v9(&self, key: &CacheKey) -> f64 {
+        let base = self.retention_prior(key);
+        let dt = self
+            .last_activity_time
+            .get(key)
+            .map(|&last_t| (self.activity_clock - last_t).max(0.0))
+            .unwrap_or(0.0);
+        let stability = self.fsrs_stability.get(key).copied().unwrap_or(4.0).max(1.5);
+        // Active-phase grace window (`dt <= 1.5 * stability`): zero false decay of live working set!
+        // Beyond grace (e.g. abandoned phase after activity_clock leap): smooth FSRS forgetting!
+        let excess_dt = (dt - 1.5 * stability).max(0.0);
+        let fsrs_gate = (1.0 + excess_dt / (6.0 * stability)).powi(-1).clamp(0.25, 1.0);
+        let lfu = self.tinylfu.estimate(key);
+        let lfu_bonus = if lfu >= 2 && fsrs_gate >= 0.85 {
+            ((lfu - 1) as f64 * 0.03).min(0.08)
+        } else {
+            0.0
+        };
+        // Empirical-Bayes T2 confidence refinement (converges smoothly with observed hits).
+        let eb_scale = if self.t2.contains(key) && self.eb_t2_obs >= 8 {
+            let eb_t2 = (self.eb_t2_hits as f64 + 3.0) / (self.eb_t2_obs as f64 + 4.0);
+            (0.92 + 0.12 * eb_t2).clamp(0.92, 1.04)
+        } else {
+            1.0
+        };
+        (base * fsrs_gate * eb_scale + lfu_bonus).clamp(0.0, 1.0)
     }
 
     /// Denning's Working-Set Knee Delta* computed analytically from the live LRU stack-distance histogram.
@@ -382,6 +627,11 @@ impl AdaptiveCachePrior {
                 break;
             }
         }
+        while self.deque_tokens(&self.s3_ghost) > cap {
+            if self.s3_ghost.pop_front().is_none() {
+                break;
+            }
+        }
     }
 
     fn rebalance_s3_fifo(&mut self) {
@@ -396,7 +646,8 @@ impl AdaptiveCachePrior {
             if f >= 1 {
                 self.s3_main.push_back(cand);
             } else {
-                self.s3_ghost.insert(cand);
+                remove_from_deque(&mut self.s3_ghost, &cand);
+                self.s3_ghost.push_back(cand);
             }
         }
         let mut guard = self.s3_main.len() * 3 + 1;
@@ -410,9 +661,11 @@ impl AdaptiveCachePrior {
                 *f -= 1;
                 self.s3_main.push_back(cand);
             } else {
-                self.s3_ghost.insert(cand);
+                remove_from_deque(&mut self.s3_ghost, &cand);
+                self.s3_ghost.push_back(cand);
             }
         }
+        self.trim_ghosts();
     }
 }
 

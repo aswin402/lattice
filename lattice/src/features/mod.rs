@@ -20,7 +20,12 @@ pub use contracts::{
     ScopedContract,
 };
 pub use erasure::{DecisionLedger, DecisionRecord, DecisionStatus, ErasureReceipt};
-pub use harness_tools::{ContextStateSnapshot, HarnessToolCall, HarnessToolOutput};
+pub use harness_tools::{
+    ArtifactTrailEntry, BranchMergeReport, BudgetForecastReport, ContextStateSnapshot,
+    ContextTreeEntry, ContextTreeReport, FocusedCompactionReport, HandoffPacket, HarnessToolCall,
+    HarnessToolOutput, NodeAttributionEntry, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
+    SymbolBodyReport, SymbolEntry, SymbolListingReport, TokenAttributionReport,
+};
 pub use okf::{
     export_okf_bundle, parse_okf_bundle, parse_okf_frontmatter, resolve_okf_link,
     validate_okf_bundle, OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport,

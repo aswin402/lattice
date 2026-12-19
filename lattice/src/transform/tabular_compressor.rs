@@ -21,34 +21,62 @@ pub fn looks_tabular(text: &str) -> bool {
 }
 
 fn detect_format(text: &str) -> Option<TableFormat> {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).take(12).collect();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).take(16).collect();
     if lines.len() < 4 {
         return None;
     }
-    // Markdown pipe table check
-    if lines[0].contains('|')
-        && lines[1].contains('|')
-        && lines[1]
-            .chars()
-            .all(|c| c == '|' || c == '-' || c == ':' || c.is_whitespace())
-    {
-        return Some(TableFormat::MarkdownPipe);
+    // Markdown pipe table check (standalone OR embedded below a Markdown heading!)
+    for w in lines.windows(2) {
+        if w[0].contains('|')
+            && w[1].contains('|')
+            && w[1].contains('-')
+            && w[1]
+                .chars()
+                .all(|c| c == '|' || c == '-' || c == ':' || c.is_whitespace())
+        {
+            return Some(TableFormat::MarkdownPipe);
+        }
     }
     // TSV check
     let tab_cols = lines[0].matches('\t').count();
     if tab_cols >= 2 && lines[1..].iter().all(|l| l.matches('\t').count() == tab_cols) {
         return Some(TableFormat::Tsv);
     }
-    // CSV check (uniform comma count, exclude code/JSON braces)
-    let comma_cols = lines[0].matches(',').count();
-    if comma_cols >= 2
-        && !lines[0].contains('{')
-        && !lines[0].contains(';')
-        && lines[1..].iter().all(|l| l.matches(',').count() == comma_cols)
-    {
-        return Some(TableFormat::Csv);
+    // RFC-4180 quote-aware CSV check (handles quoted fields containing commas!)
+    if !lines[0].contains('{') && !lines[0].contains(';') {
+        let csv_cols = split_csv_rfc4180(lines[0]).len();
+        if csv_cols >= 3 && lines[1..].iter().all(|l| split_csv_rfc4180(l).len() == csv_cols) {
+            return Some(TableFormat::Csv);
+        }
     }
     None
+}
+
+/// RFC-4180 quote-aware CSV row parser (`"a,b",c,"d""e"` -> `["a,b", "c", "d\"e"]`).
+fn split_csv_rfc4180(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
 }
 
 fn split_row(line: &str, fmt: TableFormat) -> Vec<String> {
@@ -57,7 +85,7 @@ fn split_row(line: &str, fmt: TableFormat) -> Vec<String> {
             let trimmed = line.trim().trim_matches('|');
             trimmed.split('|').map(|c| c.trim().to_string()).collect()
         }
-        TableFormat::Csv => line.split(',').map(|c| c.trim().to_string()).collect(),
+        TableFormat::Csv => split_csv_rfc4180(line),
         TableFormat::Tsv => line.split('\t').map(|c| c.trim().to_string()).collect(),
     }
 }
@@ -69,13 +97,34 @@ pub fn compress_tabular(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult
         return None;
     }
 
-    let headers = split_row(non_empty[0], fmt);
+    // Locate the start of an embedded Markdown table if preceded by headings/prose.
+    let (table_start, prefix_lines) = if fmt == TableFormat::MarkdownPipe {
+        let pos = non_empty.windows(2).position(|w| {
+            w[0].contains('|')
+                && w[1].contains('|')
+                && w[1].contains('-')
+                && w[1]
+                    .chars()
+                    .all(|c| c == '|' || c == '-' || c == ':' || c.is_whitespace())
+        })?;
+        (pos, &non_empty[..pos])
+    } else {
+        (0usize, &[][..])
+    };
+    let table_slice = &non_empty[table_start..];
+    if table_slice.len() < 4 {
+        return None;
+    }
+
+    let headers = split_row(table_slice[0], fmt);
     let data_start = if fmt == TableFormat::MarkdownPipe { 2 } else { 1 };
-    let rows: Vec<Vec<String>> = non_empty[data_start..]
+    let rows: Vec<Vec<String>> = table_slice[data_start..]
         .iter()
+        .take_while(|l| fmt != TableFormat::MarkdownPipe || l.contains('|'))
         .map(|l| split_row(l, fmt))
         .filter(|r| !r.is_empty())
         .collect();
+    let _ = prefix_lines;
 
     let n = rows.len();
     let num_cols = headers.len();

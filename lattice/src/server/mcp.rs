@@ -8,9 +8,11 @@
 use crate::compiler::{GlossaryLink, GlossaryLinkKind};
 use crate::engine::LatticeEngine;
 use crate::error::Result;
-use crate::features::{HarnessToolCall, HarnessToolOutput};
+use crate::features::{
+    HarnessToolCall, HarnessToolOutput, SubagentAccessMode, SubagentHandoff,
+};
 use crate::store::CatalogEntry;
-use crate::types::{AblationConfig, ArtifactHash, ModelSpec, NodeId};
+use crate::types::{AblationConfig, ArtifactHash, ModelSpec, NodeId, ResourceKey};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, BufRead, Write};
@@ -756,13 +758,353 @@ impl McpServer {
                 }
             }
 
+            // Previously SDK-only tools now exposed at 100% MCP parity:
+            "lattice_pin_invariant" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing required integer parameter 'node_id'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::PinInvariant {
+                        node_id: NodeId(node_id),
+                    })
+                    .map_err(|e| format!("pin_invariant failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_unpin_invariant" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing required integer parameter 'node_id'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::UnpinInvariant {
+                        node_id: NodeId(node_id),
+                    })
+                    .map_err(|e| format!("unpin_invariant failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_branch_context" => {
+                let branch_name = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'branch_name'".to_string())?;
+                let from_node = args.get("from_node").and_then(Value::as_u64).map(NodeId);
+                let out = engine
+                    .execute_tool(HarnessToolCall::BranchContext {
+                        branch_name: branch_name.to_string(),
+                        from_node,
+                    })
+                    .map_err(|e| format!("branch_context failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_switch_branch" => {
+                let branch_name = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'branch_name'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::SwitchBranch {
+                        branch_name: branch_name.to_string(),
+                    })
+                    .map_err(|e| format!("switch_branch failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_rewind_context" => {
+                let target_node = args
+                    .get("target_node")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing required integer parameter 'target_node'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::RewindContext {
+                        target_node: NodeId(target_node),
+                    })
+                    .map_err(|e| format!("rewind_context failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_spawn_subagent" => {
+                let agent_id = args
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'agent_id'".to_string())?;
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'goal'".to_string())?;
+                let parent_depth = args
+                    .get("parent_depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(16) as u8;
+                let access_mode = match args
+                    .get("access_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read_only")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "exclusive_writer" | "read_write" | "readwrite" => {
+                        SubagentAccessMode::ExclusiveWriter
+                    }
+                    _ => SubagentAccessMode::ReadOnly,
+                };
+                let requested_tools: BTreeSet<String> = args
+                    .get("requested_tools")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let write_paths: BTreeSet<ResourceKey> = args
+                    .get("write_paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ResourceKey::file)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let out = engine
+                    .execute_tool(HarnessToolCall::SpawnSubagent {
+                        agent_id: agent_id.to_string(),
+                        parent_depth,
+                        access_mode,
+                        goal: goal.to_string(),
+                        requested_tools,
+                        write_paths,
+                    })
+                    .map_err(|e| format!("spawn_subagent failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::SubagentBrief(brief) => {
+                        serde_json::to_value(&brief).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_commit_subagent_handoff" => {
+                let handoff_val = args
+                    .get("handoff")
+                    .cloned()
+                    .unwrap_or_else(|| args.clone());
+                let handoff: SubagentHandoff = serde_json::from_value(handoff_val)
+                    .map_err(|e| format!("invalid handoff payload: {e}"))?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::CommitSubagentHandoff { handoff })
+                    .map_err(|e| format!("commit_subagent_handoff failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            // v0.0.9 10 New Context-Management Harness Tools:
+            "lattice_explain_attribution" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::ExplainTokenAttribution)
+                    .map_err(|e| format!("explain_attribution failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::TokenAttribution(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_forecast_budget" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::ForecastContextBudget)
+                    .map_err(|e| format!("forecast_budget failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::BudgetForecast(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_compact_focus" => {
+                let focus_query = args
+                    .get("focus_query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let preserve_nodes: BTreeSet<NodeId> = args
+                    .get("preserve_nodes")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(NodeId)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let out = engine
+                    .execute_tool(HarnessToolCall::CompactWithFocus {
+                        focus_query,
+                        preserve_nodes,
+                    })
+                    .map_err(|e| format!("compact_focus failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::FocusedCompaction(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_export_handoff" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::ExportHandoffPacket)
+                    .map_err(|e| format!("export_handoff failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::HandoffPacket(pkt) => {
+                        serde_json::to_value(&pkt).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_list_symbols" => {
+                let hash_str = args
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'hash'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::ListSymbols {
+                        hash: ArtifactHash(hash_str.to_string()),
+                    })
+                    .map_err(|e| format!("list_symbols failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::SymbolListing(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_read_symbol" => {
+                let hash_str = args
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'hash'".to_string())?;
+                let symbol_name = args
+                    .get("symbol_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'symbol_name'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::ReadSymbol {
+                        hash: ArtifactHash(hash_str.to_string()),
+                        symbol_name: symbol_name.to_string(),
+                    })
+                    .map_err(|e| format!("read_symbol failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::SymbolBody(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_pin_with_lease" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing required integer parameter 'node_id'".to_string())?;
+                let ttl_turns = args
+                    .get("ttl_turns")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .max(1);
+                let out = engine
+                    .execute_tool(HarnessToolCall::PinWithLease {
+                        node_id: NodeId(node_id),
+                        ttl_turns,
+                    })
+                    .map_err(|e| format!("pin_with_lease failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::Ack(msg) => Ok(json!({ "status": "ok", "message": msg })),
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_list_pins" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::ListPins)
+                    .map_err(|e| format!("list_pins failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::PinInventory(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_browse_tree" => {
+                let depth = args
+                    .get("depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .min(2) as u8;
+                let out = engine
+                    .execute_tool(HarnessToolCall::BrowseContextTree { depth })
+                    .map_err(|e| format!("browse_tree failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::ContextTree(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_merge_branch" => {
+                let branch_name = args
+                    .get("branch_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string parameter 'branch_name'".to_string())?;
+                let out = engine
+                    .execute_tool(HarnessToolCall::MergeSubagentBranch {
+                        branch_name: branch_name.to_string(),
+                    })
+                    .map_err(|e| format!("merge_branch failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::BranchMerge(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
             other => Err(format!("unknown LATTICE MCP tool: '{other}'")),
         }
     }
 }
 
 fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         json!({
             "name": "lattice_compress",
             "description": "Archives raw tool output losslessly in LATTICE's Merkle store and applies zero-LLM structural compression (JSON columnar/outlier crushing, Drain log clustering, lockfile diff folding, tabular compression, polyglot AST skeletonization) plus optional Zone-0 volatile prefix hoisting.",
@@ -983,13 +1325,198 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "output_dir": { "type": "string", "description": "Target directory for the exported OKF v0.3 bundle" },
-                    "namespace": { "type": "string", "description": "Optional tenant namespace slug" }
+                    "output_dir": { "type": "string", "description": "Target directory for the exported OKF v0.3 bundle" }
                 },
                 "required": ["output_dir"]
             }
         }),
-    ]
+        json!({
+            "name": "lattice_pin_invariant",
+            "description": "Manually pins a DAG node into S_pin so it cannot be evicted during LazySweep.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "DAG NodeId to pin" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "lattice_unpin_invariant",
+            "description": "Unpins a manually pinned DAG node (saturating refcount + clears pinned_override).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "DAG NodeId to unpin" }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "lattice_branch_context",
+            "description": "Creates a new immutable DAG context branch from an optional anchor NodeId (or active head).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string", "description": "New branch name" },
+                    "from_node": { "type": "integer", "minimum": 1, "description": "Optional anchor NodeId" }
+                },
+                "required": ["branch_name"]
+            }
+        }),
+        json!({
+            "name": "lattice_switch_branch",
+            "description": "Switches the active DAG trajectory branch and resets WardTree index cleanly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string", "description": "Existing branch name" }
+                },
+                "required": ["branch_name"]
+            }
+        }),
+        json!({
+            "name": "lattice_rewind_context",
+            "description": "Rewinds the active branch head to an earlier ancestor NodeId without deleting history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_node": { "type": "integer", "minimum": 1, "description": "Ancestor NodeId" }
+                },
+                "required": ["target_node"]
+            }
+        }),
+        json!({
+            "name": "lattice_spawn_subagent",
+            "description": "Spawns an isolated subagent with default-deny ReadOnly capability enforcement, single-writer locks, and KV prefix envelope.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "parent_depth": { "type": "integer", "minimum": 0, "default": 0 },
+                    "access_mode": { "type": "string", "enum": ["read_only", "exclusive_writer"], "default": "read_only" },
+                    "requested_tools": { "type": "array", "items": { "type": "string" } },
+                    "write_paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["agent_id", "goal"]
+            }
+        }),
+        json!({
+            "name": "lattice_commit_subagent_handoff",
+            "description": "Commits a typed subagent handoff summary and releases its exclusive write locks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handoff": { "type": "object", "description": "SubagentHandoff JSON payload" }
+                },
+                "required": ["handoff"]
+            }
+        }),
+        json!({
+            "name": "lattice_explain_attribution",
+            "description": "Returns Claude Code /context-style exact token breakdown by category (system, pins, live reads/writes, crushed, stubs, folds, reasoning) and heaviest nodes.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "lattice_forecast_budget",
+            "description": "Projects turns remaining to L_eff and usable_window plus a zero-mutation dry-run LazySweep forecast.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "lattice_compact_focus",
+            "description": "Executes explicit focus-directed compaction (/compact <focus>), preserving focus-matching and pinned nodes while sweeping cold spans.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "focus_query": { "type": "string", "description": "Topic, symbols, or file paths to prioritize retaining" },
+                    "preserve_nodes": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Explicit NodeIds to keep verbatim" }
+                }
+            }
+        }),
+        json!({
+            "name": "lattice_export_handoff",
+            "description": "Exports a deterministic Amp /handoff + Factory Artifact Trail packet (goal, constraints, SSA artifact trail, active decisions, errors, lessons).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "lattice_list_symbols",
+            "description": "Serena-style zero-LSP, zero-regex polyglot symbol outline over any archived Merkle artifact.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hash": { "type": "string", "description": "64-char SHA-256 Merkle artifact hash" }
+                },
+                "required": ["hash"]
+            }
+        }),
+        json!({
+            "name": "lattice_read_symbol",
+            "description": "Serena-style zero-LSP bounded symbol body retrieval over any archived Merkle artifact.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hash": { "type": "string", "description": "64-char SHA-256 Merkle artifact hash" },
+                    "symbol_name": { "type": "string", "description": "Exact symbol name to extract" }
+                },
+                "required": ["hash", "symbol_name"]
+            }
+        }),
+        json!({
+            "name": "lattice_pin_with_lease",
+            "description": "Pins a DAG node with a turn-bounded TTLLock lease that auto-expires after ttl_turns.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "ttl_turns": { "type": "integer", "minimum": 1, "default": 10 }
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
+            "name": "lattice_list_pins",
+            "description": "Lists all active manual pin leases, invariant pins, and pinned constraints.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "lattice_browse_tree",
+            "description": "OpenViking-style progressive L0/L1/L2 context hierarchy inspection (depth 0=branch, 1=resources, 2=nodes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "depth": { "type": "integer", "minimum": 0, "maximum": 2, "default": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "lattice_merge_branch",
+            "description": "Merges a completed speculative/subagent branch into the active branch via DAG LCA + explicit SSA Phi-node version reconciliation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch_name": { "type": "string", "description": "Source branch name to merge into active branch" }
+                },
+                "required": ["branch_name"]
+            }
+        }),
+    ];
+    // Guarantee every single MCP tool advertises multi-tenant `"namespace"` isolation uniformly!
+    for def in &mut defs {
+        if let Some(props) = def
+            .get_mut("inputSchema")
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            props.entry("namespace".to_string()).or_insert_with(|| {
+                json!({
+                    "type": "string",
+                    "description": "Optional isolated tenant/session namespace slug (default: 'default')"
+                })
+            });
+        }
+    }
+    defs
 }
 
 fn sanitize_namespace(raw: &str) -> String {

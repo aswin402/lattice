@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.9] - 2026-12-19
+
+### Added
+
+#### 1. Forensic Audit, Frontier Research (`research/11_codebase_audit_and_frontier_research.md`) & Zero-Regex Security/Correctness Hardening (`enable_ifc_unicode_security`)
+- **Deep Forensic Audit & 2025–2026 Frontier Research Synthesis:** Audited the entire `lattice/src/` codebase for hardcoded constants, brittle regexes (eliminating **9 of 10** hardcoded regexes across `trust.rs`, `prefix_aligner.rs`, and `symbols.rs`; only user-supplied `TtsrEngine` uses a single-pass `RegexSet`), unwanted `if/else` chains, subtle security/correctness bugs, and missing harness/MCP/proxy capabilities — then synthesized 15+ strictly zero-LLM 2025–2026 algorithms and OSS harness designs (*CaMeL* 2D IFC, *Reverse CAPTCHA* Unicode/UTS #39 confusables, FastCDC-2020 Gear rolling chunking, *AdaGReS* closed-form redundancy, *DtACI* conformal recall, Conjugate NIG *BOCPD* + Bhattacharyya–Ramdas Conformal E-Detector, *TinyLFU* 4-bit CMS + *ACT-R/FSRS* activity-time stability, *Acon*/*KV-Compress* deep-cut LazySweep, *Serena* symbol tools, and *OpenViking* L0/L1/L2 context tree).
+- **2D Product-Lattice IFC, Unicode/Confusable Normalizer, Base64 Smuggling & Zero-Regex Secret Scanner (`lattice/src/features/trust.rs`, `types.rs`):**
+  - Replaced `secret_regex()` and the 12-string injection list with a **Reverse CAPTCHA Unicode normalizer** (stripping/decoding Unicode Tags `U+E0000..=U+E007F`, Variation Selectors Supplement, Bidi overrides `U+202A..=U+202E`/`U+2066..=U+2069`, zero-width splitters, and UTS #39 Cyrillic/Greek/fullwidth confusables), case-preserving Base64 smuggling decoder (zero-width stripped), $O(n)$ token-class window prompt-injection automaton, and zero-regex 2-stage Secret Scanner (vendor prefixes + PEM headers + alphabet-normalized Shannon entropy).
+  - Implemented **2D Product IFC (`TrustTier × ConfidentialityTier`)** with taint propagation (`propagate_ifc`) and sink policy checks (`check_sink_policy`) via default-deny `ToolCapabilities` (`is_readonly_safe`, `is_trusted_local_workspace`).
+  - Zero-leak quarantine hygiene: `engine.rs` clears `extracted_symbols` before indexing quarantined nodes and indexes only the safe quarantine notice, while `rewrite.rs` protects `[LATTICE_QUARANTINED ` spans from being rewritten into stubs.
+- **13 Security & Correctness Fixes Across Storage, Subagents, Prefix Alignment, Contracts, Erasure & Proxy:**
+  - `store/merkle.rs`: Strict 64-character lowercase hex `MerkleStore::is_valid_hash` blocking path-traversal attacks (`../../ns_victim/...`) across `get`, `contains`, and `purge`.
+  - `graph/hierarchy_tree.rs`: Fixed `ClosedBlockWardTree::reset()` clearing `self.node_vecs` on branch switch/rewind.
+  - `features/subagents.rs`: Replaced substring tool blocklist with default-deny `!ToolCapabilities::classify(tool, &[]).is_readonly_safe()` (blocking `run_command`, `bash`, `apply_patch`, etc. for `ReadOnly` subagents).
+  - `features/prefix_aligner.rs`: Deleted all 5 `Regex::new` calls; replaced with Turn-1 $O(n)$ Byte DFA (preserving static Git SHAs, calendar-validated RFC-3339, no Y2033 cutoff) + Turn $\ge 2$ Cross-Turn Token-Diff volatility hoister (`<LATTICE_VOLATILE_DIFF_k>`) + multi-block-safe `stabilize_zone0_blocks`.
+  - `features/ttsr.rs`: Single-pass `RegexSet` automaton (`O(|stream|)` instead of $O(R \cdot |stream|)$) and wired fired TTSR rule instructions directly into Zone 3.
+  - `features/contracts.rs`: Argv-tokenized command matching (`tokenize_command_argv` + `contains_shell_chaining`), exact scope prefix matching, and multi-harness `is_contract_filename` (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `copilot-instructions.md`).
+  - `invariants.rs`, `store/dag.rs`, `features/erasure.rs`, `engine.rs`: Fixed `UnpinNode`/`UnpinInvariant` clearing `pinned_override`, added `repair_dangling_live_aliases()` after sweeps/rewinds, bounded `s3_ghost` `VecDeque`, deepened `forget_semantic` across `all_nodes()` (inactive branches) + `canonical_args_json` + `active_folds` + `DecisionLedger::redact_matching_decisions`, fixed Anthropic `tool_use_id -> tool_name` lookup, added `/v1/responses` support, 64 MiB proxy body cap, and `?start_line=&end_line=` on `GET /lattice/artifact/<hash>`.
+
+#### 2. Zero-Regex Polyglot Lexical FSM, Structure-First Router & FastCDC-2020 (`enable_lexical_fsm_and_cdc`)
+- **Zero-Regex Polyglot Lexical FSM (`lattice/src/transform/lexer.rs`, `graph/symbols.rs`, `transform/code_skeleton.rs`):** Built a single-pass lexical FSM (~1,027 LOC, zero regexes) handling nested `/* */` comments, Rust lifetimes & `r#"..."#` raw strings, Python triple-quotes, JS templates `${...}`, Go method receivers `func (s *S) Name`, C++/Java/C# return-type methods, TS arrows, zero-regex file path extraction, and Serena-style `extract_symbol_spans` & `read_symbol_body` — deleting all 3 regexes from `graph/symbols.rs`.
+- **Structure-First `ContentRouter` & Compressor Upgrades (`transform/mod.rs`, `log_compressor.rs`, `diff_compressor.rs`, `tabular_compressor.rs`, `json_crusher.rs`, `features/telemetry.rs`):** Reordered `classify_content` to inspect payload structure before tool names; added `ContentKind::Config` (YAML/TOML), JSONL/NDJSON crushing, RFC-4180 CSV + embedded Markdown tables, relative-density diff folding, Schema-Key-Intersection TOIN, and fixed case-sensitive `"caused by:"` and Y2030 `"202"` in `log_compressor.rs`.
+- **Newline-Aligned FastCDC-2020 Gear Rolling Chunking (`store/merkle.rs`, `engine.rs`):** Added `fastcdc_chunk_lines` and `render_fastcdc_partial_alias` to emit compact delta-aliases for minor re-edits/re-reads of sibling same-directory/stem files (`W17_PolyglotFmt`: **`97.2` Goldi, `$0.1704` [-23% vs `-LexFsmCdc` `$0.2217`], `81.1%` KVHit [+4.9pt]**).
+
+#### 3. Deep-Cut `LazySweep`, Compact Structural Stubs, ACT-R/TinyLFU Memory & BOCPD/DtACI/AdaGReS (`enable_deep_cut_lazysweep`, `enable_phase_actr_memory`, `enable_bocpd_dtaci_adagres`)
+- **Deep-Cut `LazySweep` & Compact Structural Stubs (`cache/lazysweep.rs`, `rewrite.rs`):**
+  - Replaced bloated ~240-token historical sweep stubs with **5.5× leaner compact structural stubs** (`apply_sweep_rewrites_v9(..., compact_stubs)`: ~34 tok `SupersededBy` with zero stale head/tail/symbol bleed, ~44 tok `Offloaded` preserving lossless Merkle refs, while keeping full `IngressSpilled` error/query previews).
+  - Upgraded `LazySweepScheduler::evaluate_v9` with quartic residual rot, super-$L_{\text{eff}}$ deep-cut penalty, exact `prefix_stale` residual Context-Clash rent, quadratic Context-Clash severity scaling, physical KV-block minimum non-stale sweep quantum (`cache_block_tokens.max(128)`), Context-Clash cut dominance, and online `observed_stub_tokens_ema`.
+  - Lifted `W14_UltraLongTree` from **`91.2 → 93.9` Goldi** (`Rot 1.02 → 0.45`, `$0.2850 → $0.2101`), beating `B3:ObsMask(M=10)` (`91.4`) by `+2.5` points to achieve LATTICE's **first-ever `20W / 0L / 0T` clean sweep against EVERY external baseline!**
+- **4-Bit TinyLFU, ACT-R / FSRS Activity-Time Stability & Phase-Boundary Demotion (`cache/eviction.rs`, `compiler/ssa.rs`, `invariants.rs`):** Added 4-bit TinyLFU Count-Min Sketch, activity-time ACT-R/FSRS stability with grace-windowed `retention_prior_v9`, Empirical-Bayes T2 hit tracking, phase-scoped `compute_pinned_set_scoped` / `clear_non_test_error_signals()`, and `on_phase_shift_demote(protected_keys)` (protecting semantically recalled nodes while shedding stale prior-phase anchors — cutting `W19_GradualDrift` PeakTok `35,660 → 23,060` and Rot `0.54 → 0.45`).
+- **Conjugate NIG BOCPD + Conformal E-Detector, DtACI & AdaGReS (`info/lexical.rs`, `control.rs`, `optimizer.rs`):**
+  - `info/lexical.rs`: Exact Lanczos `ln_gamma` Student-$t$ Conjugate NIG **BOCPD** + **Bhattacharyya–Ramdas Conformal E-Detector** (`observe_with_bocpd`) catching gradual domain drift missed by abrupt JSD spikes.
+  - `control.rs`: **DtACI** (`DtAciCalibrator`, 4-rate Hedge pinball-loss conformal recall), `align_v9_signal_prior()`, and physical-prefix bloat feedback in `update_turn_v9`.
+  - `optimizer.rs`: Unified quartic attention penalty (`scalar_attention_penalty_unified`) + `solve_goldilocks_context_v9` with monotone CELF (`distort = 0.82`) and **AdaGReS** closed-form pool-adaptive redundancy $\beta^* = \bar{\rho}_{\text{pool}} / (\bar{\rho}_{\text{pool}} + \sigma_r + 0.08)$.
+
+#### 4. 10 New SDK Tools (33 Total), 3-Stage FTS5, 34-Tool Universal MCP Parity & Proxy Endpoints (`harness_tools.rs`, `store/fts_index.rs`, `server/mcp.rs`, `server/proxy.rs`, `main.rs`)
+- **10 New SDK Tools (`23 → 33`):** `ExplainTokenAttribution`, `ForecastContextBudget`, `CompactWithFocus`, `ExportHandoffPacket`, `ListSymbols`, `ReadSymbol`, `PinWithLease`, `ListPins`, `BrowseContextTree` (OpenViking L0/L1/L2), and `MergeSubagentBranch` (wiring `DagLedger::lowest_common_ancestor` + `SsaTracker::record_phi_merge`!).
+- **3-Stage FTS5 Cascade (`store/fts_index.rs`):** Preserves identifier characters (`_-:/.`) and falls back gracefully `AND → phrase → OR` without silently dropping identifier/path queries.
+- **Full 34-Tool MCP Parity & Proxy/CLI Upgrades:** Exposed all 7 previously unexposed SDK tools + all 10 new tools (**`17 → 34` MCP tools**, every tool advertising `"namespace"` in `inputSchema`), added `GET /lattice/attribution` & `POST /lattice/compact` on `LatticeProxy`, and added `--model` presets across `mcp`, `proxy`, and `eval`.
+
+#### 5. Expanded Arena (`20` Workloads × `15` Strategies), `44`-Variant Ablations & `43` Integration Tests
+- Added 4 new stress workloads (`W17_PolyglotFmt`, `W18_VolatileDiff`, `W19_GradualDrift`, `W20_SecAndErase`), froze `LATTICE(v0.0.8)` as a reference strategy, added 5 new `v0.0.9` ablations (`-IfcUnicodeSec`, `-LexFsmCdc`, `-DeepCutSweep`, `-PhaseActrMem`, `-BocpdDtaciAda`) → **44-variant ablation study**, and added **7 new integration tests** → **43/43 integration tests passing**.
+
+### Verified `v0.0.9` Grand Summary (`v48 → v59`, 20 Workloads × 15 Strategies)
+- **Goldilocks Score:** **`94.0`** (**#1 overall**, **`+1.4`** over `v0.0.8` `92.6`, **`+3.0`** over `v0.0.7` `91.0`, **`+13.4`** over `B6:HeadroomCrush` `80.6`)
+- **Live Recall%:** **`98.9%`** (**#1 overall** — higher than `KeepAll` `97.5%` and `v0.0.8` `98.5%`)
+- **SSA Page Fault%:** **`0.1%`** (1 single cold-start discovery fault across all 20 workloads)
+- **Context Rot:** **`0.25`** (**`-39.0%`** lower than `v0.0.8` `0.41`, **`7.0×`** lower than `HeadroomCrush` `1.75`, **`9.2×`** lower than `KeepAll` `2.31`)
+- **Total 20-Workload API Cost:** **`$5.9283`** (**`-9.3%`** cheaper than `v0.0.8` `$6.5340`, **`-35.2%`** vs `v0.0.7` `$9.1490`, **`2.94×`** cheaper than `HeadroomCrush` `$17.4369`, **`4.87×`** cheaper than `KeepAll` `$28.8753`)
+- **KV Prefix Hit%:** **`71.5%`** · **MeanTok:** **`11,588`** (**`-20.4%`** leaner than `v0.0.8` `14,556`, **`3.25×`** leaner than `HeadroomCrush` `37,715`)
+- **Invariants / Crashes / Latency:** **`100%` Invariants** (vs `98%` `v0.0.8` and `94%` on baselines), **`0` Crashes**, **`3.11ms` p95**, **100.0000% bit-exact determinism** (300/300 records identical across separate runs), **43/43 tests passing**, **0 unwraps / 0 Clippy warnings**.
+- **Paired Exact Two-Sided McNemar Significance:**
+  - `LATTICE(v0.0.9)` vs `B6:HeadroomCrush`: **`20W / 0L / 0T` (`p = 0.00000 < 0.05`)** — unanimous clean sweep!
+  - `LATTICE(v0.0.9)` vs `B3:ObsMask(M=10)`: **`20W / 0L / 0T` (`p = 0.00000 < 0.05`)** — **first-ever 20/20 clean sweep against EVERY external baseline!**
+  - `LATTICE(v0.0.9)` vs `LATTICE(v0.0.8)`: **`17W / 0L / 3T` (`p = 0.00002 < 0.05`)** — zero losses across all 20 workloads!
+
+---
+
 ## [0.0.8] - 2026-12-19
 
 ### Added

@@ -1,10 +1,11 @@
-use crate::compiler::GlossaryLink;
+use crate::compiler::{GlossaryLink, ResolvedLesson};
 use crate::features::erasure::{DecisionRecord, ErasureReceipt};
 use crate::features::okf::{OkfExportReport, OkfIngestReport, OkfValidationReport};
 use crate::features::profile::ProfileSnapshot;
 use crate::features::subagents::{SubagentAccessMode, SubagentBrief, SubagentHandoff};
+use crate::invariants::PinLease;
 use crate::store::{CatalogEntry, SessionSearchHit};
-use crate::types::{ArtifactHash, NodeId, ResourceKey};
+use crate::types::{ArtifactHash, NodeId, ResourceKey, SsaVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -121,6 +122,43 @@ pub enum HarnessToolCall {
     ExportOkfBundle {
         output_dir: String,
     },
+    /// v0.0.9: Claude Code `/context`-style exact per-category & top-node token attribution.
+    ExplainTokenAttribution,
+    /// v0.0.9: Predictive budget runway & dry-run LazySweep forecast (zero mutation).
+    ForecastContextBudget,
+    /// v0.0.9: Explicit focus-directed compaction (`/compact <focus>`), preserving nodes matching
+    /// `focus_query` or `preserve_nodes` while sweeping cold non-pinned spans immediately.
+    CompactWithFocus {
+        focus_query: String,
+        preserve_nodes: BTreeSet<NodeId>,
+    },
+    /// v0.0.9: Amp `/handoff` + Factory Artifact Trail deterministic cross-session handoff packet.
+    ExportHandoffPacket,
+    /// v0.0.9: Serena-style polyglot symbol outline over any Merkle artifact (zero-regex lexical FSM).
+    ListSymbols {
+        hash: ArtifactHash,
+    },
+    /// v0.0.9: Serena-style bounded symbol body extraction over any Merkle artifact (zero-regex lexical FSM).
+    ReadSymbol {
+        hash: ArtifactHash,
+        symbol_name: String,
+    },
+    /// v0.0.9: Pins `node_id` with a turn-bounded `TTLLock` lease (`ttl_turns` turns).
+    PinWithLease {
+        node_id: NodeId,
+        ttl_turns: u64,
+    },
+    /// v0.0.9: Lists all manual pin leases, pinned constraints, and active invariants.
+    ListPins,
+    /// v0.0.9: OpenViking-style L0/L1/L2 progressive context tree inspection (`depth`: 0, 1, or 2).
+    BrowseContextTree {
+        depth: u8,
+    },
+    /// v0.0.9: Merges a completed subagent/speculative branch into the active branch via DAG LCA
+    /// + explicit SSA `record_phi_merge` version reconciliation!
+    MergeSubagentBranch {
+        branch_name: String,
+    },
 }
 
 /// Typed tool execution results returned to the agent harness.
@@ -143,7 +181,167 @@ pub enum HarnessToolOutput {
     OkfIngestReport(OkfIngestReport),
     OkfValidationReport(OkfValidationReport),
     OkfExportReport(OkfExportReport),
+    TokenAttribution(TokenAttributionReport),
+    BudgetForecast(BudgetForecastReport),
+    FocusedCompaction(FocusedCompactionReport),
+    HandoffPacket(HandoffPacket),
+    SymbolListing(SymbolListingReport),
+    SymbolBody(SymbolBodyReport),
+    PinInventory(PinInventoryReport),
+    ContextTree(ContextTreeReport),
+    BranchMerge(BranchMergeReport),
     Ack(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeAttributionEntry {
+    pub node_id: NodeId,
+    pub turn_index: u64,
+    pub category: String,
+    pub tokens: usize,
+    pub is_pinned: bool,
+    pub is_marked_dead: bool,
+    pub primary_resource: Option<String>,
+}
+
+/// v0.0.9 exact token budget breakdown by semantic category + heaviest nodes (`/context`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenAttributionReport {
+    pub total_active_tokens: usize,
+    pub projected_wire_tokens: usize,
+    pub effective_window: usize,
+    pub usable_window: usize,
+    pub soft_envelope: usize,
+    pub headroom_to_effective: isize,
+    pub headroom_to_usable: isize,
+    pub by_category: BTreeMap<String, usize>,
+    pub top_nodes: Vec<NodeAttributionEntry>,
+}
+
+/// v0.0.9 non-mutating runway & LazySweep projection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetForecastReport {
+    pub current_tokens: usize,
+    pub projected_wire_tokens: usize,
+    pub avg_tokens_per_turn: f64,
+    pub turns_to_effective_window: Option<usize>,
+    pub turns_to_usable_ceiling: Option<usize>,
+    pub reclaimable_dead_tokens: usize,
+    pub accumulated_rent: f64,
+    pub would_sweep_now: bool,
+    pub next_sweep_cut_index: usize,
+    pub estimated_post_sweep_tokens: usize,
+}
+
+/// v0.0.9 result of explicit focus-directed compaction (`/compact <focus>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FocusedCompactionReport {
+    pub focus_query: String,
+    pub preserved_nodes: Vec<NodeId>,
+    pub stubs_created: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub tokens_reclaimed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactTrailEntry {
+    pub resource: String,
+    pub ssa_version: SsaVersion,
+    pub modified_in_session: bool,
+    pub node_id: NodeId,
+    pub content_hash: ArtifactHash,
+}
+
+/// v0.0.9 deterministic cross-session / subagent handoff packet (`/handoff`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffPacket {
+    pub active_branch: String,
+    pub turn_index: u64,
+    pub active_goal: Option<String>,
+    pub pinned_constraints: Vec<String>,
+    pub artifact_trail: Vec<ArtifactTrailEntry>,
+    pub active_decisions: Vec<DecisionRecord>,
+    pub unresolved_errors: Vec<String>,
+    pub resolved_lessons: Vec<ResolvedLesson>,
+    pub pinned_nodes: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolEntry {
+    pub name: String,
+    pub kind: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolListingReport {
+    pub hash: ArtifactHash,
+    pub grammar: String,
+    pub symbols: Vec<SymbolEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolBodyReport {
+    pub hash: ArtifactHash,
+    pub symbol_name: String,
+    pub found: bool,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinLeaseEntry {
+    pub node_id: NodeId,
+    pub lease: PinLease,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinInventoryReport {
+    pub current_turn: u64,
+    pub manual_leases: Vec<PinLeaseEntry>,
+    pub active_invariant_pins: Vec<NodeId>,
+    pub active_constraints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextTreeEntry {
+    pub level: u8,
+    pub label: String,
+    pub node_ids: Vec<NodeId>,
+    pub total_tokens: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextTreeReport {
+    pub depth: u8,
+    pub active_branch: String,
+    pub total_nodes: usize,
+    pub total_tokens: usize,
+    pub entries: Vec<ContextTreeEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhiMergeEntry {
+    pub resource: String,
+    pub active_version: SsaVersion,
+    pub incoming_version: SsaVersion,
+    pub merged_version: SsaVersion,
+    pub conflict_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchMergeReport {
+    pub target_branch: String,
+    pub source_branch: String,
+    pub lca_node: Option<NodeId>,
+    pub source_only_nodes: usize,
+    pub phi_merges: Vec<PhiMergeEntry>,
+    pub conflicts: Vec<String>,
 }
 
 /// Live human- and machine-readable snapshot of all mathematical controller variables.

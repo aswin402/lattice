@@ -23,7 +23,23 @@ pub fn compress_diff(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
         ctx.hash
     ));
 
-    for sec in &sections {
+    // Compute per-section densities to detect low-density generated/lock/vendored bloat
+    // relative to the diff's own distribution (information-theoretic, zero hardcoded lock lists!).
+    let sec_joined_all: Vec<String> = sections.iter().map(|s| s.join("\n")).collect();
+    let sec_densities: Vec<f64> = sec_joined_all
+        .iter()
+        .map(|s| intrinsic_density(s.as_bytes()))
+        .collect();
+    let mut sorted_d = sec_densities.clone();
+    sorted_d.sort_by(|a, b| a.total_cmp(b));
+    let med_density = sorted_d
+        .get(sorted_d.len() / 2)
+        .copied()
+        .unwrap_or(0.25)
+        .max(0.18);
+
+    let mut dropped_context_lines = 0usize;
+    for (sec_idx, sec) in sections.iter().enumerate() {
         let filename = extract_diff_filename(sec);
         let added = sec
             .iter()
@@ -34,9 +50,9 @@ pub fn compress_diff(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
             .filter(|l| l.starts_with('-') && !l.starts_with("---"))
             .count();
 
+        let d = sec_densities[sec_idx];
         let is_lock_or_gen = is_generated_or_lock_file(&filename);
-        let sec_joined = sec.join("\n");
-        let low_density_huge = sec.len() > 60 && intrinsic_density(sec_joined.as_bytes()) < 0.12;
+        let low_density_huge = sec.len() > 60 && d < (med_density * 0.50).clamp(0.08, 0.14);
 
         if is_lock_or_gen || low_density_huge {
             folded_files += 1;
@@ -49,7 +65,8 @@ pub fn compress_diff(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
         }
 
         total_mutations += added + removed;
-        let compacted = compact_code_diff_section(sec);
+        let (compacted, skipped) = compact_code_diff_section(sec);
+        dropped_context_lines += skipped;
         out.extend(compacted);
     }
 
@@ -62,7 +79,7 @@ pub fn compress_diff(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
         body,
         crushed_tokens,
         preserved_signals: total_mutations + folded_files,
-        lossless: folded_files == 0 && total_mutations > 0,
+        lossless: folded_files == 0 && dropped_context_lines == 0 && total_mutations > 0,
     })
 }
 
@@ -108,12 +125,11 @@ fn extract_diff_filename(sec: &[&str]) -> String {
 
 fn is_generated_or_lock_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with("cargo.lock")
-        || lower.ends_with("package-lock.json")
-        || lower.ends_with("yarn.lock")
-        || lower.ends_with("pnpm-lock.yaml")
-        || lower.ends_with("poetry.lock")
-        || lower.ends_with("uv.lock")
+    lower.ends_with(".lock")
+        || lower.ends_with("-lock.json")
+        || lower.ends_with("-lock.yaml")
+        || lower.ends_with("go.sum")
+        || lower.ends_with(".snap")
         || lower.ends_with(".min.js")
         || lower.ends_with(".min.css")
         || lower.ends_with(".pb.go")
@@ -123,7 +139,8 @@ fn is_generated_or_lock_file(path: &str) -> bool {
 }
 
 /// Preserves 100% of headers, `@@`, `+`, `-` lines, and immediate +/-1 unchanged context lines.
-fn compact_code_diff_section(sec: &[&str]) -> Vec<String> {
+/// Returns `(compacted_lines, total_dropped_unchanged_lines)` so `lossless` is strictly truthful.
+fn compact_code_diff_section(sec: &[&str]) -> (Vec<String>, usize) {
     let n = sec.len();
     let mut keep = vec![false; n];
     for (i, &line) in sec.iter().enumerate() {
@@ -149,10 +166,12 @@ fn compact_code_diff_section(sec: &[&str]) -> Vec<String> {
 
     let mut out = Vec::with_capacity(n);
     let mut skipped = 0usize;
+    let mut total_dropped = 0usize;
     for (i, &line) in sec.iter().enumerate() {
         if keep[i] {
             if skipped > 0 {
                 out.push(format!("  ... ({skipped} unchanged context lines) ..."));
+                total_dropped += skipped;
                 skipped = 0;
             }
             out.push(line.to_string());
@@ -162,6 +181,7 @@ fn compact_code_diff_section(sec: &[&str]) -> Vec<String> {
     }
     if skipped > 0 {
         out.push(format!("  ... ({skipped} unchanged context lines) ..."));
+        total_dropped += skipped;
     }
-    out
+    (out, total_dropped)
 }

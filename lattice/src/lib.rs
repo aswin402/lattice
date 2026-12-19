@@ -31,13 +31,16 @@ pub use error::{LatticeError, Result};
 pub use features::{
     compute_rolling_chunk_chain, diff_rolling_chunk_chains, export_okf_bundle, hmac_sha256_hex,
     parse_okf_bundle, parse_okf_frontmatter, resolve_okf_link, validate_okf_bundle, ActorKind,
-    ActorStamp, AttestationReceipt, AttestationVerdict, AttestedCheck, ChunkChainReport,
-    ConflictResolution, ContextStateSnapshot, ContractLattice, DecisionLedger, DecisionRecord,
-    DecisionStatus, DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput,
-    MaterializedPrompt, OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport,
-    OkfTrustTier, OkfValidationIssue, OkfValidationReport, PrefixCacheAligner, ProfileSnapshot,
-    ScopedContract, SourceRef, SubagentAccessMode, SubagentBrief, SubagentHandoff,
-    ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
+    ActorStamp, ArtifactTrailEntry, AttestationReceipt, AttestationVerdict, AttestedCheck,
+    BranchMergeReport, BudgetForecastReport, ChunkChainReport, ConflictResolution,
+    ContextStateSnapshot, ContextTreeEntry, ContextTreeReport, ContractLattice, DecisionLedger,
+    DecisionRecord, DecisionStatus, DualTimescaleProfile, ErasureReceipt, FocusedCompactionReport,
+    HandoffPacket, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, NodeAttributionEntry,
+    OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport, OkfTrustTier,
+    OkfValidationIssue, OkfValidationReport, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
+    PrefixCacheAligner, ProfileSnapshot, ScopedContract, SourceRef, SubagentAccessMode,
+    SubagentBrief, SubagentHandoff, SymbolBodyReport, SymbolEntry, SymbolListingReport,
+    TokenAttributionReport, ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
 };
 pub use graph::{ClosedBlockWardTree, TreeRetrievalReport};
 pub use info::{

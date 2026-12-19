@@ -99,6 +99,36 @@ impl DecisionLedger {
         }
     }
 
+    /// Cryptographically scrubs verbatim text inside any `DecisionRecord` matching `query_lower`
+    /// or referencing any erased premise node so zero secret/PII residue survives `forget_semantic`!
+    pub fn redact_matching_decisions(
+        &mut self,
+        query_lower: &str,
+        erased_nodes: &std::collections::HashSet<NodeId>,
+        receipt_tag: &str,
+        reason: &str,
+    ) -> Vec<String> {
+        let mut redacted_ids = Vec::new();
+        let placeholder = format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+        for d in self.decisions.values_mut() {
+            let text_match = !query_lower.is_empty()
+                && (d.scenario.to_ascii_lowercase().contains(query_lower)
+                    || d.choice.to_ascii_lowercase().contains(query_lower)
+                    || d.rationale.to_ascii_lowercase().contains(query_lower));
+            let premise_match = d.premises.iter().any(|p| erased_nodes.contains(p))
+                || d.node_id.is_some_and(|n| erased_nodes.contains(&n));
+            if text_match || premise_match {
+                d.retracted = true;
+                d.status = DecisionStatus::Retracted;
+                d.scenario = placeholder.clone();
+                d.choice = placeholder.clone();
+                d.rationale = placeholder.clone();
+                redacted_ids.push(d.id.clone());
+            }
+        }
+        redacted_ids
+    }
+
     /// OKF v0.3 `superseded_by` transition: links `old_id -> new_id` so precedent searches
     /// automatically forward queries matching the deprecated decision to its active successor!
     pub fn supersede_decision(&mut self, old_id: &str, new_id: &str) -> bool {

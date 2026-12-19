@@ -28,7 +28,7 @@ pub fn looks_like_log(text: &str) -> bool {
         lower.push_str(t);
         lower.make_ascii_lowercase();
         if lower.starts_with('[')
-            || lower.starts_with("202")
+            || has_leading_iso_date(&lower)
             || lower.contains(" info ")
             || lower.contains(" warn ")
             || lower.contains(" debug ")
@@ -128,13 +128,13 @@ pub fn compress_log(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
     let mut lower_buf = String::with_capacity(256);
     for (idx, &line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
+        lower_buf.clear();
+        lower_buf.push_str(trimmed);
+        lower_buf.make_ascii_lowercase();
         let is_stack_frame = trimmed.starts_with("-->")
             || trimmed.starts_with("at ")
             || trimmed.starts_with("File \"")
-            || trimmed.starts_with("caused by:");
-        lower_buf.clear();
-        lower_buf.push_str(line);
-        lower_buf.make_ascii_lowercase();
+            || lower_buf.starts_with("caused by:");
         if is_stack_frame || is_diagnostic_text_lower(&lower_buf) {
             diag_count += 1;
             keep_verbatim.insert(idx);
@@ -263,15 +263,46 @@ fn tokenize_and_mask(line: &str) -> Vec<&str> {
         .collect()
 }
 
+fn has_leading_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
 fn is_variable_token(tok: &str) -> bool {
     if tok.is_empty() {
         return false;
     }
-    // Pure numeric / durations / percentages / decimals
-    if tok
+    // Pure numeric / durations (`ms`/`us`/`ns`/`s`/`m`) / byte units (`kb`/`mb`/`gb`) / IPv4:port
+    let stripped_unit = tok
+        .strip_suffix("ms")
+        .or_else(|| tok.strip_suffix("us"))
+        .or_else(|| tok.strip_suffix("ns"))
+        .or_else(|| tok.strip_suffix("kb"))
+        .or_else(|| tok.strip_suffix("mb"))
+        .or_else(|| tok.strip_suffix("gb"))
+        .or_else(|| tok.strip_suffix("KB"))
+        .or_else(|| tok.strip_suffix("MB"))
+        .or_else(|| tok.strip_suffix("GB"))
+        .unwrap_or(tok);
+    if stripped_unit
         .chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == ':' || c == '+' || c == 's' || c == 'm' || c == '%')
-        && tok.chars().any(|c| c.is_ascii_digit())
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | ':' | '+' | 's' | 'm' | '%'))
+        && stripped_unit.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // RFC-4122 UUIDs (`8-4-4-4-12` hex with dashes)
+    if tok.len() == 36
+        && tok.as_bytes()[8] == b'-'
+        && tok.as_bytes()[13] == b'-'
+        && tok.as_bytes()[18] == b'-'
+        && tok.as_bytes()[23] == b'-'
+        && tok.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
     {
         return true;
     }
@@ -281,17 +312,22 @@ fn is_variable_token(tok: &str) -> bool {
             return true;
         }
     }
-    if tok.len() >= 8 && tok.chars().all(|c| c.is_ascii_hexdigit()) && tok.chars().any(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    // ISO timestamp / bracketed timestamp
-    if (tok.contains('T') || tok.contains(':'))
-        && tok.chars().filter(|c| c.is_ascii_digit()).count() >= 4
-        && (tok.starts_with('[') || tok.starts_with("20"))
+    if tok.len() >= 8
+        && tok.chars().all(|c| c.is_ascii_hexdigit())
+        && tok.chars().any(|c| c.is_ascii_digit())
     {
         return true;
     }
-    false
+    // URLs (`http://` / `https://`)
+    if tok.starts_with("http://") || tok.starts_with("https://") {
+        return true;
+    }
+    // Year-agnostic ISO / bracketed timestamp (no Y2030 `starts_with("20")` hardcode!)
+    let unbracketed = tok.trim_start_matches('[').trim_end_matches(']');
+    has_leading_iso_date(unbracketed)
+        || ((tok.contains('T') || tok.contains(':'))
+            && tok.chars().filter(|c| c.is_ascii_digit()).count() >= 4
+            && tok.starts_with('['))
 }
 
 fn template_similarity(a: &[&str], b: &[&str]) -> f64 {

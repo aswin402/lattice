@@ -1,20 +1,21 @@
-//! Layer 6c: PrefixCacheAligner — Volatile Prefix Hoisting & Byte-Faithful Frozen Prefix Guard.
+//! Layer 6c: PrefixCacheAligner — Zero-Regex Cross-Turn Diff Volatility Hoisting, Single-Pass
+//! Byte DFA Scanner & Byte-Faithful Frozen Prefix Guard.
 //!
 //! Eliminates provider KV-cache invalidation caused by upstream harnesses/MCP servers injecting
-//! volatile runtime data (ISO-8601 timestamps, UUIDs, JWTs, request nonces, Unix epochs) into
-//! Zone 0 system prompts:
-//! 1. Deterministically extracts volatile tokens from Zone 0 into canonical placeholders
-//!    (`<LATTICE_VOLATILE_TS_0>`, `<LATTICE_VOLATILE_UUID_0>`, ...).
-//! 2. Hoists the exact live runtime values into Zone 3 (`[LATTICE_STATE_ANCHOR]`) so the model
-//!    retains 100% visibility of current timestamps/IDs with ZERO Zone-0 KV-cache busts!
-//! 3. Cryptographically verifies the Byte-Faithful Frozen Prefix Invariant across append-only
-//!    `RentAppendOnly` turns (SHA-256 over exact serialized wire bytes).
+//! volatile runtime data (RFC-3339 timestamps, RFC-4122 UUIDs, JWS/JWTs, request nonces, custom
+//! counters, or Unix epochs) into Zone 0 system prompts — with **ZERO regexes**:
+//! 1. **Turn >= 2 Cross-Turn Token-Diff Volatility Hoisting:** Compares aligned tokens against the
+//!    prior raw Zone-0 prompt; any token position that mutated across turns is provably volatile
+//!    and replaced with `<LATTICE_VOLATILE_DIFF_k>`, never touching static Git SHAs or copyright dates!
+//! 2. **Turn-1 Single-Pass O(n) Byte DFA Scanner:** Recognizes exact RFC-3339 timestamps (calendar-
+//!    validated), RFC-4122 UUIDs, 3-part base64url JWS tokens, and context-keyed Unix epochs /
+//!    high-entropy nonces without Y2033 cutoffs or static SHA false positives.
+//! 3. **Multi-Block Safe (`stabilize_zone0_blocks`):** Continuous slot indexing across Anthropic
+//!    multi-block `system` arrays (zero `<LATTICE_VOLATILE_TS_0>` placeholder collisions).
 
 use crate::store::MerkleStore;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 hex digest (zero external crates).
 /// Used for CVE-2025-46570 multi-tenant `cache_salt` derivation and chunk chain salting.
@@ -173,13 +174,17 @@ pub struct StabilizedPrefix {
     pub volatile_count: usize,
 }
 
-/// Cryptographic frozen-prefix verifier + volatile Zone-0 hoister.
+/// Cryptographic frozen-prefix verifier + zero-regex volatile Zone-0 hoister.
 #[derive(Debug, Default, Clone)]
 pub struct PrefixCacheAligner {
     last_hoisted: Vec<(String, String)>,
     total_hoisted_events: u64,
     last_frozen_hashes: Vec<String>,
     frozen_prefix_violations: u64,
+    /// Previous raw Zone-0 token sequence for Turn >= 2 cross-turn diff volatility detection.
+    prev_raw_tokens: Vec<String>,
+    /// Token indices proven volatile via cross-turn diff (never eats static Git SHAs / copyright dates).
+    diff_volatile_indices: std::collections::BTreeSet<usize>,
 }
 
 impl PrefixCacheAligner {
@@ -204,7 +209,10 @@ impl PrefixCacheAligner {
     }
 
     /// Deterministically stabilizes a Zone-0 system prompt by replacing volatile runtime tokens
-    /// with canonical slots and recording their live values for Zone-3 tail hoisting.
+    /// with canonical slots and recording their live values for Zone-3 tail hoisting — with
+    /// **ZERO regexes**: combines a single-pass O(n) byte DFA (RFC-3339 timestamps, RFC-4122 UUIDs,
+    /// 3-part base64url JWS, runtime-keyed epochs/nonces) with Turn >= 2 cross-turn token-diff
+    /// volatility detection.
     pub fn stabilize_zone0(&mut self, raw_system: &str, enabled: bool) -> StabilizedPrefix {
         if !enabled {
             self.last_hoisted.clear();
@@ -215,15 +223,58 @@ impl PrefixCacheAligner {
             };
         }
 
-        let mut text = raw_system.to_string();
+        let mut counters = SlotCounters::default();
         let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut text = stabilize_segment_dfa(raw_system, &mut counters, &mut bindings);
 
-        // Order matters: JWTs first (longest), then UUIDs, then ISO timestamps, then Unix epochs, then high-entropy hex nonces.
-        text = replace_pattern(&text, jwt_regex(), "JWT", &mut bindings);
-        text = replace_pattern(&text, uuid_regex(), "UUID", &mut bindings);
-        text = replace_pattern(&text, iso_ts_regex(), "TS", &mut bindings);
-        text = replace_pattern(&text, unix_epoch_regex(), "EPOCH", &mut bindings);
-        text = replace_high_entropy_hex(&text, &mut bindings);
+        // Turn >= 2 Cross-Turn Token-Diff Volatility Detection:
+        // If the structural token layout matches the prior turn's stabilized Zone-0 text and any
+        // specific aligned token position mutated (e.g., custom build counter, bare nonce, or
+        // non-standard date format), promote that exact slot to `<LATTICE_VOLATILE_DIFF_k>`!
+        let curr_tokens = split_ws_preserving_tokens(&text);
+        if !self.prev_raw_tokens.is_empty() && self.prev_raw_tokens.len() == curr_tokens.len() {
+            for idx in 0..curr_tokens.len() {
+                if !curr_tokens[idx].starts_with("<LATTICE_VOLATILE_")
+                    && curr_tokens[idx] != self.prev_raw_tokens[idx]
+                {
+                    self.diff_volatile_indices.insert(idx);
+                }
+            }
+            if !self.diff_volatile_indices.is_empty() {
+                let mut rebuilt = String::with_capacity(text.len() + 64);
+                let mut diff_idx = 0usize;
+                let mut tok_idx = 0usize;
+                let mut i = 0usize;
+                let bytes = text.as_bytes();
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_whitespace() {
+                        rebuilt.push(bytes[i] as char);
+                        i += 1;
+                    } else {
+                        let start = i;
+                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let tok = &text[start..i];
+                        if self.diff_volatile_indices.contains(&tok_idx)
+                            && !tok.starts_with("<LATTICE_VOLATILE_")
+                        {
+                            let slot = format!("<LATTICE_VOLATILE_DIFF_{diff_idx}>");
+                            diff_idx += 1;
+                            bindings.push((slot.clone(), tok.to_string()));
+                            rebuilt.push_str(&slot);
+                        } else {
+                            rebuilt.push_str(tok);
+                        }
+                        tok_idx += 1;
+                    }
+                }
+                text = rebuilt;
+            }
+        } else {
+            self.diff_volatile_indices.clear();
+        }
+        self.prev_raw_tokens = curr_tokens;
 
         let count = bindings.len();
         if count > 0 {
@@ -236,6 +287,34 @@ impl PrefixCacheAligner {
             hoisted_bindings: bindings,
             volatile_count: count,
         }
+    }
+
+    /// Stabilizes multiple Anthropic Zone-0 `system` text blocks in a single continuous pass so
+    /// placeholder indices (`<LATTICE_VOLATILE_TS_0>`, `_1`, ...) never collide across blocks
+    /// and `last_hoisted` contains the complete unified binding table!
+    pub fn stabilize_zone0_blocks(
+        &mut self,
+        blocks: &[&str],
+        enabled: bool,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        if !enabled {
+            self.last_hoisted.clear();
+            return (
+                blocks.iter().map(|s| (*s).to_string()).collect(),
+                Vec::new(),
+            );
+        }
+        let mut counters = SlotCounters::default();
+        let mut bindings = Vec::new();
+        let mut out_blocks = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            out_blocks.push(stabilize_segment_dfa(blk, &mut counters, &mut bindings));
+        }
+        if !bindings.is_empty() {
+            self.total_hoisted_events += bindings.len() as u64;
+        }
+        self.last_hoisted = bindings.clone();
+        (out_blocks, bindings)
     }
 
     /// Renders hoisted live runtime bindings for Zone 3 tail anchor (zero Zone-0 mutation).
@@ -318,51 +397,298 @@ impl PrefixCacheAligner {
     }
 }
 
-fn replace_pattern(
+#[derive(Default)]
+struct SlotCounters {
+    jwt: usize,
+    uuid: usize,
+    ts: usize,
+    epoch: usize,
+    nonce: usize,
+}
+
+fn split_ws_preserving_tokens(s: &str) -> Vec<String> {
+    s.split_whitespace().map(ToString::to_string).collect()
+}
+
+/// Single-pass O(n) zero-regex byte DFA stabilizing RFC-3339 timestamps, RFC-4122 UUIDs,
+/// 3-part base64url JWS tokens, and runtime-context Unix epochs / high-entropy hex nonces.
+fn stabilize_segment_dfa(
     input: &str,
-    re: Option<&Regex>,
-    tag: &str,
+    counters: &mut SlotCounters,
     bindings: &mut Vec<(String, String)>,
 ) -> String {
-    let Some(re) = re else {
-        return input.to_string();
-    };
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0usize;
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0usize;
 
-    for (local_idx, m) in re.find_iter(input).enumerate() {
-        out.push_str(&input[last..m.start()]);
-        let slot = format!("<LATTICE_VOLATILE_{tag}_{local_idx}>");
-        bindings.push((slot.clone(), m.as_str().to_string()));
-        out.push_str(&slot);
-        last = m.end();
+    while i < n {
+        let prev_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+
+        // 1. 3-part base64url JWS (`eyJ... . eyJ... . sig`)
+        if prev_boundary && i + 26 <= n && &bytes[i..i + 3] == b"eyJ" {
+            if let Some(end) = match_jwt_dfa(bytes, i) {
+                let slot = format!("<LATTICE_VOLATILE_JWT_{}>", counters.jwt);
+                counters.jwt += 1;
+                bindings.push((slot.clone(), input[i..end].to_string()));
+                out.push_str(&slot);
+                i = end;
+                continue;
+            }
+        }
+
+        // 2. RFC-4122 UUID (`8-4-4-4-12` hex with word boundaries)
+        if prev_boundary && i + 36 <= n && bytes[i].is_ascii_hexdigit() {
+            if let Some(end) = match_uuid_dfa(bytes, i) {
+                let slot = format!("<LATTICE_VOLATILE_UUID_{}>", counters.uuid);
+                counters.uuid += 1;
+                bindings.push((slot.clone(), input[i..end].to_string()));
+                out.push_str(&slot);
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. Calendar-validated RFC-3339 / ISO-8601 timestamp (`YYYY-MM-DD[T ]HH:MM:SS(.frac)?(Z|±HH:MM)?`)
+        if prev_boundary && i + 19 <= n && bytes[i].is_ascii_digit() {
+            if let Some(end) = match_rfc3339_dfa(bytes, i) {
+                let slot = format!("<LATTICE_VOLATILE_TS_{}>", counters.ts);
+                counters.ts += 1;
+                bindings.push((slot.clone(), input[i..end].to_string()));
+                out.push_str(&slot);
+                i = end;
+                continue;
+            }
+        }
+
+        // 4. Context-keyed Unix epoch (10 or 13 digits, NO Y2033 `1[6-9]` hardcode!)
+        if prev_boundary && i + 10 <= n && bytes[i].is_ascii_digit() {
+            if let Some(end) = match_epoch_dfa(input, bytes, i) {
+                let slot = format!("<LATTICE_VOLATILE_EPOCH_{}>", counters.epoch);
+                counters.epoch += 1;
+                bindings.push((slot.clone(), input[i..end].to_string()));
+                out.push_str(&slot);
+                i = end;
+                continue;
+            }
+        }
+
+        // 5. Runtime-context high-entropy hex nonce (24..=64 hex chars, normalized H/4.0 > 0.775,
+        //    only hoisted when NOT prefixed by static hash/commit context so Git SHAs stay untouched!)
+        if prev_boundary && i + 24 <= n && bytes[i].is_ascii_hexdigit() {
+            if let Some(end) = match_hex_nonce_dfa(input, bytes, i) {
+                let slot = format!("<LATTICE_VOLATILE_NONCE_{}>", counters.nonce);
+                counters.nonce += 1;
+                bindings.push((slot.clone(), input[i..end].to_string()));
+                out.push_str(&slot);
+                i = end;
+                continue;
+            }
+        }
+
+        // Advance cleanly by 1 UTF-8 scalar value.
+        let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
     }
-    out.push_str(&input[last..]);
+
     out
 }
 
-fn replace_high_entropy_hex(input: &str, bindings: &mut Vec<(String, String)>) -> String {
-    let Some(re) = hex_nonce_regex() else {
-        return input.to_string();
-    };
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0usize;
-    let mut local_idx = 0usize;
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
 
-    for m in re.find_iter(input) {
-        let s = m.as_str();
-        // Verify Shannon entropy > 3.1 bits/char (rules out repetitive hex constants like 0000... or ffff...).
-        if hex_shannon_entropy(s) > 3.1 {
-            out.push_str(&input[last..m.start()]);
-            let slot = format!("<LATTICE_VOLATILE_NONCE_{local_idx}>");
-            local_idx += 1;
-            bindings.push((slot.clone(), s.to_string()));
-            out.push_str(&slot);
-            last = m.end();
+#[inline]
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn match_jwt_dfa(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut p = start + 3;
+    while p < n && is_b64url(bytes[p]) {
+        p += 1;
+    }
+    if p - start < 11 || p + 4 >= n || bytes[p] != b'.' || &bytes[p + 1..p + 4] != b"eyJ" {
+        return None;
+    }
+    let p2_start = p + 1;
+    p = p2_start + 3;
+    while p < n && is_b64url(bytes[p]) {
+        p += 1;
+    }
+    if p - p2_start < 11 || p + 1 >= n || bytes[p] != b'.' {
+        return None;
+    }
+    let p3_start = p + 1;
+    p = p3_start;
+    while p < n && is_b64url(bytes[p]) {
+        p += 1;
+    }
+    if p - p3_start < 8 {
+        return None;
+    }
+    if p < n && is_word_byte(bytes[p]) {
+        return None;
+    }
+    Some(p)
+}
+
+fn match_uuid_dfa(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = start + 36;
+    if end > bytes.len() {
+        return None;
+    }
+    if end < bytes.len() && (is_word_byte(bytes[end]) || bytes[end] == b'-') {
+        return None;
+    }
+    for (off, &b) in bytes[start..end].iter().enumerate() {
+        let is_dash = matches!(off, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return None;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return None;
         }
     }
-    out.push_str(&input[last..]);
-    out
+    Some(end)
+}
+
+fn parse_2d(bytes: &[u8], pos: usize) -> Option<u32> {
+    let a = bytes.get(pos)?;
+    let b = bytes.get(pos + 1)?;
+    if !a.is_ascii_digit() || !b.is_ascii_digit() {
+        return None;
+    }
+    Some(((a - b'0') as u32) * 10 + ((b - b'0') as u32))
+}
+
+fn match_rfc3339_dfa(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if start + 19 > n {
+        return None;
+    }
+    if !bytes[start..start + 4].iter().all(u8::is_ascii_digit)
+        || bytes[start + 4] != b'-'
+        || bytes[start + 7] != b'-'
+        || !matches!(bytes[start + 10], b'T' | b' ')
+        || bytes[start + 13] != b':'
+        || bytes[start + 16] != b':'
+    {
+        return None;
+    }
+    let month = parse_2d(bytes, start + 5)?;
+    let day = parse_2d(bytes, start + 8)?;
+    let hour = parse_2d(bytes, start + 11)?;
+    let min = parse_2d(bytes, start + 14)?;
+    let sec = parse_2d(bytes, start + 17)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let mut p = start + 19;
+    if p < n && bytes[p] == b'.' {
+        let frac_start = p + 1;
+        let mut q = frac_start;
+        while q < n && bytes[q].is_ascii_digit() {
+            q += 1;
+        }
+        if q > frac_start {
+            p = q;
+        }
+    }
+    if p < n && bytes[p] == b'Z' {
+        p += 1;
+    } else if p + 6 <= n
+        && matches!(bytes[p], b'+' | b'-')
+        && bytes[p + 3] == b':'
+        && parse_2d(bytes, p + 1).is_some_and(|h| h <= 23)
+        && parse_2d(bytes, p + 4).is_some_and(|m| m <= 59)
+    {
+        p += 6;
+    }
+    if p < n && is_word_byte(bytes[p]) {
+        return None;
+    }
+    Some(p)
+}
+
+fn match_epoch_dfa(input: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut p = start;
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    let len = p - start;
+    if len != 10 && len != 13 {
+        return None;
+    }
+    if p < bytes.len() && is_word_byte(bytes[p]) {
+        return None;
+    }
+    let ctx_start = start.saturating_sub(28);
+    let ctx = input[ctx_start..start].to_ascii_lowercase();
+    let has_time_ctx = ctx.contains("epoch")
+        || ctx.contains("timestamp")
+        || ctx.contains("time")
+        || ctx.contains("ts=")
+        || ctx.contains("ts:")
+        || ctx.contains("now=")
+        || ctx.contains("now:")
+        || ctx.contains("unix");
+    // Only hoist unkeyed 10/13-digit numbers if they explicitly sit in a timestamp context
+    // (or >= 1_500_000_000 in 10-digit seconds without a Y2033 upper cutoff!).
+    let val: u64 = input[start..p].parse().ok()?;
+    let plausible_epoch = if len == 10 {
+        (1_500_000_000..=4_102_444_800).contains(&val) // 2017..2100
+    } else {
+        (1_500_000_000_000..=4_102_444_800_000).contains(&val)
+    };
+    if plausible_epoch && (has_time_ctx || val >= 1_700_000_000) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn match_hex_nonce_dfa(input: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut p = start;
+    while p < bytes.len() && bytes[p].is_ascii_hexdigit() {
+        p += 1;
+    }
+    let len = p - start;
+    if !(24..=64).contains(&len) {
+        return None;
+    }
+    if p < bytes.len() && is_word_byte(bytes[p]) {
+        return None;
+    }
+    // Never hoist static Git commit SHAs or content/Merkle hashes!
+    let ctx_start = start.saturating_sub(32);
+    let ctx = input[ctx_start..start].to_ascii_lowercase();
+    let is_static_ref = ctx.contains("commit")
+        || ctx.contains("sha256")
+        || ctx.contains("sha-256")
+        || ctx.contains("ref=")
+        || ctx.contains("hash=")
+        || ctx.contains("merkle")
+        || ctx.contains("digest");
+    if is_static_ref {
+        return None;
+    }
+    let s = &input[start..p];
+    // Normalized hex Shannon entropy: `H / log2(16) = H / 4.0 > 0.775` (rules out 0000... / ffff...).
+    if hex_shannon_entropy(s) / 4.0 > 0.775 {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 fn hex_shannon_entropy(s: &str) -> f64 {
@@ -382,44 +708,4 @@ fn hex_shannon_entropy(s: &str) -> f64 {
         }
     }
     h
-}
-
-fn jwt_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").ok()
-    })
-    .as_ref()
-}
-
-fn uuid_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
-            .ok()
-    })
-    .as_ref()
-}
-
-fn iso_ts_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b",
-        )
-        .ok()
-    })
-    .as_ref()
-}
-
-fn unix_epoch_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:1[6-9]\d{8}(?:\d{3})?)\b").ok())
-        .as_ref()
-}
-
-fn hex_nonce_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{24,64}\b").ok())
-        .as_ref()
 }

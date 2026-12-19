@@ -1015,6 +1015,20 @@ pub struct AblationConfig {
     pub enable_density_log_budget: bool,
     /// v0.0.8 Performance Layer: Fast-mode zero-alloc scratch zstd novelty, u32 CSR BM25, bit-parallel POPCNT b4/b2 & low-pressure fast path.
     pub enable_fast_kernels: bool,
+    /// v0.0.9 Layer 0/2c/6c (CaMeL/FIDES/Reverse-CAPTCHA): 2D Product IFC taint lattice, invisible Unicode/UTS#39 sanitizer,
+    /// zero-regex token-window injection guard + prefix-trie/entropy secret scanner, and zero-regex diff/DFA PrefixCacheAligner.
+    pub enable_ifc_unicode_security: bool,
+    /// v0.0.9 Layer 0d/1c/4a (FastCDC + Lexical FSM): Zero-regex single-pass polyglot lexical FSM, structure-first ContentRouter,
+    /// JSONL/YAML/TOML/RFC-4180 CSV/embedded-MD-table compressors, MDL Drain, schema-key TOIN & Gear-hash FastCDC partial aliasing.
+    pub enable_lexical_fsm_and_cdc: bool,
+    /// v0.0.9 Layer 5b/6a/7: Unified convex Phi/Phi' barrier, monotone CELF bound, physical-utilization control & prefix-rot deep-cut LazySweep.
+    pub enable_deep_cut_lazysweep: bool,
+    /// v0.0.9 Layer 5a/2a/6e (W-TinyLFU + ACT-R/FSRS + FOREVER): Phase-aware cold T2/write-pin hygiene, bounded 4-bit Count-Min Sketch,
+    /// Empirical-Bayes cache hit prior & ACT-R/FSRS Activity-Time stability.
+    pub enable_phase_actr_memory: bool,
+    /// v0.0.9 Layer 4c/5b/7 (BOCPD + Conformal E-Detector + DtACI + AdaGReS): Conjugate NIG BOCPD + conformal e-detector phase shifts,
+    /// closed-loop fault-driven DtACI conformal recall, AdaGReS pool-adaptive beta* & RLS wire/stub estimator.
+    pub enable_bocpd_dtaci_adagres: bool,
 }
 
 impl Default for AblationConfig {
@@ -1054,12 +1068,17 @@ impl Default for AblationConfig {
             enable_ssa_read_alias: true,
             enable_density_log_budget: true,
             enable_fast_kernels: true,
+            enable_ifc_unicode_security: true,
+            enable_lexical_fsm_and_cdc: true,
+            enable_deep_cut_lazysweep: true,
+            enable_phase_actr_memory: true,
+            enable_bocpd_dtaci_adagres: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.8 layers disabled).
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.9 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -1085,11 +1104,16 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.8 layers disabled).
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.9 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
@@ -1111,11 +1135,16 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.8 layers disabled).
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.9 layers disabled).
     pub fn v0_0_3_reference() -> Self {
         Self {
             enable_dred_tms: false,
@@ -1136,11 +1165,16 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.8 layers disabled).
+    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.9 layers disabled).
     pub fn v0_0_5_reference() -> Self {
         Self {
             enable_chunk_alignment: false,
@@ -1157,11 +1191,16 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7–v0.0.8 layers disabled).
+    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7–v0.0.9 layers disabled).
     pub fn v0_0_6_reference() -> Self {
         Self {
             enable_turbovec_b4_b2: false,
@@ -1173,11 +1212,16 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.7` reference configuration (v0.0.8 causal ARC/Denning/density/fast-kernel layers disabled).
+    /// Frozen `LATTICE v0.0.7` reference configuration (v0.0.8–v0.0.9 layers disabled).
     pub fn v0_0_7_reference() -> Self {
         Self {
             enable_causal_arc_prior: false,
@@ -1185,7 +1229,134 @@ impl AblationConfig {
             enable_ssa_read_alias: false,
             enable_density_log_budget: false,
             enable_fast_kernels: false,
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
             ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.8` reference configuration (v0.0.9 IFC/FSM-CDC/deep-cut/ACT-R/BOCPD layers disabled).
+    pub fn v0_0_8_reference() -> Self {
+        Self {
+            enable_ifc_unicode_security: false,
+            enable_lexical_fsm_and_cdc: false,
+            enable_deep_cut_lazysweep: false,
+            enable_phase_actr_memory: false,
+            enable_bocpd_dtaci_adagres: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Capability-typed security descriptor for harness tools (default-deny for ReadOnly subagents).
+/// Replaces brittle hardcoded substring lists (`"read_file"`, `"edit_file"`, `"run_command"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolCapabilities {
+    pub reads_workspace: bool,
+    pub writes_workspace: bool,
+    pub exec_shell: bool,
+    pub network_untrusted: bool,
+    pub agent_control: bool,
+}
+
+impl ToolCapabilities {
+    /// Deterministic capability classification derived from canonical action semantics and
+    /// explicit `ToolEffect` observations (with strict fail-closed classification for shell/network/control).
+    pub fn classify(tool_name: &str, effects: &[ToolEffect]) -> Self {
+        let lower = tool_name.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has_tok = |targets: &[&str]| tokens.iter().any(|t| targets.contains(t));
+
+        let effect_read = effects
+            .iter()
+            .any(|e| matches!(e, ToolEffect::Read { .. }));
+        let effect_write = effects
+            .iter()
+            .any(|e| matches!(e, ToolEffect::Write { .. }));
+
+        let agent_control = has_tok(&["spawn", "kill", "stop", "abort", "subagent", "agent", "agents"])
+            && !has_tok(&["agentsmd"]);
+        let exec_shell = has_tok(&[
+            "command", "cmd", "exec", "shell", "bash", "sh", "zsh", "terminal", "run",
+            "deploy", "publish", "eval", "python", "node", "script",
+        ]) && !has_tok(&["test", "tests", "check", "lint", "clippy", "verify"]);
+        let is_test_runner = has_tok(&["test", "tests", "pytest", "jest", "vitest", "cargo", "forge", "verify", "check", "lint"]);
+        let network_untrusted = has_tok(&[
+            "web", "url", "http", "https", "fetch", "scrape", "browser", "curl", "wget",
+            "external", "rss", "email", "mail", "slack", "discord", "jira", "github",
+            "tavily", "playwright", "untrusted", "search",
+        ]) && !has_tok(&["artifact", "session", "grep", "ripgrep", "rg", "glob", "file", "symbol", "repo", "codebase", "workspace"]);
+        let writes_workspace = effect_write
+            || has_tok(&[
+                "write", "edit", "patch", "apply", "delete", "remove", "rm", "mv",
+                "rename", "create", "mkdir", "touch", "format", "fmt", "commit", "push",
+                "merge", "checkout", "reset", "install", "update", "replace", "insert",
+            ]);
+        let reads_workspace = effect_read
+            || (!writes_workspace
+                && !exec_shell
+                && !network_untrusted
+                && !agent_control
+                && (has_tok(&[
+                    "read", "view", "cat", "open", "get", "list", "ls", "find", "glob",
+                    "grep", "rg", "ripgrep", "diff", "status", "log", "blame", "symbol",
+                    "symbols", "outline", "inspect", "discover", "fetch", "repo", "map",
+                    "stat", "head", "tail", "tree", "browse", "precedents", "bitemporal",
+                    "profile", "dox", "okf", "validate", "attribution", "forecast",
+                ]) || is_test_runner));
+
+        Self {
+            reads_workspace,
+            writes_workspace,
+            exec_shell,
+            network_untrusted,
+            agent_control,
+        }
+    }
+
+    /// Strict default-deny check for `SubagentAccessMode::ReadOnly`:
+    /// ONLY tools positively classified as read-only workspace/analysis tools with zero write,
+    /// shell execution, untrusted network, or agent-control capability are permitted!
+    pub fn is_readonly_safe(self) -> bool {
+        self.reads_workspace
+            && !self.writes_workspace
+            && !self.exec_shell
+            && !self.agent_control
+    }
+
+    /// True when the tool operates directly on trusted local workspace files/tests (not untrusted external feeds).
+    pub fn is_trusted_local_workspace(self) -> bool {
+        (self.reads_workspace || self.writes_workspace)
+            && !self.network_untrusted
+            && !self.exec_shell
+    }
+}
+
+/// Confidentiality axis of the 2D FIDES/CaMeL Product IFC Security Lattice (`Public <= Internal <= Secret`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ConfidentialityTier {
+    #[default]
+    Public = 0,
+    Internal = 1,
+    Secret = 2,
+}
+
+impl ConfidentialityTier {
+    pub fn join(self, other: Self) -> Self {
+        if self >= other { self } else { other }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Internal => "internal",
+            Self::Secret => "secret",
         }
     }
 }

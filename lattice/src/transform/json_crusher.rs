@@ -16,9 +16,46 @@ use crate::transform::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Detects NDJSON / JSONL streams (`>= 3` consecutive JSON object lines).
+pub fn looks_like_jsonl(trimmed: &str) -> bool {
+    let mut obj_lines = 0usize;
+    let mut checked = 0usize;
+    for line in trimmed.lines().take(12) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if t.starts_with('{') && t.ends_with('}') && serde_json::from_str::<Value>(t).is_ok() {
+            obj_lines += 1;
+        }
+    }
+    checked >= 3 && obj_lines == checked
+}
+
 pub fn crush_json(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult> {
-    let parsed: Value = serde_json::from_str(raw.trim()).ok()?;
+    let trimmed = raw.trim();
     let raw_tokens = ctx.estimate_tokens(raw);
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) if looks_like_jsonl(trimmed) => {
+            let mut items = Vec::new();
+            for line in trimmed.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    items.push(v);
+                }
+            }
+            if items.len() < 3 {
+                return None;
+            }
+            Value::Array(items)
+        }
+        Err(_) => return None,
+    };
 
     match &parsed {
         Value::Array(arr) if arr.len() >= 3 => crush_array_root(None, arr, raw_tokens, ctx),

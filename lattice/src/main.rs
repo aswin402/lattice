@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 16-workload x 14-strategy benchmark arena (LATTICE v0.0.8 vs v0.0.7..v0.0.1 vs 7 baselines)
+    /// Run full 20-workload x 15-strategy benchmark arena (LATTICE v0.0.9 vs v0.0.8..v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -50,6 +50,9 @@ enum Command {
         /// Optional persistent state directory (Merkle store + DAG WAL + SQLite FTS5)
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Target model pricing & context-window preset (anthropic-200k, openai-128k, deepseek-128k, local-32k, lmcache-prefix, lmcache-blend, portal-128k)
+        #[arg(long, default_value = "anthropic-200k")]
+        model: String,
     },
     /// Run drop-in local HTTP/1.1 reverse proxy for Anthropic (/v1/messages) and OpenAI/DeepSeek (/v1/chat/completions, /v1/responses)
     Proxy {
@@ -62,6 +65,9 @@ enum Command {
         /// Optional persistent state directory for lossless Merkle recovery across restarts
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// Target model pricing & context-window preset (anthropic-200k, openai-128k, deepseek-128k, local-32k, lmcache-prefix, lmcache-blend, portal-128k)
+        #[arg(long, default_value = "anthropic-200k")]
+        model: String,
         /// Inject proxy-derived HMAC-SHA256 `cache_salt` and `kv_transfer_params` for vLLM/LMCache/SGLang upstreams (CVE-2025-46570)
         #[arg(long, default_value_t = false)]
         inject_cache_salt: bool,
@@ -122,10 +128,11 @@ fn main() -> Result<()> {
         Command::DemoTools => {
             run_tools_demo()?;
         }
-        Command::Mcp { state_dir } => {
+        Command::Mcp { state_dir, model } => {
+            let spec = parse_model_preset(&model);
             let mut server = match state_dir {
-                Some(dir) => McpServer::open_persistent(dir, ModelSpec::anthropic_200k())?,
-                None => McpServer::in_memory(ModelSpec::anthropic_200k())?,
+                Some(dir) => McpServer::open_persistent(dir, spec)?,
+                None => McpServer::in_memory(spec)?,
             };
             server.run_stdio()?;
         }
@@ -133,15 +140,17 @@ fn main() -> Result<()> {
             listen,
             upstream,
             state_dir,
+            model,
             inject_cache_salt,
             cache_salt_secret,
             lmcache_controller,
         } => {
+            let spec = parse_model_preset(&model);
             let proxy = LatticeProxy::bind(ProxyConfig {
                 listen_addr: listen,
                 upstream_base_url: upstream.clone(),
                 state_dir,
-                model: ModelSpec::anthropic_200k(),
+                model: spec,
                 inject_cache_salt,
                 cache_salt_secret,
                 lmcache_controller_url: lmcache_controller,
@@ -153,7 +162,8 @@ fn main() -> Result<()> {
                 upstream
             );
             eprintln!(
-                "  Health: http://{}/health  |  Stats: http://{}/lattice/stats",
+                "  Health: http://{}/health  |  Stats: http://{}/lattice/stats  |  Attribution: http://{}/lattice/attribution",
+                proxy.local_addr(),
                 proxy.local_addr(),
                 proxy.local_addr()
             );
@@ -165,18 +175,19 @@ fn main() -> Result<()> {
             live_url,
             model,
         } => {
+            let spec = parse_model_preset(&model);
             let sample_jsonl = built_in_sample_trace_jsonl();
             let (report, raw_jsonl) = match &trace {
                 Some(path) => {
                     let raw = std::fs::read_to_string(path)?;
-                    let rep = evaluate_trace_file(path, ModelSpec::anthropic_200k())?;
+                    let rep = evaluate_trace_file(path, spec)?;
                     (rep, raw)
                 }
                 None => {
                     let rep = evaluate_trace_jsonl(
                         "builtin_swe_polyglot_sample.jsonl",
                         &sample_jsonl,
-                        ModelSpec::anthropic_200k(),
+                        spec,
                     )?;
                     (rep, sample_jsonl)
                 }
@@ -193,6 +204,22 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_model_preset(name: &str) -> ModelSpec {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "openai" | "openai-200k" | "openai-128k" | "gpt-4o" | "gpt-4.1" => {
+            ModelSpec::openai_200k()
+        }
+        "deepseek" | "deepseek-128k" | "deepseek-v3" => ModelSpec::deepseek_128k(),
+        "local" | "local-32k" | "tight-32k" | "ollama" | "vllm-32k" => {
+            ModelSpec::tight_32k_uncached()
+        }
+        "lmcache-prefix" | "vllm-lmcache" => ModelSpec::lmcache_prefix_128k(),
+        "lmcache-blend" | "cacheblend" => ModelSpec::lmcache_blend_128k(),
+        "portal" | "portal-128k" => ModelSpec::portal_128k(),
+        _ => ModelSpec::anthropic_200k(),
+    }
 }
 
 fn run_tools_demo() -> Result<()> {

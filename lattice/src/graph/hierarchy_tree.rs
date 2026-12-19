@@ -523,6 +523,7 @@ impl ClosedBlockWardTree {
         self.frozen_nodes.clear();
         self.node_to_leaf.clear();
         self.node_tokens.clear();
+        self.node_vecs.clear();
         self.node_sigs.clear();
         self.boundary_succ.clear();
         self.boundary_node_succ.clear();

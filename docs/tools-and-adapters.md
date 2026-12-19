@@ -1,68 +1,77 @@
 # Agent Harness Tools, Features & Provider Adapters
 
-LATTICE ships as a complete context runtime—not just an eviction algorithm—providing every context tool, dynamic rule mechanism, multi-agent isolation guard, and provider protocol adapter required by modern AI agent harnesses.
+LATTICE ships as a complete context runtime—not just an eviction algorithm—providing **33 SDK context tools**, **34 universal-namespace MCP tools**, a **multi-tenant HTTP/1.1 reverse proxy**, dynamic stream rules, multi-agent isolation guards, and **9 provider protocol adapters** required by modern AI agent harnesses.
 
 ---
 
-## 1. Exposed Context Tool Suite (`HarnessToolCall`)
+## 1. Exposed Context Tool Suite (`HarnessToolCall`, 33 SDK Tools)
 
 Invoke any tool via `LatticeEngine::execute_tool(call)`:
 
 | Tool Variant | Complexity | Purpose |
 | :--- | :---: | :--- |
-| `FetchArtifact { hash, start_line?, end_line? }` | $O(1)$ | Lossless recovery (`R_unfold`) or surgical line-range read of any offloaded/spilled/folded payload from the SHA-256 Merkle store |
-| `SearchSession { query, limit }` | $< 1\text{ ms}$ | Zero-embedding SQLite FTS5 BM25 search across the full immutable session trajectory (including stubbed history) |
+| `FetchArtifact { hash, start_line?, end_line? }` | $O(1)$ | Lossless recovery (`R_unfold`) or surgical line-range read of any offloaded/spilled/folded payload from the SHA-256 Merkle store (guarded by strict 64-char hex validation) |
+| `SearchSession { query, limit }` | $< 1\text{ ms}$ | Zero-embedding 3-stage SQLite FTS5 BM25 search cascade (`AND → phrase → OR`, preserving `_-:/.` identifiers) across the full immutable session trajectory |
 | `DiscoverTools { query, category?, limit, auto_activate }` | $< 1\text{ ms}$ | Zero-baseline progressive discovery of MCP tools, `SKILL.md` skills, or workflows via BM25; injects activated schemas at the tail without mutating Zone 0 |
-| `InspectContextState` | $O(1)$ | Returns live `ContextStateSnapshot` ($\lambda_t$, $B_t^*$, ARC $p_t$, Denning $\Delta^*$, EXP3 $\mathbf{w}_t$, sweeps, folds, SSA kills/faults, `temporal_conflicts`, `chunk_boundary_bleed_tokens`, `ward_tree_*` incl. `b4`/`b2` buckets, quant bytes, bit-plane skips & co-fetched buckets, `ucb_spread_z`, `fold_variance_unfolds`, `active_pin_leases`, `glossary_terms`, `okf_stale_nodes`, `okf_unverified_after_edit`, KV hit ratio) |
-| `PinInvariant { node_id }` / `UnpinInvariant` | $O(1)$ | Explicit user/agent pinning into non-evictable logical floor $S_{\text{pin}}$ via saturating turn-bounded `PinLease` (`pin_with_lease` / `expire_leases`, immune to LMCache `#2954` refcount underflow) |
+| `InspectContextState` | $O(1)$ | Returns live `ContextStateSnapshot` ($\lambda_t$, $B_t^*$, ARC $p_t$, Denning $\Delta^*$, EXP3 $\mathbf{w}_t$, sweeps, folds, SSA kills/faults, `temporal_conflicts`, `chunk_boundary_bleed_tokens`, `ward_tree_*`, `ucb_spread_z`, `fold_variance_unfolds`, `active_pin_leases`, `glossary_terms`, `okf_stale_nodes`, `okf_unverified_after_edit`, KV hit ratio) |
+| `PinInvariant { node_id }` / `UnpinInvariant { node_id }` | $O(1)$ | Explicit user/agent pinning/unpinning into non-evictable logical floor $S_{\text{pin}}$ (clearing `pinned_override` cleanly on unpin) |
+| `PinWithLease { node_id, ttl_turns }` | $O(1)$ | Pins a node into $S_{\text{pin}}$ via a saturating, turn-bounded `PinLease` expiring deterministically after `ttl_turns` (immune to LMCache `#2954`) |
+| `ListPins` | $O(|P|)$ | Lists all currently pinned nodes, active lease refcounts, and expiration turns |
 | `BranchContext { branch_name, from_node? }` | $O(1)$ | Git-like non-destructive DAG branching (atomic `ToolSpan` anchor guarantees zero Pi `#2796` crashes) |
-| `SwitchBranch { branch_name }` | $O(1)$ | Switch active trajectory branch cleanly |
-| `RewindContext { target_node }` | $O(1)$ | Non-destructive branch rewind to an earlier ancestor (resets TTSR fired rules) |
+| `SwitchBranch { branch_name }` | $O(1)$ | Switch active trajectory branch cleanly (resets `ClosedBlockWardTree` & `node_vecs` safely) |
+| `RewindContext { target_node }` | $O(1)$ | Non-destructive branch rewind to an earlier ancestor (resets TTSR fired rules & repairs dangling live aliases) |
+| `MergeSubagentBranch { branch_name, strategy }` | $O(|E|)$ | Merges a divergent subagent/exploration branch back into the active branch using `DagLedger::lowest_common_ancestor` + `SsaTracker::record_phi_merge` |
 | `GenerateRepoMap { files, active_files, active_symbols, token_budget }` | Near-linear | Aider-inspired zero-LLM Personalized PageRank + binary-search packed Repository Map |
-| `SpawnSubagent { ... }` | $O(|R|)$ | Launches an isolated child subagent with physically filtered tools, write locks, zero-copy Merkle discovery pointers, and inherited verified Failure→Fix lessons |
+| `ListSymbols { resource_or_hash }` | $O(n)$ | Serena-style zero-regex Polyglot Lexical FSM symbol outline (name, kind, signature, line range) for any ingested file or Merkle artifact |
+| `ReadSymbol { resource_or_hash, symbol_name }` | $O(n)$ | Serena-style surgical single-symbol body reader from Merkle storage without flooding context with an entire file |
+| `ExplainTokenAttribution { top_k }` | $O(|N| \log |N|)$ | Explains exact per-node and per-zone token share, status (`Full`/`Crushed`/`Stub`/`Fold`/`LiveAlias`), pin reason, and eviction pressure |
+| `ForecastContextBudget { upcoming_turns }` | $O(|N|)$ | Forecasts projected token growth, turns until `LazySweep` break-even, and estimated prefix-cached vs uncached API cost |
+| `CompactWithFocus { focus_query, preserve_nodes }` | Near-linear | Runs an immediate user/agent-guided focused compaction (`apply_sweep_rewrites_v9` compact stubs), pinning focus-matched nodes and explicit `preserve_nodes` while reclaiming cold spans |
+| `ExportHandoffPacket` | $O(|N|)$ | Exports a structured, lossless cross-agent/cross-session handoff packet (pinned constraints, artifact trail with SSA versions, grounded decisions, active DOX contracts, verified lessons) |
+| `BrowseContextTree { depth }` | $O(|N|)$ | OpenViking-style L0 (session summary) / L1 (zone & epoch folders) / L2 (leaf node outlines) hierarchical browser of active context |
+| `SpawnSubagent { ... }` | $O(|R|)$ | Launches an isolated child subagent with default-deny `ToolCapabilities` filtering (`is_readonly_safe`), exclusive write locks, zero-copy Merkle discovery pointers, and shared chunk-aligned prefix inheritance |
 | `CommitSubagentHandoff { handoff }` | $O(|R|)$ | Validates typed handoff findings/evidence, commits results, and releases exclusive write locks |
-| `RegisterContract { scope_path, markdown }` | $O(|P|)$ | Parses and registers a hierarchical DOX `AGENTS.md` scoped contract (with non-weakening invariants & verification command) without mutating Zone 0 |
+| `RegisterContract { scope_path, markdown }` | $O(|P|)$ | Parses and registers a hierarchical DOX scoped contract (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `copilot-instructions.md`) without mutating Zone 0 |
 | `InspectDoxContracts` | $O(|S|)$ | Returns currently active path-walked DOX scoped contracts and any SSA-dirty contract drift reminders |
-| `RecordDecision { scenario, choice, rationale, premises, confidence? }` | $O(|P|)$ | Records a provenance-bound architectural/debugging decision into `DecisionLedger` and DRed `TruthMaintenanceGraph` (auto-retracted if premises change or are erased) |
-| `FindPrecedents { query, limit }` | $< 1\text{ ms}$ | Zero-LLM Jaccard + token-overlap precedent lookup over grounded (non-retracted) decisions |
+| `RecordDecision { scenario, choice, rationale, premises, confidence? }` | $O(|P|)$ | Records a provenance-bound architectural/debugging decision into `DecisionLedger` and DRed `TruthMaintenanceGraph` |
+| `FindPrecedents { query, limit }` | $< 1\text{ ms}$ | Zero-LLM Jaccard + token-overlap + `GlossaryGraph` precedent lookup over grounded decisions (following `superseded_by` chains) |
 | `QueryBitemporal { valid_at, known_at }` | $O(|N|)$ | Bitemporal `as_of(valid_at, known_at)` historical slice query over the Allen-13 `BitemporalIndex` |
-| `ForgetSemantic { query, reason, dry_run }` | Near-linear | Atomic 10-layer Cryptographic Erasure Coordinator (supports `dry_run` preview + real purge across DAG, WAL disk rewrite, MerkleStore, FTS5, BM25/PPMI, Graph, surgical single-node WardTree purge, GlossaryGraph, Bitemporal, Trust, DRed TMS, DecisionLedger, plus fail-open proxy LMCache `/evict`) returning a SHA-256 `ErasureReceipt` |
+| `ForgetSemantic { query, reason, dry_run }` | Near-linear | Atomic 10-layer Cryptographic Erasure Coordinator scrubbing active + inactive branches (`all_nodes()`), `canonical_args_json`, `active_folds`, `DecisionLedger`, MerkleStore, FTS5, BM25/PPMI, Graph, surgical WardTree purge, Glossary, Bitemporal, Trust, TMS, disk WAL rewrite, and advisory LMCache `/evict` -> SHA-256 `ErasureReceipt` |
 | `InspectProfile` | $O(|E|)$ | Returns `ProfileSnapshot` of cache-optimal Dual-Timescale Static vs. Dynamic Profile state |
-| `RegisterGlossaryLinks { links }` | $O(|L| \alpha(n))$ | Registers deterministic union-find synonym/acronym/related links into `GlossaryGraph` for zero-overlap NoLiMa recall (`k8s ↔ kubernetes`, `wal ↔ write_ahead_log`, etc.) |
-| `ValidateOkfBundle { root_dir }` | Near-linear | Validates an OKF v0.3 Markdown+YAML knowledge bundle directory (checks YAML frontmatter, §6.2 relative links, strict canonical symlink containment inside bundle root, skips untyped `.md` safely) |
-| `IngestOkfBundle { root_dir }` | Near-linear | Parses and ingests a validated OKF v0.3 bundle into LATTICE (contracts, `GlossaryGraph`, `TrustLattice` `verified.at >= generated.at`, `BitemporalIndex` `review_after`, footnote DRed premises & `DecisionLedger`) |
+| `RegisterGlossaryLinks { links }` | $O(|L| \alpha(n))$ | Registers deterministic union-find synonym/acronym/related links into `GlossaryGraph` (`k8s ↔ kubernetes`, `wal ↔ write_ahead_log`, etc.) |
+| `ValidateOkfBundle { root_dir }` | Near-linear | Validates an OKF v0.3 Markdown+YAML knowledge bundle directory with strict canonical symlink containment |
+| `IngestOkfBundle { root_dir }` | Near-linear | Parses and ingests a validated OKF v0.3 bundle into LATTICE (contracts, `GlossaryGraph`, `TrustLattice`, `BitemporalIndex`, footnote DRed premises & `DecisionLedger`) |
 | `ExportOkfBundle { output_dir }` | Near-linear | Exports active LATTICE contracts, grounded decisions, glossary links, and verified lessons into a compliant OKF v0.3 directory bundle with `x-*` metadata preserved |
+
+*(Total: 33 `HarnessToolCall` variants — counting `PinInvariant` and `UnpinInvariant` separately.)*
 
 ---
 
-## 2. Zero-Baseline Progressive Disclosure & TTSR
+## 2. Zero-Baseline Progressive Disclosure, Multi-Harness DOX & Single-Pass TTSR
 
 ### Progressive Tool & Skill Router (`features/tools_router.rs`)
 * **Root Prefix Stability:** Core Zone 0 tools are sorted canonically and frozen at session init.
-* **MCP Scale Immunity:** Register 20–500+ MCP tools or 3-level `SKILL.md` skills into SQLite FTS5 at **0 baseline prompt tokens**. Only discovered extensions (capped by `max_active_extensions`) render at the prompt tail, eliminating LongFuncEval parameter-mismatch collapse (95% → 65% at 20+ tools) and Bug B4 cache invalidation.
+* **MCP Scale Immunity:** Register 20–500+ MCP tools or 3-level `SKILL.md` skills into SQLite FTS5 at **0 baseline prompt tokens**. Only discovered extensions render at the prompt tail.
 
-### Hierarchical DOX Contract Semilattice (`features/contracts.rs`) & Online Bayesian TOIN (`features/telemetry.rs`)
-* **Path-Walk Scoping (`ContractLattice`):** Any `ToolEffect::Read`/`Write` on `crates/auth/src/jwt.rs` auto-walks `root → crates → crates/auth` into Zone 3 (0 Zone-0 KV-cache busts), enforcing monotone non-weakening root safety rules and flagging mutated scopes as `DirtyContractsNeedDoxPass` until their `Verification` command passes.
-* **Self-Calibrating Bayesian TOIN (`ToolTelemetryMatrix`):** Tracks per-`(tool_name, ContentKind)` post-crush `FetchArtifact` unfold rates via a Beta(1, 3) posterior and forward-referenced JSON keys—automatically relaxing compression aggressiveness for fault-prone tools with zero hardcoded rules.
-* **PrefixCacheAligner (`features/prefix_aligner.rs`):** Extracts volatile timestamps, UUIDs, JWTs, and hex nonces from Zone 0 into canonical placeholders, hoists live bindings into Zone 3, and cryptographically audits the Byte-Faithful Frozen Prefix Invariant.
+### Multi-Harness DOX Contract Semilattice (`features/contracts.rs`) & Schema-Key-Intersection TOIN (`features/telemetry.rs`)
+* **Path-Walk Scoping (`ContractLattice`):** Automatically walks `root → ... → target` across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, and `copilot-instructions.md` into Zone 3 (0 Zone-0 KV-cache busts), enforces monotone non-weakening safety rules, verifies completion commands via argv tokenization (`tokenize_command_argv` + `contains_shell_chaining`), and flags mutated scopes dirty until verified.
+* **Schema-Key-Intersection Bayesian TOIN (`ToolTelemetryMatrix`):** Tracks per-`(tool_name, ContentKind)` post-crush `FetchArtifact` unfold rates via a Beta(1, 3) posterior and intersects observed JSON/tabular schema keys against later agent references.
+* **Zero-Regex `PrefixCacheAligner` (`features/prefix_aligner.rs`):** Combines a Turn-1 single-pass $O(n)$ Byte DFA (preserving static Git SHAs) with Turn $\ge 2$ Cross-Turn Token-Diff volatility hoisting (`<LATTICE_VOLATILE_DIFF_k>`) and multi-block-safe `stabilize_zone0_blocks`.
 
-### Time-Traveling Stream Rules — TTSR (`features/ttsr.rs`)
-* Register dormant regex-guarded engineering rules (`StreamRuleSpec`) occupying **0 baseline tokens**.
-* `inspect_stream()` monitors assistant chunks / tool arguments and triggers a one-time `TtsrInterrupt` (rollback + rule injection) only when a rule actually matches.
-* Fired rule IDs persist in `InvariantGuard` decoupled from pruned messages (structurally immune to OpenCode `#31764`).
+### Single-Pass `RegexSet` TTSR (`features/ttsr.rs`)
+* Register dormant user-supplied engineering rules (`StreamRuleSpec`) occupying **0 baseline tokens**; compiled into a single-pass `RegexSet` automaton (`O(|stream|)`).
+* Fired rule IDs persist in `InvariantGuard` and emit their active instructions directly into Zone 3 (structurally immune to OpenCode `#31764`).
 
 ---
 
-## 3. Multi-Agent Context Isolation (`features/subagents.rs`)
+## 3. Multi-Agent Context Isolation & 2D Product IFC (`features/subagents.rs`, `features/trust.rs`)
 
-Eliminates MAST multi-agent failure modes (`FC2` 32.35% misalignment, `FM-1.3` 15.7% duplicate reads, Cosmic Stack `#74` tool escape, and Codex multi-GB history cloning):
+Eliminates MAST multi-agent failure modes (`FC2`, `FM-1.3`, Cosmic Stack `#74`, Codex multi-GB cloning) and cross-tool exfiltration:
 
-1. **Physically Filtered Tool Registries:** `ReadOnly` subagents have all mutating/shell/control tools physically stripped from `allowed_tools` and enforced via `authorize_tool_call()`.
+1. **Default-Deny `ToolCapabilities` & 2D Product IFC:** `ReadOnly` subagents enforce `!ToolCapabilities::classify(tool, &[]).is_readonly_safe()`, physically blocking `run_command`, `bash`, `apply_patch`, and unknown tools. `TrustLattice` tracks `TrustTier × ConfidentialityTier` via `propagate_ifc` and `check_sink_policy` (blocking `Secret`-tainted data from untrusted network sinks and `Quarantined` payloads from shell sinks).
 2. **Single-Writer / Multi-Reader Locks:** `ExclusiveWriter` subagents acquire resource-covering locks (`ResourceKey::covers()`); concurrent overlapping writers are rejected with `LatticeError::SubagentViolation`.
-3. **Zero-Copy Discovery Sharing:** Parents pass `BTreeMap<Resource, (SsaVersion, ArtifactHash)>` pointers instead of duplicating raw transcripts.
-4. **Typed Handoff Contracts (`SubagentHandoff`):** Requires structured `findings`, `evidence_pointers`, `unresolved_risks`, and `full_trace_artifact` hash.
-5. **Recursive Depth Guard:** Enforces `depth <= max_depth`.
-6. **Shared Chunk-Aligned Prefix Inheritance (`spawn_with_prefix_envelope` & `reclaim_expired_leases`):** Child subagents inherit parent `inherited_zone0_hash`, `inherited_cache_salt`, `shared_prefix_chunk_alignment`, and `shared_core_readonly_tools` in Zone 0 while emitting child-specific objective and delta tools strictly in Zone 3 (`render_zone3_assignment`), preserving ~85%+ parent→child KV prefix reuse on vLLM/LMCache/Anthropic/OpenAI while expiring leaked child locks automatically at `lease_expires_at_turn`.
+3. **Zero-Copy Discovery Sharing & LCA + SSA $\phi$-Merge:** Parents share `BTreeMap<Resource, (SsaVersion, ArtifactHash)>` pointers, and `MergeSubagentBranch` reconciles diverged branches via `lowest_common_ancestor` + `SsaTracker::record_phi_merge`.
+4. **Shared Chunk-Aligned Prefix Inheritance (`spawn_with_prefix_envelope` & `reclaim_expired_leases`):** Child subagents inherit parent `inherited_zone0_hash`, `inherited_cache_salt`, and `shared_core_readonly_tools` in Zone 0 while rendering child objectives in Zone 3.
 
 ---
 
@@ -77,25 +86,24 @@ Eliminates MAST multi-agent failure modes (`FC2` 32.35% misalignment, `FM-1.3` 1
 | `OpenAiChat` | Standard chat completions (`tool` role) | Stripped unless supported | Automatic prefix cache (`>= 1024` tok, 128-tok chunks) |
 | `DeepSeekV32` | Standard `tool` role | **Turn-scoped retention:** kept verbatim inside active `user_turn_epoch`, stripped cleanly on prior turns | 64-token automatic disk prefix cache |
 | `LmCachePrefix` | Standard OpenAI/vLLM chat grammar + rolling chunk-chain alignment | Preserved | 256-token chunk-aligned distributed prefix cache + HMAC-SHA256 `cache_salt` isolation |
-| `LmCacheBlend` | SSA/PDG-gated `LMCACHE_BLEND_SEPARATOR` (`"\n # # \n"`) framing around read-only decoupled chunks | Preserved | 256-token CacheBlend non-prefix KV reuse (`r = 0.15` HKVD recompute costing + `(u_eff^2).max(1 - r)` LazySweep stale-clash floor) |
+| `LmCacheBlend` | SSA/PDG-gated `LMCACHE_BLEND_SEPARATOR` (`"\n # # \n"`) framing around read-only decoupled chunks | Preserved | 256-token CacheBlend non-prefix KV reuse (`r = 0.15` HKVD recompute costing + `(u_eff^2).max(1 - r)` LazySweep clash floor) |
 | `BasinKVLocal` | Local paged-KV OpenAI/vLLM chat grammar + pricing-derived incumbent hysteresis | Preserved | `B = 16` fine-grained local paged KV blocks (`ModelSpec::basinkv_256k()`) |
 | `PortalNative` | Unmodified physical prefix + `portal_visibility_mask: Vec<bool>` | Preserved | ~98% radix KV-cache reuse with $P_{\text{buy}} \to 0$ |
 | `Generic` | Provider-agnostic canonical messages | Safe default | Adapts cleanly to cached or uncached (`rho = 1.0`) serving |
 
-Includes `PrefixStabilityMonitor` (live Zone 0 SHA-256 bust audit, zero-alloc `ByteCounter` + collision-free `ToolResultCacheKey` memoization + reused `last_stable_hashes()`, symmetric physical block-floored & CacheBlend KV hit ratio, O($|\text{messages}|$) rolling chunk divergence, `chunk_boundary_bleed_tokens`, `first_diverged_chunk_idx`) and Crush-inspired `needs_cache_keepalive(idle_secs, cache_ttl_secs)` for active cache warming during long tool runs.
-
 ---
 
-## 5. Drop-In Multi-Tenant MCP Server (`lattice mcp`) & Namespaced HTTP Reverse Proxy (`lattice proxy`) (`v0.0.8`)
+## 5. Drop-In 34-Tool Multi-Tenant MCP Server (`lattice mcp`) & HTTP Reverse Proxy (`lattice proxy`) (`v0.0.9`)
 
-- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with optional per-call multi-tenant `namespace` isolation and crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), exposing **17 MCP tools**: `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_register_contract`, `lattice_inspect_dox`, `lattice_repo_map`, `lattice_inspect_state`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_query_bitemporal`, `lattice_forget_semantic`, `lattice_inspect_profile`, `lattice_register_glossary_links`, `lattice_validate_okf_bundle`, `lattice_ingest_okf_bundle`, and `lattice_export_okf_bundle`.
-- **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek/vLLM `/v1/chat/completions`, and OpenAI `/v1/responses` with:
-  - Multi-tenant namespace isolation via `/ns/<namespace>/...` path prefix (stripped before forwarding upstream) or `x-lattice-namespace` header
-  - **CVE-2025-46570 Proxy-Side `cache_salt` Isolation (`--inject-cache-salt`, `--cache-salt-secret`):** Strips untrusted client `cache_salt` fields and injects proxy-derived RFC 2104 HMAC-SHA256 tenant `cache_salt`, `lmcache.tag.lattice_ns`, and `lmcache.tag.zone0_hash` into `kv_transfer_params` for vLLM/LMCache/SGLang upstreams
-  - **Wire-Level Prompt-Injection Quarantine & `lmcache.skip_save`:** Screens Anthropic `tool_result`, OpenAI `role: "tool"`, and Responses `function_call_output` payloads (`injections_quarantined`), archiving raw payloads losslessly in `MerkleStore` for `GET /lattice/artifact/<hash>` forensics and automatically injecting `kv_transfer_params["lmcache.skip_save"] = true` on quarantined or `x-lattice-ephemeral: true` requests so poisoned/ephemeral turns never pollute shared KV pools
-  - SHA-256 request idempotency deduplication via `x-idempotency-key` (`idempotent_replays` in `ProxyStats`) preventing duplicate archiving/billing on client retries
-  - **10-Layer Atomic Erasure + Advisory LMCache `/evict` (`POST /lattice/forget`, `--lmcache-controller`):** Scrubs engine layers, disk `trajectory.jsonl` WAL + `epistemic_state.json`, proxy `frozen_transform_cache` and `idempotency_cache`, and fires fail-open advisory `POST /evict` broadcasts to `lmcache.v1.api_server`, returning JSON `ErasureReceipt`
-  - Zone-0 volatile token hoisting (`PrefixCacheAligner`) + wire-level rolling chunk-chain prefix telemetry
-  - Memoized `sha256(raw) -> crushed_text` live-zone compression guaranteeing 100% Byte-Faithful Frozen Prefixes across repeated turns
-  - Lossless Merkle archival (`GET /lattice/artifact/<hash>`)
-  - SSE streaming passthrough, strict fail-open on malformed JSON, live upstream `usage` bytes/token calibration, and `GET /health` + `GET /lattice/stats`.
+- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `--model <preset>` selection (`anthropic-200k`, `openai-128k`, `deepseek-128k`, `local-32k`, `lmcache-prefix`, `lmcache-blend`, `portal-128k`), crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), and **universal per-call `namespace` isolation on all 34 MCP tools**:
+  - *Core Compression, Retrieval & Inspection:* `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_inspect_state`, `lattice_explain_attribution`, `lattice_forecast_budget`, `lattice_compact_with_focus`, `lattice_export_handoff`, `lattice_browse_context_tree`
+  - *Code & Symbol Navigation:* `lattice_repo_map`, `lattice_list_symbols`, `lattice_read_symbol`
+  - *Pinning, DAG Branching & Subagent Orchestration:* `lattice_pin_invariant`, `lattice_unpin_invariant`, `lattice_pin_with_lease`, `lattice_list_pins`, `lattice_branch_context`, `lattice_switch_branch`, `lattice_rewind_context`, `lattice_merge_subagent_branch`, `lattice_spawn_subagent`, `lattice_commit_subagent_handoff`
+  - *Contracts, Epistemic Memory, Erasure & OKF v0.3:* `lattice_register_contract`, `lattice_inspect_dox`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_query_bitemporal`, `lattice_forget_semantic`, `lattice_inspect_profile`, `lattice_register_glossary_links`, `lattice_validate_okf_bundle`, `lattice_ingest_okf_bundle`, `lattice_export_okf_bundle`
+- **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages` (with accurate `tool_use_id -> tool_name` lookup), OpenAI/DeepSeek/vLLM `/v1/chat/completions`, and OpenAI `/v1/responses` with:
+  - `--model <preset>` pricing/window selection + 64 MiB HTTP body DoS cap
+  - Multi-tenant namespace isolation via `/ns/<namespace>/...` or `x-lattice-namespace`
+  - **Control & Telemetry Endpoints:** `GET /health`, `GET /lattice/stats`, `GET /lattice/attribution`, `POST /lattice/compact`, `POST /lattice/forget`, and `GET /lattice/artifact/<hash>?start_line=1&end_line=50`
+  - **CVE-2025-46570 Proxy-Side `cache_salt` Isolation (`--inject-cache-salt`, `--cache-salt-secret`):** Strips untrusted client salts and injects proxy-derived RFC 2104 HMAC-SHA256 `cache_salt`
+  - **Wire-Level Reverse-CAPTCHA Quarantine & `lmcache.skip_save`:** Screens tool outputs against Unicode Tags, Bidi overrides, UTS #39 confusables, Base64 smuggling, and entropy secrets, archiving raw payloads in `MerkleStore` and auto-injecting `kv_transfer_params["lmcache.skip_save"] = true`
+  - SHA-256 request idempotency deduplication (`x-idempotency-key`), multi-block Zone-0 DFA/diff hoisting (`stabilize_zone0_blocks`), memoized live-zone compression, SSE streaming passthrough, and fail-open advisory `POST /evict` to `lmcache.v1.api_server`.

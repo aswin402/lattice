@@ -327,11 +327,12 @@ impl ContractLattice {
     }
 
     /// Records a file mutation under `file_path`:
-    /// - If the file itself is an `AGENTS.md` contract, parses and refreshes it (clearing drift).
+    /// - If the file itself is a contract file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+    ///   `copilot-instructions.md`), parses and refreshes it (clearing drift).
     /// - Otherwise finds the nearest owning `ScopedContract` and flags it dirty until verified!
     pub fn on_file_write(&mut self, file_path: &str, new_content: &str, turn_idx: u64) {
         let clean_path = file_path.trim().trim_start_matches("./");
-        if clean_path.ends_with("AGENTS.md") {
+        if is_contract_filename(clean_path) {
             let dir = parent_dir_of_file(clean_path);
             let parsed = ScopedContract::parse_dox_markdown(dir, new_content);
             self.register_contract(parsed, turn_idx);
@@ -368,20 +369,28 @@ impl ContractLattice {
     }
 
     /// Clears matching dirty contract flags when a verification command or test target passes!
+    /// Uses exact path-component matching or argv-tokenized command-prefix matching (never
+    /// reverse substring `.contains()` where a 1-word signal could clear unrelated dirty contracts!).
     pub fn on_verification_passed(&mut self, signal: &str) {
-        let lower_sig = signal.to_ascii_lowercase();
+        let sig_clean = signal.trim().trim_start_matches("./");
+        if sig_clean.is_empty() {
+            return;
+        }
+        let sig_argv = tokenize_command_argv(sig_clean);
         let to_clear: Vec<String> = self
             .dirty_scopes
             .iter()
             .filter(|(scope, state)| {
-                let scope_match = !scope.is_empty() && lower_sig.contains(&scope.to_ascii_lowercase());
+                let scope_match = !scope.is_empty()
+                    && (path_has_scope_prefix(sig_clean, scope)
+                        || sig_argv.iter().any(|tok| {
+                            let tc = tok.trim_start_matches("./");
+                            path_has_scope_prefix(tc, scope)
+                        }));
                 let cmd_match = state
                     .verification_cmd
                     .as_ref()
-                    .is_some_and(|cmd| {
-                        let lc = cmd.to_ascii_lowercase();
-                        lower_sig.contains(&lc) || lc.contains(&lower_sig)
-                    });
+                    .is_some_and(|cmd| argv_matches_expected_command(&sig_argv, cmd));
                 scope_match || cmd_match
             })
             .map(|(k, _)| k.clone())
@@ -526,9 +535,10 @@ impl ContractLattice {
             ),
         };
 
+        let receipt_argv = tokenize_command_argv(&receipt.command);
         let provenance_ok = !expected_cmd.is_empty()
-            && (receipt.command.trim() == expected_cmd.trim()
-                || receipt.command.contains(expected_cmd.trim()));
+            && !contains_shell_chaining(&receipt.command)
+            && argv_matches_expected_command(&receipt_argv, expected_cmd);
         let missing_fields: Vec<&str> = req_fields
             .iter()
             .filter(|f| {
@@ -575,17 +585,118 @@ impl ContractLattice {
 
 /// Normalizes a directory scope path (`"./crates/auth/"` -> `"crates/auth"`, `"."` / `""` -> `""`).
 pub fn normalize_scope_dir(path: &str) -> String {
-    let trimmed = path
+    let mut trimmed = path
         .trim()
         .trim_start_matches("./")
-        .trim_start_matches('/')
-        .trim_end_matches("AGENTS.md")
-        .trim_end_matches('/');
+        .trim_start_matches('/');
+    for fname in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        ".cursorrules",
+        "copilot-instructions.md",
+    ] {
+        trimmed = trimmed.trim_end_matches(fname);
+    }
+    let trimmed = trimmed.trim_end_matches('/');
     if trimmed == "." {
         String::new()
     } else {
         trimmed.to_string()
     }
+}
+
+/// True when `path` refers to any recognized hierarchical contract / instruction file.
+pub fn is_contract_filename(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | ".cursorrules" | "copilot-instructions.md"
+    )
+}
+
+fn path_has_scope_prefix(path: &str, scope: &str) -> bool {
+    let p = path.trim_start_matches("./").trim_start_matches('/').to_ascii_lowercase();
+    let s = scope.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    if p == s {
+        return true;
+    }
+    if let Some(rest) = p.strip_prefix(&s) {
+        return rest.starts_with('/') || rest.starts_with(':');
+    }
+    // Also match crate/package basename token when running package-scoped test targets (e.g. `crates/auth` vs `auth`).
+    if let Some(crate_leaf) = s.rsplit('/').next() {
+        if crate_leaf.len() >= 3 && (p == crate_leaf || p.starts_with(&format!("{crate_leaf}::"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_shell_chaining(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if in_double && i + 1 < bytes.len() => i += 1,
+            b';' | b'|' | b'`' | b'\n' if !in_single && !in_double => return true,
+            b'&' if !in_single && !in_double => return true,
+            b'$' if !in_single && i + 1 < bytes.len() && bytes[i + 1] == b'(' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tokenize_command_argv(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Checks whether executed `sig_argv` strictly matches `expected_cmd` as an exact argv prefix
+/// (allowing additional trailing test flags like `--nocapture` or `--offline`, while rejecting
+/// single-word substrings and shell-chained spoofs).
+fn argv_matches_expected_command(sig_argv: &[String], expected_cmd: &str) -> bool {
+    let exp_argv = tokenize_command_argv(expected_cmd);
+    if exp_argv.is_empty() || sig_argv.len() < exp_argv.len() {
+        return false;
+    }
+    exp_argv
+        .iter()
+        .zip(sig_argv.iter())
+        .all(|(e, s)| e.eq_ignore_ascii_case(s))
 }
 
 fn parent_dir_of_file(file_path: &str) -> String {

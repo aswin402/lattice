@@ -48,7 +48,7 @@ impl ToolProfileStats {
     }
 }
 
-/// Online per-tool compression telemetry & forward-reference matrix.
+/// Online per-tool compression telemetry & Schema-Key-Intersection forward-reference matrix.
 #[derive(Debug, Default, Clone)]
 pub struct ToolTelemetryMatrix {
     profiles: HashMap<(String, ContentKind), ToolProfileStats>,
@@ -57,6 +57,9 @@ pub struct ToolTelemetryMatrix {
     crushed_artifact_origin: HashMap<ArtifactHash, (String, ContentKind)>,
     /// Global recent forward-referenced keys across all tools.
     global_forward_refs: HashMap<String, u32>,
+    /// Exact schema field names observed inside crushed JSON/Tabular payloads (replaces hardcoded
+    /// `"status"` / `"error"` / `"latency"` / `ends_with("id")` guesses!).
+    observed_schema_keys: std::collections::HashSet<String>,
     total_tokens_saved_by_crushing: u64,
     total_crushed_spans: u64,
 }
@@ -120,14 +123,41 @@ impl ToolTelemetryMatrix {
         }
     }
 
+    /// Registers exact schema keys observed inside crushed JSON/Tabular payloads so
+    /// `observe_forward_references` intersects against REAL schema fields instead of hardcoded
+    /// `"status"` / `"error"` / `"latency"` guesses!
+    pub fn record_schema_keys<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for k in keys {
+            let lower = k.as_ref().trim().to_ascii_lowercase();
+            if lower.len() >= 2 && lower.len() <= 48 && self.observed_schema_keys.len() < 4096 {
+                self.observed_schema_keys.insert(lower);
+            }
+        }
+    }
+
     /// Extracts identifier-like field tokens cited in subsequent assistant replies or tool arguments
     /// (forward references) so `JsonCrusher` prioritizes keys the agent actually queries.
+    /// Uses Schema-Key-Intersection whenever structured schemas have been observed (zero hardcoded
+    /// field names!), falling back cleanly to snake_case/camelCase structural identifiers on cold start.
     pub fn observe_forward_references(&mut self, text: &str) {
+        let has_schemas = !self.observed_schema_keys.is_empty();
         for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if tok.len() >= 3 && tok.len() <= 32 && tok.chars().any(|c| c.is_ascii_alphabetic()) {
+            if tok.len() >= 2 && tok.len() <= 36 && tok.chars().any(|c| c.is_ascii_alphabetic()) {
                 let lower = tok.to_ascii_lowercase();
-                // Focus on snake_case / camelCase / structured field identifiers
-                if tok.contains('_') || lower.ends_with("id") || lower.ends_with("ms") || lower == "status" || lower == "error" || lower == "latency" {
+                let is_schema_hit = has_schemas && self.observed_schema_keys.contains(&lower);
+                let is_structural_ident = !has_schemas
+                    && tok.len() >= 3
+                    && (tok.contains('_')
+                        || (tok.chars().any(|c| c.is_ascii_uppercase())
+                            && tok.chars().any(|c| c.is_ascii_lowercase())));
+                if (is_schema_hit || is_structural_ident)
+                    && (self.global_forward_refs.len() < 2048
+                        || self.global_forward_refs.contains_key(&lower))
+                {
                     let cnt = self.global_forward_refs.entry(lower).or_insert(0);
                     *cnt = cnt.saturating_add(1).min(64);
                 }

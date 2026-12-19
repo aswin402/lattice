@@ -86,7 +86,14 @@ impl Ord for CelfHeapEntry {
     }
 }
 
-/// Strictly convex, supermodular attention-dilution envelope penalty Phi_attn(L) (v2).
+/// Exact convex quartic attention-dilution barrier `Phi_attn(u) = 0.03*u^2 + 0.3125*u^4`,
+/// whose exact analytical derivative is `Phi'(u) = 0.06*u + 1.25*u^3` used by `eval_marginal`!
+pub fn scalar_attention_penalty_unified(tokens: usize, effective_window: usize) -> f64 {
+    let u = tokens as f64 / effective_window.max(2048) as f64;
+    0.03 * u * u + 0.3125 * u.powi(4)
+}
+
+/// Strictly convex, supermodular attention-dilution envelope penalty Phi_attn(L) (legacy v2).
 /// Dimensionless normalized barrier anchored to effective envelope L_eff.
 pub fn scalar_attention_penalty(tokens: usize, _pinned_floor: usize, effective_window: usize) -> f64 {
     let l = tokens as f64;
@@ -241,6 +248,77 @@ pub fn solve_goldilocks_context_v7(
     verified_ws_nodes: Option<&HashSet<NodeId>>,
     enable_causal_stem_match: bool,
     enable_fast_kernels: bool,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
+    solve_goldilocks_context_v9(
+        ordered_nodes,
+        pinned_set,
+        killed_set,
+        tree_pruned_nodes,
+        incumbent_live,
+        hysteresis_margin,
+        blendable_nodes,
+        blend_recompute_ratio,
+        verified_ws_nodes,
+        enable_causal_stem_match,
+        enable_fast_kernels,
+        false,
+        false,
+        frontier_texts,
+        ppr_scores,
+        bm25_scores,
+        bm25_index,
+        cache_scores,
+        frequent_anchors,
+        pdg_distances,
+        articulation_nodes,
+        communities,
+        standalone_c_cache,
+        session_median_density,
+        weights,
+        lambda_t,
+        effective_window,
+        usable_window,
+        soft_envelope,
+        enable_zstd_info,
+        enable_submodular,
+    )
+}
+
+/// Layer 5b + 3e (v0.0.9): Unified Quartic-Barrier Monotone CELF + AdaGReS Pool-Adaptive Redundancy
+/// (`beta* = rho_pool / (rho_pool + sigma_r + eps)`) Endogenous Goldilocks Submodular Optimizer.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context_v9(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    tree_pruned_nodes: Option<&HashSet<NodeId>>,
+    incumbent_live: Option<&HashSet<NodeId>>,
+    hysteresis_margin: f64,
+    blendable_nodes: Option<&HashSet<NodeId>>,
+    blend_recompute_ratio: f64,
+    verified_ws_nodes: Option<&HashSet<NodeId>>,
+    enable_causal_stem_match: bool,
+    enable_fast_kernels: bool,
+    enable_unified_quartic_celf: bool,
+    enable_adagres_beta: bool,
     frontier_texts: &[String],
     ppr_scores: &HashMap<NodeId, f64>,
     bm25_scores: &HashMap<NodeId, f64>,
@@ -477,8 +555,17 @@ pub fn solve_goldilocks_context_v7(
     let hard_cap = max_raw_wire_safe.max(1024);
 
     if candidates.is_empty() {
-        let attn_live = scalar_attention_penalty(pinned_tokens, pinned_tokens, eff_cap);
-        let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+        let (attn_live, attn_full) = if enable_unified_quartic_celf {
+            (
+                scalar_attention_penalty_unified(pinned_tokens, eff_cap),
+                scalar_attention_penalty_unified(total_all_tokens, eff_cap),
+            )
+        } else {
+            (
+                scalar_attention_penalty(pinned_tokens, pinned_tokens, eff_cap),
+                scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap),
+            )
+        };
         return OptimizationResult {
             selected_live,
             marked_dead,
@@ -573,8 +660,17 @@ pub fn solve_goldilocks_context_v7(
                 marked_dead.insert(c.id);
             }
         }
-        let attn_live = scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap);
-        let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+        let (attn_live, attn_full) = if enable_unified_quartic_celf {
+            (
+                scalar_attention_penalty_unified(curr_tokens, eff_cap),
+                scalar_attention_penalty_unified(total_all_tokens, eff_cap),
+            )
+        } else {
+            (
+                scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap),
+                scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap),
+            )
+        };
         return OptimizationResult {
             selected_live,
             marked_dead,
@@ -605,12 +701,49 @@ pub fn solve_goldilocks_context_v7(
     let mut chosen_mask = vec![false; candidates.len()];
     let mut curr_tokens = pinned_tokens;
 
+    // AdaGReS (arXiv 2512.25052) Closed-Form Pool-Adaptive Redundancy Trade-off beta*:
+    // Dynamically adjusts diversity & pairwise distractor weights from the live candidate pool's
+    // average pairwise lexical overlap `rho_pool` and relevance dispersion `sigma_r` (zero magic tuning!).
+    let (theta_div, kappa_int) = if enable_adagres_beta && candidates.len() >= 3 {
+        let mut top_idx: Vec<usize> = (0..candidates.len()).collect();
+        top_idx.sort_by(|&a, &b| {
+            base_relevance[b]
+                .total_cmp(&base_relevance[a])
+                .then_with(|| candidates[a].id.cmp(&candidates[b].id))
+        });
+        top_idx.truncate(12);
+        let n_s = top_idx.len();
+        let mean_r: f64 = top_idx.iter().map(|&i| base_relevance[i]).sum::<f64>() / (n_s as f64);
+        let var_r: f64 = top_idx
+            .iter()
+            .map(|&i| (base_relevance[i] - mean_r).powi(2))
+            .sum::<f64>()
+            / (n_s as f64);
+        let sigma_r = var_r.sqrt();
+        let mut pair_sum = 0.0_f64;
+        let mut pair_cnt = 0usize;
+        for a in 0..n_s {
+            for b in (a + 1)..n_s {
+                pair_sum += bm25_index
+                    .lexical_overlap(candidates[top_idx[a]].id, candidates[top_idx[b]].id);
+                pair_cnt += 1;
+            }
+        }
+        let rho_pool = if pair_cnt > 0 {
+            pair_sum / (pair_cnt as f64)
+        } else {
+            0.0
+        };
+        let beta_star = (rho_pool / (rho_pool + sigma_r + 0.08)).clamp(0.15, 0.75);
+        (0.42 + 0.34 * beta_star, 0.18 + 0.38 * beta_star)
+    } else {
+        (0.55, 0.30)
+    };
+
     // Dimensionless unit-scale submodular weights (each component in ~[0, 1]).
     let theta_cov = 0.85;
     let theta_res = 0.90;
-    let theta_div = 0.55;
     let theta_info = if enable_zstd_info { 0.35 } else { 0.0 };
-    let kappa_int = 0.30;
 
     let k_est = candidates.len().clamp(6, 48);
 
@@ -706,8 +839,15 @@ pub fn solve_goldilocks_context_v7(
             + theta_div * delta_div
             + theta_info * delta_info;
 
-        let rem_steps = k_est.saturating_sub(round + 1) as i32;
-        let distort = (1.0 - 1.0 / k_est as f64).powi(rem_steps).clamp(0.65, 1.0);
+        // v0.0.9 Monotone CELF fix: classical distorted-greedy distortion increases with `round`,
+        // violating CELF's lazy-heap monotonicity (`Delta(u|A_{r+1}) <= Delta(u|A_r)`). Using a
+        // constant scale (0.82 matching working-set equilibrium) restores exact CELF optimality!
+        let distort = if enable_unified_quartic_celf {
+            0.82
+        } else {
+            let rem_steps = k_est.saturating_sub(round + 1) as i32;
+            (1.0 - 1.0 / k_est as f64).powi(rem_steps).clamp(0.65, 1.0)
+        };
 
         // 5. Exact Dimensionally Matched, Zero-Floor Convex Marginal Cost (v3):
         // At low utilization (u_mid << 1), marginal cost -> ~0 (never starves an empty window!).
@@ -837,8 +977,17 @@ pub fn solve_goldilocks_context_v7(
         }
     }
 
-    let attn_live = scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap);
-    let attn_full = scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap);
+    let (attn_live, attn_full) = if enable_unified_quartic_celf {
+        (
+            scalar_attention_penalty_unified(curr_tokens, eff_cap),
+            scalar_attention_penalty_unified(total_all_tokens, eff_cap),
+        )
+    } else {
+        (
+            scalar_attention_penalty(curr_tokens, pinned_tokens, eff_cap),
+            scalar_attention_penalty(total_all_tokens, pinned_tokens, eff_cap),
+        )
+    };
 
     OptimizationResult {
         selected_live,

@@ -8,11 +8,15 @@ use crate::control::{OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
     export_okf_bundle, hmac_sha256_hex, parse_okf_bundle, validate_okf_bundle, ActorKind,
-    ActorStamp, AttestationReceipt, AttestationVerdict, ContextStateSnapshot, ContractLattice,
-    DecisionLedger, DualTimescaleProfile, ErasureReceipt, HarnessToolCall, HarnessToolOutput,
-    MaterializedPrompt, OkfIngestReport, OkfTrustTier, PrefixCacheAligner, PrefixStabilityMonitor,
-    ProtocolAdapter, ScopedContract, SubagentCoordinator, ToolSkillRouter, ToolTelemetryMatrix,
-    TrustLattice, TrustLatticeSnapshot, TrustTier, TtsrEngine,
+    ActorStamp, ArtifactTrailEntry, AttestationReceipt, AttestationVerdict, BranchMergeReport,
+    BudgetForecastReport, ContextStateSnapshot, ContextTreeEntry, ContextTreeReport,
+    ContractLattice, DecisionLedger, DecisionRecord, DualTimescaleProfile, ErasureReceipt, FocusedCompactionReport,
+    HandoffPacket, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, NodeAttributionEntry,
+    OkfIngestReport, OkfTrustTier, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
+    PrefixCacheAligner, PrefixStabilityMonitor, ProtocolAdapter, ScopedContract,
+    SubagentCoordinator, SymbolBodyReport, SymbolEntry, SymbolListingReport,
+    TokenAttributionReport, ToolSkillRouter, ToolTelemetryMatrix, TrustLattice,
+    TrustLatticeSnapshot, TrustTier, TtsrEngine,
 };
 use crate::graph::{
     build_contextualized_ast_header, build_query_sparse_vec, build_repo_map,
@@ -22,7 +26,7 @@ use crate::graph::{
 use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
 use crate::ingress::IngressGate;
 use crate::invariants::InvariantGuard;
-use crate::optimizer::{solve_goldilocks_context_v7, OptimizationResult};
+use crate::optimizer::{solve_goldilocks_context_v9, OptimizationResult};
 use crate::rewrite::{RewriteAudit, RewriteEngine};
 use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
 use crate::types::{
@@ -151,6 +155,12 @@ pub struct LatticeEngine {
     subagents: SubagentCoordinator,
     latest_user_query_terms: HashSet<String>,
     last_turn_swept: bool,
+    /// v0.0.9: Turn index of the most recent detected phase boundary (scopes `is_live_write` pinning).
+    last_phase_boundary_turn: u64,
+    /// v0.0.9: Most recent JSD novelty observation (drives ACT-R/FSRS activity-time clock).
+    last_jsd: f64,
+    /// v0.0.9: Online EMA of real rendered stub token count (replaces static `48` assumption in LazySweep).
+    observed_stub_tokens_ema: f64,
 }
 
 impl LatticeEngine {
@@ -274,6 +284,10 @@ impl LatticeEngine {
             format!("{}|{}", model.model_id, ledger.active_branch()).as_bytes(),
         );
 
+        let mut controller = OnlineController::new(eff, usable);
+        if ablation.enable_bocpd_dtaci_adagres {
+            controller.align_v9_signal_prior();
+        }
         Ok(Self {
             model,
             ablation,
@@ -326,7 +340,7 @@ impl LatticeEngine {
             total_external_refreshes: 0,
             last_blendable_nodes: HashSet::new(),
             session_cache_salt,
-            controller: OnlineController::new(eff, usable),
+            controller,
             prefix_monitor: PrefixStabilityMonitor::default(),
             prefix_aligner,
             profile: persisted_epistemic.profile,
@@ -334,6 +348,9 @@ impl LatticeEngine {
             subagents: SubagentCoordinator::new(2, global_tools),
             latest_user_query_terms: HashSet::new(),
             last_turn_swept: false,
+            last_phase_boundary_turn: 0,
+            last_jsd: 0.0,
+            observed_stub_tokens_ema: 48.0,
         })
     }
 
@@ -466,6 +483,9 @@ impl LatticeEngine {
             }
             TurnEvent::UnpinNode { node_id } => {
                 self.invariants.unpin(node_id);
+                if let Some(n) = self.ledger.get_mut(node_id) {
+                    n.pinned_override = false;
+                }
                 return self.recompute_control_plane(None, 0, Vec::new(), 0, 0, false, false);
             }
             TurnEvent::RecordDecision {
@@ -561,9 +581,15 @@ impl LatticeEngine {
                 let density = intrinsic_density(clean.as_bytes());
                 let toks = self.ingress.estimate_tokens(&clean);
 
-                let (_, shifted) = self.phase_detector.observe(turn_idx, &clean);
+                let (jsd_val, shifted) = self.phase_detector.observe_with_bocpd(
+                    turn_idx,
+                    &clean,
+                    self.ablation.enable_bocpd_dtaci_adagres,
+                );
+                self.last_jsd = jsd_val;
                 phase_shift = shifted;
                 if phase_shift {
+                    self.last_phase_boundary_turn = turn_idx;
                     self.controller.on_jsd_phase_shift();
                     self.tool_router.clear_extensions();
                     if self.ablation.enable_dual_profile {
@@ -652,9 +678,12 @@ impl LatticeEngine {
                 if self.ablation.enable_tool_telemetry {
                     self.tool_telemetry.observe_forward_references(&clean);
                 }
-                // TTSR zero-baseline stream rule check!
+                // TTSR zero-baseline stream rule check (wires actual instruction body into Zone 3!).
                 if let Some(interrupt) = self.ttsr.inspect_stream(&clean) {
-                    self.invariants.mark_rule_loaded(interrupt.rule_id);
+                    self.invariants.mark_rule_loaded_with_instruction(
+                        interrupt.rule_id,
+                        interrupt.injected_instruction,
+                    );
                 }
                 let hash = self.merkle.put(&clean)?;
                 let ex = self.symbol_extractor.extract(&clean);
@@ -746,7 +775,10 @@ impl LatticeEngine {
                         .observe_forward_references(&canonical_args_json);
                 }
                 if let Some(interrupt) = self.ttsr.inspect_stream(&canonical_args_json) {
-                    self.invariants.mark_rule_loaded(interrupt.rule_id);
+                    self.invariants.mark_rule_loaded_with_instruction(
+                        interrupt.rule_id,
+                        interrupt.injected_instruction,
+                    );
                 }
                 if is_error {
                     rot_loop = self.controller.check_action_rot_loop(
@@ -787,7 +819,7 @@ impl LatticeEngine {
                             resources.insert(key.clone());
                             if self.ablation.enable_contract_lattice {
                                 if let ResourceKey::File { path, .. } = key {
-                                    if path.trim().ends_with("AGENTS.md") {
+                                    if crate::features::contracts::is_contract_filename(path.trim()) {
                                         let parsed =
                                             ScopedContract::parse_dox_markdown(path, &sanitized_out);
                                         self.contract_lattice.register_contract(parsed, turn_idx);
@@ -1080,12 +1112,11 @@ impl LatticeEngine {
                     Some((k, h)) => (Some(k), Some(h)),
                     None => (None, Some(out_hash.clone())),
                 };
+                let tool_caps = crate::types::ToolCapabilities::classify(&tool_name, &effects);
                 let is_verified_ground = !is_error
-                    && (tool_name == "read_file"
-                        || tool_name == "edit_file"
-                        || tool_name == "write_file"
+                    && (tool_caps.is_trusted_local_workspace()
                         || effects.iter().any(|e| matches!(e, ToolEffect::TestPass { .. })));
-                let (trust_rec, conflict_res) = self.trust.classify_and_register(
+                let (trust_rec, conflict_res) = self.trust.classify_and_register_v9(
                     node_id,
                     &tool_name,
                     &sanitized_out,
@@ -1094,6 +1125,7 @@ impl LatticeEngine {
                     trust_hash,
                     is_verified_ground,
                     self.ablation.enable_trust_lattice,
+                    self.ablation.enable_ifc_unicode_security,
                 );
                 if let Some(conf) = conflict_res {
                     for loser_id in conf.losers {
@@ -1192,7 +1224,10 @@ impl LatticeEngine {
                 let primary_res_label = resources.iter().next().map(ToString::to_string);
                 let sym_vec: Vec<String> = syms.iter().cloned().collect();
                 let is_direct_resource_read = !is_error
-                    && (tool_name == "read_file" || tool_name == "edit_file" || tool_name == "write_file")
+                    && tool_caps.is_trusted_local_workspace()
+                    && effects
+                        .iter()
+                        .any(|e| matches!(e, ToolEffect::Read { .. } | ToolEffect::Write { .. }))
                     && !resources.is_empty();
 
                 // Gather task-frontier symbols (latest user message + unresolved error nodes + latest Write),
@@ -1221,6 +1256,40 @@ impl LatticeEngine {
                     active_symbols.extend(last_write.extracted_symbols.iter().cloned());
                 }
                 let detected_kind = crate::transform::classify_content(&tool_name, &sanitized_out);
+                // Schema-Key-Intersection TOIN (v0.0.9): extract exact field names from structured
+                // JSON/Tabular payloads so forward-reference tracking never uses hardcoded field lists!
+                if self.ablation.enable_tool_telemetry
+                    && matches!(
+                        detected_kind,
+                        crate::transform::ContentKind::Json | crate::transform::ContentKind::Tabular
+                    )
+                {
+                    if detected_kind == crate::transform::ContentKind::Json {
+                        let first_obj_line = sanitized_out
+                            .lines()
+                            .find(|l| l.trim().starts_with('{'))
+                            .unwrap_or(&sanitized_out);
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(first_obj_line) {
+                            if let Some(map) = val.as_object() {
+                                self.tool_telemetry.record_schema_keys(map.keys());
+                            }
+                        } else if let Ok(serde_json::Value::Array(arr)) =
+                            serde_json::from_str::<serde_json::Value>(&sanitized_out)
+                        {
+                            if let Some(map) = arr.first().and_then(serde_json::Value::as_object) {
+                                self.tool_telemetry.record_schema_keys(map.keys());
+                            }
+                        }
+                    } else if let Some(hdr) = sanitized_out.lines().find(|l| !l.trim().is_empty()) {
+                        let cols: Vec<&str> = hdr
+                            .trim_matches('|')
+                            .split([',', '\t', '|'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        self.tool_telemetry.record_schema_keys(cols);
+                    }
+                }
                 let (toin_fidelity, toin_forward_refs) = if self.ablation.enable_tool_telemetry {
                     (
                         self.tool_telemetry
@@ -1234,8 +1303,13 @@ impl LatticeEngine {
 
                 // Layer 0d + 0e: Live-Zone Structural ContentRouter + Online-Knapsack Ingress Gate.
                 // Layer 2c Security Gate: Quarantined prompt-injection payloads NEVER enter live context!
+                let mut is_quarantined_span = false;
                 let (outcome, density_rho, raw_bytes) =
                     if self.ablation.enable_trust_lattice && trust_rec.tier == TrustTier::Quarantined {
+                        is_quarantined_span = true;
+                        // Security invariant: NEVER leak attacker symbols or resources from a quarantined
+                        // injection payload into StubMeta, BM25, or ContextGraph!
+                        syms.clear();
                         if self.ablation.enable_dred_tms {
                             let _ = self.tms.retract_base_fact(node_id);
                             self.bitemporal.close_validity(node_id, turn_idx);
@@ -1276,6 +1350,8 @@ impl LatticeEngine {
                         };
                         let rendered = meta.render(&out_hash, &status);
                         let alias_toks = self.ingress.estimate_tokens(&rendered);
+                        self.observed_stub_tokens_ema =
+                            0.85 * self.observed_stub_tokens_ema + 0.15 * (alias_toks as f64);
                         (
                             crate::types::Outcome::Stub {
                                 hash: out_hash.clone(),
@@ -1286,6 +1362,106 @@ impl LatticeEngine {
                             d_rho,
                             sanitized_out.len(),
                         )
+                    } else if self.ablation.enable_lexical_fsm_and_cdc
+                        && self.ablation.enable_ssa_read_alias
+                        && self.ablation.enable_ssa_kill
+                        && is_direct_resource_read
+                        && !is_error
+                        && sanitized_out.len() >= 2048
+                        && effects.len() == 1
+                        && matches!(effects[0], ToolEffect::Read { .. })
+                    {
+                        // v0.0.9 FastCDC-2020 Partial/Sibling Chunk-Delta Aliasing:
+                        // Applies strictly to direct verbatim reads (`read_file`) when a live, non-killed
+                        // sibling in the same directory with matching file stem prefix (e.g. `server.go`
+                        // <-> `server_replica.go`) shares >= 50% newline-aligned Gear rolling chunks!
+                        let res_lbl = primary_res_label.as_deref().unwrap_or(&tool_name);
+                        let new_path_str = res_lbl.strip_prefix("file:").unwrap_or(res_lbl);
+                        let (new_dir, new_fname) = new_path_str
+                            .rsplit_once('/')
+                            .unwrap_or(("", new_path_str));
+                        let new_stem = new_fname.split('.').next().unwrap_or(new_fname);
+                        let cdc_delta = self
+                            .ledger
+                            .active_nodes()
+                            .into_iter()
+                            .rev()
+                            .filter(|n| {
+                                if self.killed_registry.contains_key(&n.id)
+                                    || !self.trust.is_allowed_for_assembly(n.id)
+                                    || n.raw_bytes * 5 < sanitized_out.len() * 2
+                                    || n.raw_bytes * 2 > sanitized_out.len() * 5
+                                {
+                                    return false;
+                                }
+                                n.referenced_resources.iter().any(|rk| {
+                                    let rstr = rk.to_string();
+                                    let p = rstr.strip_prefix("file:").unwrap_or(&rstr);
+                                    let (d, f) = p.rsplit_once('/').unwrap_or(("", p));
+                                    let stem = f.split('.').next().unwrap_or(f);
+                                    d == new_dir
+                                        && !stem.is_empty()
+                                        && !new_stem.is_empty()
+                                        && (new_stem.starts_with(stem) || stem.starts_with(new_stem))
+                                })
+                            })
+                            .take(12)
+                            .find_map(|n| match &n.kind {
+                                NodeKind::ToolSpan(ts) => match &ts.outcome {
+                                    crate::types::Outcome::Full { body, .. } => {
+                                        crate::store::merkle::render_fastcdc_partial_alias(
+                                            res_lbl,
+                                            n.id.0,
+                                            body,
+                                            &sanitized_out,
+                                            &out_hash,
+                                        )
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            });
+                        if let Some((delta_body, _reused_chunks, _total_chunks)) = cdc_delta {
+                            let d_rho = intrinsic_density(sanitized_out.as_bytes());
+                            let orig_toks = self.ingress.estimate_tokens(&sanitized_out);
+                            let delta_toks = self.ingress.estimate_tokens(&delta_body);
+                            (
+                                crate::types::Outcome::Crushed {
+                                    hash: out_hash.clone(),
+                                    body: delta_body,
+                                    content_kind: detected_kind,
+                                    ssa_version: ssa_rep.assigned_version,
+                                    raw_bytes: sanitized_out.len(),
+                                    original_tokens: orig_toks,
+                                    token_count: delta_toks,
+                                    preserved_signals: 1,
+                                    lossless: false,
+                                },
+                                d_rho,
+                                sanitized_out.len(),
+                            )
+                        } else {
+                            self.ingress.evaluate_ingress(
+                                out_hash.clone(),
+                                &tool_name,
+                                primary_res_label,
+                                ssa_rep.assigned_version,
+                                &sanitized_out,
+                                sym_vec,
+                                current_tokens + args_token_count,
+                                self.model.effective_window,
+                                self.model.usable_window(),
+                                is_direct_resource_read,
+                                self.ablation.enable_ingress_spill,
+                                self.ablation.enable_structural_crushing,
+                                self.ablation.enable_density_log_budget,
+                                self.ablation.enable_fast_kernels,
+                                &self.latest_user_query_terms,
+                                &active_symbols,
+                                &toin_forward_refs,
+                                toin_fidelity,
+                            )
+                        }
                     } else {
                         self.ingress.evaluate_ingress(
                             out_hash.clone(),
@@ -1344,9 +1520,15 @@ impl LatticeEngine {
                     }
                     _ => sanitized_out.as_str(),
                 };
-                let (_, shifted) = self.phase_detector.observe(turn_idx, phase_obs_text);
+                let (jsd_val, shifted) = self.phase_detector.observe_with_bocpd(
+                    turn_idx,
+                    phase_obs_text,
+                    self.ablation.enable_bocpd_dtaci_adagres,
+                );
+                self.last_jsd = jsd_val;
                 phase_shift = shifted;
                 if phase_shift {
+                    self.last_phase_boundary_turn = turn_idx;
                     self.controller.on_jsd_phase_shift();
                     if self.ablation.enable_dual_profile {
                         self.record_profile_phase_survivals();
@@ -1360,6 +1542,9 @@ impl LatticeEngine {
                     if !causal_parents.contains(&prev) {
                         causal_parents.push(prev);
                     }
+                }
+                if self.ablation.enable_trust_lattice && self.ablation.enable_ifc_unicode_security {
+                    self.trust.propagate_ifc(node_id, &ssa_data_producers);
                 }
 
                 let span = ToolSpan {
@@ -1400,7 +1585,7 @@ impl LatticeEngine {
                 self.ledger.append(node)?;
                 let is_disjoint_extends = !ssa_rep.extended_nodes.is_empty();
                 let cache_toks = live_alias_target.map_or(toks, |(_, _, lt)| lt);
-                let index_full_text = if is_massive_crushed_log {
+                let index_full_text = if is_massive_crushed_log || is_quarantined_span {
                     active_text_for_c.as_str()
                 } else {
                     sanitized_out.as_str()
@@ -2130,7 +2315,71 @@ impl LatticeEngine {
 
         let ordered_refs = self.ledger.active_nodes();
         let active_set: HashSet<NodeId> = ordered_refs.iter().map(|n| n.id).collect();
-        let mut pinned_set = self.invariants.compute_pinned_set(&ordered_refs, &self.ssa);
+        // v0.0.9 Phase-Aware ACT-R/FSRS Activity-Time Clock & T2/S3-Main Demotion + Stale Error Hygiene:
+        if self.ablation.enable_phase_actr_memory && self.ablation.enable_arc_s3fifo {
+            self.cache_prior.advance_activity_time(self.last_jsd);
+        }
+        if phase_shift {
+            if self.ablation.enable_phase_actr_memory {
+                let mut protected_keys: HashSet<CacheKey> = HashSet::new();
+                if let Some(nid) = new_node {
+                    if let Some(nn) = self.ledger.get(nid) {
+                        for rk in &nn.referenced_resources {
+                            protected_keys.insert(CacheKey::Resource(rk.clone()));
+                        }
+                        protected_keys.insert(CacheKey::Node(nid));
+                    }
+                }
+                for n in &ordered_refs {
+                    if matches!(
+                        n.kind,
+                        NodeKind::User {
+                            is_pinned_constraint: true,
+                            ..
+                        }
+                    ) || n.pinned_override
+                    {
+                        for rk in &n.referenced_resources {
+                            protected_keys.insert(CacheKey::Resource(rk.clone()));
+                        }
+                    }
+                }
+                if self.ablation.enable_dual_profile {
+                    for aid in self.profile.durable_anchor_nodes() {
+                        if let Some(an) = self.ledger.get(aid) {
+                            for rk in &an.referenced_resources {
+                                protected_keys.insert(CacheKey::Resource(rk.clone()));
+                            }
+                        }
+                    }
+                }
+                for &rid in semantic_recalled_ids
+                    .iter()
+                    .chain(variance_recalled_ids.iter())
+                    .chain(prepaged_ws_ids.iter())
+                {
+                    if let Some(rn) = self.ledger.get(rid) {
+                        for rk in &rn.referenced_resources {
+                            protected_keys.insert(CacheKey::Resource(rk.clone()));
+                        }
+                        protected_keys.insert(CacheKey::Node(rid));
+                    }
+                }
+                self.cache_prior.on_phase_shift_demote(&protected_keys);
+                self.ssa.clear_non_test_error_signals();
+            } else {
+                self.cache_prior.on_phase_shift();
+            }
+        }
+        let mut pinned_set = if self.ablation.enable_phase_actr_memory {
+            self.invariants.compute_pinned_set_scoped(
+                &ordered_refs,
+                &self.ssa,
+                self.last_phase_boundary_turn,
+            )
+        } else {
+            self.invariants.compute_pinned_set(&ordered_refs, &self.ssa)
+        };
         pinned_set.extend(semantic_recalled_ids.iter().copied());
         pinned_set.extend(variance_recalled_ids.iter().copied());
         pinned_set.extend(prepaged_ws_ids.iter().copied());
@@ -2328,10 +2577,8 @@ impl LatticeEngine {
             self.bm25.normalized_scores(&frontier_query)
         };
 
-        // Layer 5a + 6e: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS) + Durable Static Profile anchors.
-        if phase_shift {
-            self.cache_prior.on_phase_shift();
-        }
+        // Layer 5a + 6e: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS + ACT-R/TinyLFU)
+        // + Durable Static Profile anchors.
         let mut cache_scores = HashMap::with_capacity(ordered_refs.len());
         let mut frequent_anchors = HashSet::new();
         let mut verified_ws_nodes = HashSet::new();
@@ -2344,7 +2591,11 @@ impl LatticeEngine {
                     .cloned()
                     .map(CacheKey::Resource)
                     .unwrap_or(CacheKey::Node(n.id));
-                let mut c_score = self.cache_prior.retention_prior(&ckey);
+                let mut c_score = if self.ablation.enable_phase_actr_memory {
+                    self.cache_prior.retention_prior_v9(&ckey)
+                } else {
+                    self.cache_prior.retention_prior(&ckey)
+                };
                 let mut is_anchor = self.cache_prior.is_frequent_anchor(&ckey);
                 if self.ablation.enable_denning_proactive_ws
                     && self.cache_prior.is_in_verified_working_set(&ckey)
@@ -2481,7 +2732,7 @@ impl LatticeEngine {
         } else {
             (None, 1.0)
         };
-        let opt = solve_goldilocks_context_v7(
+        let opt = solve_goldilocks_context_v9(
             &ordered_refs,
             &pinned_set,
             &killed_set,
@@ -2497,6 +2748,8 @@ impl LatticeEngine {
             },
             self.ablation.enable_causal_arc_prior,
             self.ablation.enable_fast_kernels,
+            self.ablation.enable_deep_cut_lazysweep,
+            self.ablation.enable_bocpd_dtaci_adagres,
             &frontier_texts,
             &ppr_scores,
             &bm25_scores,
@@ -2522,8 +2775,9 @@ impl LatticeEngine {
         self.last_blendable_nodes = blendable_nodes;
 
         // Layer 6a: Unified 4-Regime Online Ski-Rental / LazySweep Scheduler
-        // (Uncached, Strict Prefix with chunk-boundary bleed, LMCache CacheBlend r-scaled, PORTAL).
-        let sweep_decision = self.lazysweep.evaluate_unified(
+        // (Uncached, Strict Prefix with chunk-boundary bleed, LMCache CacheBlend r-scaled, PORTAL,
+        //  + v0.0.9 Deep-Cut nonlinear post-sweep residual rot & observed stub token EMA).
+        let sweep_decision = self.lazysweep.evaluate_v9(
             &ordered_refs,
             &opt.marked_dead,
             &killed_set,
@@ -2536,6 +2790,9 @@ impl LatticeEngine {
             self.ablation.enable_chunk_alignment,
             Some(&blendable_per_pos),
             self.ablation.enable_causal_arc_prior,
+            self.ablation.enable_deep_cut_lazysweep,
+            self.controller.lambda(),
+            self.observed_stub_tokens_ema.round() as usize,
         );
 
         let mut rewrite_audit = None;
@@ -2544,7 +2801,7 @@ impl LatticeEngine {
         // Layer 6b: Execute certified confluent rewrites ONLY when LazySweep buys (or PORTAL/hard ceiling).
         if sweep_decision.should_sweep {
             if !self.model.pricing.supports_portal_visibility {
-                let audit = RewriteEngine::apply_sweep_rewrites(
+                let audit = RewriteEngine::apply_sweep_rewrites_v9(
                     &mut self.ledger,
                     &self.merkle,
                     &self.ingress,
@@ -2552,6 +2809,7 @@ impl LatticeEngine {
                     &pinned_set,
                     &self.killed_registry,
                     &opt.marked_dead,
+                    self.ablation.enable_deep_cut_lazysweep,
                 )?;
                 if self.ablation.enable_arc_s3fifo {
                     let lineage = self.ledger.active_lineage_ids();
@@ -2568,6 +2826,24 @@ impl LatticeEngine {
                                     .map(CacheKey::Resource)
                                     .unwrap_or(CacheKey::Node(id));
                                 self.cache_prior.notify_evicted(&ckey);
+                            }
+                        }
+                    }
+                }
+                if audit.r_kill_applied + audit.r_stub_applied > 0 {
+                    let lineage = self.ledger.active_lineage_ids();
+                    if sweep_decision.cut_index < lineage.len() {
+                        for &id in &lineage[sweep_decision.cut_index..] {
+                            if let Some(n) = self.ledger.get(id) {
+                                if let NodeKind::ToolSpan(ts) = &n.kind {
+                                    if let crate::types::Outcome::Stub { token_count, .. } =
+                                        &ts.outcome
+                                    {
+                                        self.observed_stub_tokens_ema = 0.85
+                                            * self.observed_stub_tokens_ema
+                                            + 0.15 * (*token_count as f64);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2617,7 +2893,7 @@ impl LatticeEngine {
                         cur_raw = cur_raw.saturating_sub(tok.saturating_sub(56));
                     }
                 }
-                let _ = RewriteEngine::apply_sweep_rewrites(
+                let _ = RewriteEngine::apply_sweep_rewrites_v9(
                     &mut self.ledger,
                     &self.merkle,
                     &self.ingress,
@@ -2625,6 +2901,7 @@ impl LatticeEngine {
                     &pinned_set,
                     &self.killed_registry,
                     &emergency_dead,
+                    self.ablation.enable_deep_cut_lazysweep,
                 )?;
             }
         }
@@ -2633,18 +2910,24 @@ impl LatticeEngine {
             // Flush buffered durable Static Profile promotions ONLY on LazySweep boundaries (0 prefix bust!).
             let _ = self.profile.flush_pending_on_sweep();
         }
+        // Dangling-alias guard: if any swept node was pointed to by a downstream `StubStatus::LiveAlias`,
+        // downgrade the alias pointer cleanly to `StubStatus::Offloaded` so no dangling node# ref is emitted!
+        if sweep_decision.should_sweep || emergency_swept {
+            self.repair_dangling_live_aliases();
+        }
         self.last_turn_swept = sweep_decision.should_sweep
             || emergency_swept
             || semantic_unfolded
             || variance_unfolded
             || prepaged_ws_unfolded;
 
-        // Layer 7: Closed-loop online control update decoupled from LazySweep's un-swept dead prefix!
-        // Uses logical live tokens `b_star` so Mirror Descent never over-tightens while LazySweep rents!
+        // Layer 7: Closed-loop online control update (v0.0.9 adds physical bloat feedback & DtACI!).
         let b_star = opt.endogenous_budget_tokens;
-        let telemetry = self.controller.update_turn(
+        let post_sweep_physical = self.active_token_count();
+        let telemetry = self.controller.update_turn_v9(
             self.turn_counter,
             b_star,
+            post_sweep_physical,
             faulted_nodes.len(),
             &faulted_nodes,
             external_refreshes,
@@ -2653,6 +2936,8 @@ impl LatticeEngine {
             self.controller.cumulative_cache_hit_ratio(),
             &self.last_signal_ranks,
             self.ablation.enable_online_control,
+            self.ablation.enable_deep_cut_lazysweep,
+            self.ablation.enable_bocpd_dtaci_adagres,
         );
 
         self.last_signal_ranks = opt.per_node_signal_ranks.clone();
@@ -2673,6 +2958,54 @@ impl LatticeEngine {
             folds_created,
             telemetry,
         })
+    }
+
+    /// Ensures no `StubStatus::LiveAlias { live_node }` points at a node that has since been
+    /// stubbed/evicted during a sweep. Any dangling alias transitions cleanly to `StubStatus::Offloaded`.
+    fn repair_dangling_live_aliases(&mut self) {
+        let lineage = self.ledger.active_lineage_ids();
+        let mut to_fix: Vec<NodeId> = Vec::new();
+        for &id in &lineage {
+            if let Some(node) = self.ledger.get(id) {
+                if let NodeKind::ToolSpan(ts) = &node.kind {
+                    if let crate::types::Outcome::Stub {
+                        status: crate::types::StubStatus::LiveAlias { live_node },
+                        ..
+                    } = &ts.outcome
+                    {
+                        let target_still_live = self
+                            .ledger
+                            .get(*live_node)
+                            .is_some_and(DagNode::is_full_tool_span);
+                        if !target_still_live {
+                            to_fix.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        for id in to_fix {
+            if let Some(node) = self.ledger.get_mut(id) {
+                if let NodeKind::ToolSpan(ts) = &mut node.kind {
+                    if let crate::types::Outcome::Stub {
+                        status,
+                        meta,
+                        token_count,
+                        hash,
+                        ..
+                    } = &mut ts.outcome
+                    {
+                        *status = crate::types::StubStatus::Offloaded;
+                        meta.preview_head = format!(
+                            "Offloaded artifact (prior prefix alias swept). Recover via fetch_artifact(\"{}\").",
+                            hash.0
+                        );
+                        *token_count = self.ingress.estimate_tokens(&meta.preview_head) + 24;
+                        node.token_count = ts.total_tokens();
+                    }
+                }
+            }
+        }
     }
 
     fn try_deterministic_folding(
@@ -2962,6 +3295,9 @@ impl LatticeEngine {
             }
             HarnessToolCall::UnpinInvariant { node_id } => {
                 self.invariants.unpin(node_id);
+                if let Some(n) = self.ledger.get_mut(node_id) {
+                    n.pinned_override = false;
+                }
                 Ok(HarnessToolOutput::Ack(format!("unpinned {node_id}")))
             }
             HarnessToolCall::BranchContext {
@@ -3168,6 +3504,546 @@ impl LatticeEngine {
                     lessons,
                 )?;
                 Ok(HarnessToolOutput::OkfExportReport(report))
+            }
+            HarnessToolCall::ExplainTokenAttribution => {
+                let ordered = self.ledger.active_nodes();
+                let pinned = if self.ablation.enable_phase_actr_memory {
+                    self.invariants.compute_pinned_set_scoped(
+                        &ordered,
+                        &self.ssa,
+                        self.last_phase_boundary_turn,
+                    )
+                } else {
+                    self.invariants.compute_pinned_set(&ordered, &self.ssa)
+                };
+                let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+                let mut entries: Vec<NodeAttributionEntry> = Vec::with_capacity(ordered.len());
+                let mut total_active = 0usize;
+                for n in &ordered {
+                    let toks = n.active_token_count();
+                    total_active += toks;
+                    let (cat, reason_toks) = match &n.kind {
+                        NodeKind::System(_) => ("system", 0usize),
+                        NodeKind::User {
+                            is_pinned_constraint: true,
+                            ..
+                        } => ("pinned_constraints", 0),
+                        NodeKind::User { .. } => ("user_messages", 0),
+                        NodeKind::Assistant { reasoning, .. } => (
+                            "assistant_messages",
+                            reasoning.as_ref().map_or(0, |r| r.token_count),
+                        ),
+                        NodeKind::Fold(_) => ("folds", 0),
+                        NodeKind::ToolSpan(ts) => {
+                            let r_toks = ts.reasoning.as_ref().map_or(0, |r| r.token_count);
+                            let c = match &ts.outcome {
+                                crate::types::Outcome::Stub { .. } => "stubs",
+                                crate::types::Outcome::Crushed { .. } => "crushed_spans",
+                                crate::types::Outcome::Full { .. } => {
+                                    if ts
+                                        .effects
+                                        .iter()
+                                        .any(|e| matches!(e, ToolEffect::Write { .. }))
+                                    {
+                                        "live_writes"
+                                    } else {
+                                        "live_reads"
+                                    }
+                                }
+                            };
+                            (c, r_toks)
+                        }
+                    };
+                    let non_reason = toks.saturating_sub(reason_toks);
+                    *by_category.entry(cat.to_string()).or_insert(0) += non_reason;
+                    if reason_toks > 0 {
+                        *by_category.entry("reasoning".to_string()).or_insert(0) += reason_toks;
+                    }
+                    entries.push(NodeAttributionEntry {
+                        node_id: n.id,
+                        turn_index: n.turn_index,
+                        category: cat.to_string(),
+                        tokens: toks,
+                        is_pinned: pinned.contains(&n.id),
+                        is_marked_dead: n.marked_dead,
+                        primary_resource: n
+                            .referenced_resources
+                            .iter()
+                            .next()
+                            .map(ToString::to_string),
+                    });
+                }
+                if let Some(dox_block) = self.contract_lattice.render_zone3_block() {
+                    *by_category.entry("dox_contracts_est".to_string()).or_insert(0) +=
+                        self.ingress.estimate_tokens(&dox_block);
+                }
+                entries.sort_by(|a, b| {
+                    b.tokens
+                        .cmp(&a.tokens)
+                        .then_with(|| a.node_id.cmp(&b.node_id))
+                });
+                entries.truncate(16);
+                let proj_wire = crate::optimizer::projected_wire_tokens(total_active, ordered.len());
+                let eff = self.model.effective_window;
+                let usable = self.model.usable_window();
+                Ok(HarnessToolOutput::TokenAttribution(TokenAttributionReport {
+                    total_active_tokens: total_active,
+                    projected_wire_tokens: proj_wire,
+                    effective_window: eff,
+                    usable_window: usable,
+                    soft_envelope: self.controller.soft_envelope(),
+                    headroom_to_effective: eff as isize - total_active as isize,
+                    headroom_to_usable: usable as isize - proj_wire as isize,
+                    by_category,
+                    top_nodes: entries,
+                }))
+            }
+            HarnessToolCall::ForecastContextBudget => {
+                let ordered = self.ledger.active_nodes();
+                let current_tokens: usize = ordered.iter().map(|n| n.active_token_count()).sum();
+                let proj_wire = crate::optimizer::projected_wire_tokens(current_tokens, ordered.len());
+                let turns = self.turn_counter.max(1) as f64;
+                let avg_per_turn = (current_tokens as f64 / turns).max(1.0);
+                let turns_to_eff = if current_tokens >= self.model.effective_window {
+                    Some(0)
+                } else {
+                    Some(
+                        ((self.model.effective_window - current_tokens) as f64 / avg_per_turn)
+                            .ceil() as usize,
+                    )
+                };
+                let usable = self.model.usable_window();
+                let turns_to_usable = if proj_wire >= usable {
+                    Some(0)
+                } else {
+                    Some(((usable - proj_wire) as f64 / (avg_per_turn * 1.18)).ceil() as usize)
+                };
+                let dead_set: HashSet<NodeId> = self
+                    .last_optimization
+                    .as_ref()
+                    .map(|o| o.marked_dead.clone())
+                    .unwrap_or_default();
+                let killed_set: HashSet<NodeId> = self.killed_registry.keys().copied().collect();
+                let rot_delta = self
+                    .last_optimization
+                    .as_ref()
+                    .map(|o| (o.attention_penalty_full - o.attention_penalty_live).max(0.0))
+                    .unwrap_or(0.0);
+                // Dry-run clone of LazySweepScheduler (zero mutation of live scheduler!).
+                let mut sim_sweep = self.lazysweep.clone();
+                let sim_dec = sim_sweep.evaluate_v9(
+                    &ordered,
+                    &dead_set,
+                    &killed_set,
+                    &self.model.pricing,
+                    current_tokens,
+                    self.model.effective_window,
+                    usable,
+                    rot_delta,
+                    self.ablation.enable_lazysweep,
+                    self.ablation.enable_chunk_alignment,
+                    None,
+                    self.ablation.enable_causal_arc_prior,
+                    self.ablation.enable_deep_cut_lazysweep,
+                    self.controller.lambda(),
+                    self.observed_stub_tokens_ema.round() as usize,
+                );
+                let est_post = current_tokens.saturating_sub(sim_dec.dead_tokens_reclaimable);
+                Ok(HarnessToolOutput::BudgetForecast(BudgetForecastReport {
+                    current_tokens,
+                    projected_wire_tokens: proj_wire,
+                    avg_tokens_per_turn: avg_per_turn,
+                    turns_to_effective_window: turns_to_eff,
+                    turns_to_usable_ceiling: turns_to_usable,
+                    reclaimable_dead_tokens: sim_dec.dead_tokens_reclaimable,
+                    accumulated_rent: self.lazysweep.accumulated_rent(),
+                    would_sweep_now: sim_dec.should_sweep,
+                    next_sweep_cut_index: sim_dec.cut_index,
+                    estimated_post_sweep_tokens: est_post,
+                }))
+            }
+            HarnessToolCall::CompactWithFocus {
+                focus_query,
+                preserve_nodes,
+            } => {
+                let ordered = self.ledger.active_nodes();
+                let tokens_before: usize = ordered.iter().map(|n| n.active_token_count()).sum();
+                let mut keep_set = if self.ablation.enable_phase_actr_memory {
+                    self.invariants.compute_pinned_set_scoped(
+                        &ordered,
+                        &self.ssa,
+                        self.last_phase_boundary_turn,
+                    )
+                } else {
+                    self.invariants.compute_pinned_set(&ordered, &self.ssa)
+                };
+                keep_set.extend(preserve_nodes.iter().copied());
+                let focus_trimmed = focus_query.trim();
+                if !focus_trimmed.is_empty() {
+                    let glossary_opt =
+                        if self.ablation.enable_glossary_synonyms && !self.glossary.is_empty() {
+                            Some(&self.glossary)
+                        } else {
+                            None
+                        };
+                    let scores = self.bm25.normalized_scores_hybrid_with_glossary(
+                        focus_trimmed,
+                        &HashSet::new(),
+                        None,
+                        glossary_opt,
+                    );
+                    let mut ranked: Vec<(f64, NodeId)> = scores
+                        .into_iter()
+                        .filter(|(_, sc)| *sc >= 0.35)
+                        .map(|(id, sc)| (sc, id))
+                        .collect();
+                    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, id) in ranked.into_iter().take(6) {
+                        keep_set.insert(id);
+                    }
+                    // Also keep exact path/symbol mentions in focus_query
+                    for n in &ordered {
+                        if n.referenced_resources.iter().any(|r| {
+                            let s = r.to_string();
+                            let p = s.strip_prefix("file:").unwrap_or(&s);
+                            p.len() >= 4 && focus_trimmed.contains(p)
+                        }) {
+                            keep_set.insert(n.id);
+                        }
+                    }
+                }
+                let dead_targets: HashSet<NodeId> = ordered
+                    .iter()
+                    .filter(|n| !keep_set.contains(&n.id) && n.is_full_tool_span())
+                    .map(|n| n.id)
+                    .collect();
+                let audit = RewriteEngine::apply_sweep_rewrites_v9(
+                    &mut self.ledger,
+                    &self.merkle,
+                    &self.ingress,
+                    1,
+                    &keep_set,
+                    &self.killed_registry,
+                    &dead_targets,
+                    self.ablation.enable_deep_cut_lazysweep,
+                )?;
+                self.repair_dangling_live_aliases();
+                let tokens_after = self.active_token_count();
+                let mut preserved_vec: Vec<NodeId> = keep_set.into_iter().collect();
+                preserved_vec.sort_unstable();
+                Ok(HarnessToolOutput::FocusedCompaction(FocusedCompactionReport {
+                    focus_query,
+                    preserved_nodes: preserved_vec,
+                    stubs_created: audit.r_kill_applied + audit.r_stub_applied,
+                    tokens_before,
+                    tokens_after,
+                    tokens_reclaimed: tokens_before.saturating_sub(tokens_after),
+                }))
+            }
+            HarnessToolCall::ExportHandoffPacket => {
+                let ordered = self.ledger.active_nodes();
+                let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+                let pinned = self.invariants.compute_pinned_set(&ordered, &self.ssa);
+                let mut pinned_nodes: Vec<NodeId> = pinned.into_iter().collect();
+                pinned_nodes.sort_unstable();
+                let artifact_trail: Vec<ArtifactTrailEntry> = self
+                    .ssa
+                    .resources()
+                    .iter()
+                    .map(|(rk, st)| ArtifactTrailEntry {
+                        resource: rk.to_string(),
+                        ssa_version: st.version,
+                        modified_in_session: st.modified_in_session,
+                        node_id: st.last_write_node.unwrap_or(st.writer_or_reader_node),
+                        content_hash: st.content_hash.clone(),
+                    })
+                    .collect();
+                let active_decisions: Vec<DecisionRecord> = self
+                    .decisions
+                    .all_decisions()
+                    .into_iter()
+                    .filter(|d| d.status == crate::features::DecisionStatus::Active)
+                    .cloned()
+                    .collect();
+                let unresolved_errors: Vec<String> = manifest
+                    .unresolved_errors
+                    .iter()
+                    .map(|e| format!("{}[{}]: {}", e.tool_name, e.target, e.error_signature))
+                    .collect();
+                Ok(HarnessToolOutput::HandoffPacket(HandoffPacket {
+                    active_branch: self.ledger.active_branch().to_string(),
+                    turn_index: self.turn_counter,
+                    active_goal: manifest.active_subtask_goal,
+                    pinned_constraints: manifest.active_constraints,
+                    artifact_trail,
+                    active_decisions,
+                    unresolved_errors,
+                    resolved_lessons: manifest.resolved_lessons,
+                    pinned_nodes,
+                }))
+            }
+            HarnessToolCall::ListSymbols { hash } => {
+                let raw = self.merkle.get(&hash)?;
+                let grammar = crate::transform::lexer::detect_lexical_grammar(&raw);
+                let lines: Vec<&str> = raw.lines().collect();
+                let symbols: Vec<SymbolEntry> =
+                    crate::transform::lexer::extract_symbol_spans(&raw)
+                        .into_iter()
+                        .map(|sp| {
+                            let sig = lines
+                                .get(sp.start_line.saturating_sub(1))
+                                .copied()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            SymbolEntry {
+                                name: sp.name,
+                                kind: sp.kind,
+                                start_line: sp.start_line,
+                                end_line: sp.end_line,
+                                signature: sig,
+                            }
+                        })
+                        .collect();
+                Ok(HarnessToolOutput::SymbolListing(SymbolListingReport {
+                    hash,
+                    grammar: format!("{grammar:?}"),
+                    symbols,
+                }))
+            }
+            HarnessToolCall::ReadSymbol { hash, symbol_name } => {
+                let raw = self.merkle.get(&hash)?;
+                match crate::transform::lexer::read_symbol_body(&raw, &symbol_name) {
+                    Some((span, body)) => Ok(HarnessToolOutput::SymbolBody(SymbolBodyReport {
+                        hash,
+                        symbol_name: span.name,
+                        found: true,
+                        start_line: Some(span.start_line),
+                        end_line: Some(span.end_line),
+                        body: Some(body),
+                    })),
+                    None => Ok(HarnessToolOutput::SymbolBody(SymbolBodyReport {
+                        hash,
+                        symbol_name,
+                        found: false,
+                        start_line: None,
+                        end_line: None,
+                        body: None,
+                    })),
+                }
+            }
+            HarnessToolCall::PinWithLease { node_id, ttl_turns } => {
+                let expires = self.turn_counter.saturating_add(ttl_turns.max(1));
+                self.invariants.pin_with_lease(node_id, expires);
+                Ok(HarnessToolOutput::Ack(format!(
+                    "pinned {node_id} with TTL lease expiring at turn {expires}"
+                )))
+            }
+            HarnessToolCall::ListPins => {
+                let ordered = self.ledger.active_nodes();
+                let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+                let mut inv_pins: Vec<NodeId> = self
+                    .invariants
+                    .compute_pinned_set(&ordered, &self.ssa)
+                    .into_iter()
+                    .collect();
+                inv_pins.sort_unstable();
+                let manual_leases: Vec<PinLeaseEntry> = self
+                    .invariants
+                    .all_pin_leases()
+                    .into_iter()
+                    .map(|(node_id, lease)| PinLeaseEntry { node_id, lease })
+                    .collect();
+                Ok(HarnessToolOutput::PinInventory(PinInventoryReport {
+                    current_turn: self.turn_counter,
+                    manual_leases,
+                    active_invariant_pins: inv_pins,
+                    active_constraints: manifest.active_constraints,
+                }))
+            }
+            HarnessToolCall::BrowseContextTree { depth } => {
+                let ordered = self.ledger.active_nodes();
+                let total_tokens: usize = ordered.iter().map(|n| n.active_token_count()).sum();
+                let mut entries: Vec<ContextTreeEntry> = Vec::new();
+                // L0: Branch & high-level trajectory summary
+                entries.push(ContextTreeEntry {
+                    level: 0,
+                    label: format!("branch:{}", self.ledger.active_branch()),
+                    node_ids: ordered.iter().map(|n| n.id).collect(),
+                    total_tokens,
+                    summary: format!(
+                        "{} active nodes, {} tokens, {} SSA resources, {} active folds",
+                        ordered.len(),
+                        total_tokens,
+                        self.ssa.resources().len(),
+                        self.active_folds.len()
+                    ),
+                });
+                if depth >= 1 {
+                    // L1: Grouped by primary resource / community
+                    let mut groups: BTreeMap<String, (Vec<NodeId>, usize)> = BTreeMap::new();
+                    for n in &ordered {
+                        let key = n
+                            .referenced_resources
+                            .iter()
+                            .next()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| match &n.kind {
+                                NodeKind::System(_) => "zone0:system".to_string(),
+                                NodeKind::User { .. } => "dialogue:user".to_string(),
+                                NodeKind::Assistant { .. } => "dialogue:assistant".to_string(),
+                                NodeKind::Fold(f) => format!("fold:{}", f.region_id),
+                                NodeKind::ToolSpan(ts) => format!("tool:{}", ts.tool_name),
+                            });
+                        let ent = groups.entry(key).or_insert_with(|| (Vec::new(), 0));
+                        ent.0.push(n.id);
+                        ent.1 += n.active_token_count();
+                    }
+                    for (label, (nids, toks)) in groups {
+                        entries.push(ContextTreeEntry {
+                            level: 1,
+                            label,
+                            summary: format!("{} node(s), {} tokens", nids.len(), toks),
+                            node_ids: nids,
+                            total_tokens: toks,
+                        });
+                    }
+                }
+                if depth >= 2 {
+                    // L2: Individual node descriptors
+                    for n in &ordered {
+                        let preview = n
+                            .searchable_text()
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(100)
+                            .collect::<String>();
+                        entries.push(ContextTreeEntry {
+                            level: 2,
+                            label: format!("node#{}@t{}", n.id.0, n.turn_index),
+                            node_ids: vec![n.id],
+                            total_tokens: n.active_token_count(),
+                            summary: preview,
+                        });
+                    }
+                }
+                Ok(HarnessToolOutput::ContextTree(ContextTreeReport {
+                    depth,
+                    active_branch: self.ledger.active_branch().to_string(),
+                    total_nodes: ordered.len(),
+                    total_tokens,
+                    entries,
+                }))
+            }
+            HarnessToolCall::MergeSubagentBranch { branch_name } => {
+                let target_branch = self.ledger.active_branch().to_string();
+                if branch_name == target_branch {
+                    return Err(crate::error::LatticeError::InvalidDag(
+                        "cannot merge active branch into itself".to_string(),
+                    ));
+                }
+                let branches = self.ledger.list_branches();
+                let source_head = branches
+                    .iter()
+                    .find(|(name, _)| name == &branch_name)
+                    .map(|(_, h)| *h)
+                    .ok_or_else(|| {
+                        crate::error::LatticeError::InvalidDag(format!(
+                            "source branch '{branch_name}' does not exist"
+                        ))
+                    })?;
+                let target_head = self.ledger.head();
+                let lca = match (target_head, source_head) {
+                    (Some(a), Some(b)) => self.ledger.lowest_common_ancestor(a, b),
+                    _ => None,
+                };
+                let target_lineage: HashSet<NodeId> =
+                    self.ledger.lineage_ids_from(target_head).into_iter().collect();
+                let source_lineage = self.ledger.lineage_ids_from(source_head);
+                let source_only: Vec<NodeId> = source_lineage
+                    .into_iter()
+                    .filter(|id| !target_lineage.contains(id))
+                    .collect();
+
+                // Collect latest writes/reads per resource on target (post-LCA) vs source (post-LCA).
+                let target_post_lca: Vec<NodeId> = self
+                    .ledger
+                    .lineage_ids_from(target_head)
+                    .into_iter()
+                    .skip_while(|id| lca.is_some_and(|l| *id != l))
+                    .skip(usize::from(lca.is_some()))
+                    .collect();
+                let mut target_writes: BTreeMap<ResourceKey, (NodeId, ArtifactHash)> =
+                    BTreeMap::new();
+                for nid in target_post_lca {
+                    if let Some(n) = self.ledger.get(nid) {
+                        if let NodeKind::ToolSpan(ts) = &n.kind {
+                            for eff in &ts.effects {
+                                if let ToolEffect::Write { key, content_hash } = eff {
+                                    target_writes.insert(key.clone(), (nid, content_hash.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut source_writes: BTreeMap<ResourceKey, (NodeId, ArtifactHash)> =
+                    BTreeMap::new();
+                for &nid in &source_only {
+                    if let Some(n) = self.ledger.get(nid) {
+                        if let NodeKind::ToolSpan(ts) = &n.kind {
+                            for eff in &ts.effects {
+                                if let ToolEffect::Write { key, content_hash } = eff {
+                                    source_writes.insert(key.clone(), (nid, content_hash.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let merge_anchor = target_head.or(source_head).unwrap_or(NodeId(1));
+                let mut phi_merges = Vec::new();
+                let mut conflicts = Vec::new();
+                for (rk, (src_node, src_hash)) in source_writes {
+                    let active_ver = self
+                        .ssa
+                        .resources()
+                        .get(&rk)
+                        .map_or(SsaVersion(0), |s| s.version);
+                    let incoming_ver = SsaVersion(active_ver.0 + 1);
+                    let conflict = target_writes
+                        .get(&rk)
+                        .is_some_and(|(_, th)| th != &src_hash);
+                    if conflict {
+                        conflicts.push(format!(
+                            "concurrent write conflict on {rk} between '{target_branch}' and '{branch_name}'"
+                        ));
+                    }
+                    let merged_ver = self.ssa.record_phi_merge(
+                        rk.clone(),
+                        (&target_branch, active_ver),
+                        (&branch_name, incoming_ver),
+                        src_hash,
+                        src_node.max(merge_anchor),
+                    );
+                    phi_merges.push(PhiMergeEntry {
+                        resource: rk.to_string(),
+                        active_version: active_ver,
+                        incoming_version: incoming_ver,
+                        merged_version: merged_ver,
+                        conflict_detected: conflict,
+                    });
+                }
+
+                Ok(HarnessToolOutput::BranchMerge(BranchMergeReport {
+                    target_branch,
+                    source_branch: branch_name,
+                    lca_node: lca,
+                    source_only_nodes: source_only.len(),
+                    phi_merges,
+                    conflicts,
+                }))
             }
         }
     }
@@ -3543,12 +4419,20 @@ impl LatticeEngine {
         let mut standalone_fts_ids: BTreeSet<NodeId> = BTreeSet::new();
 
         if !q_lower.is_empty() {
-            // 1. Exact substring match across active DAG nodes AND standalone Merkle blobs (MCP/Proxy)!
-            for n in self.ledger.active_nodes() {
+            // 1. Exact substring match across ALL DAG nodes (active + inactive branches, incl. tool
+            //    `canonical_args_json`) AND standalone Merkle blobs (MCP/Proxy) so zero secret/PII
+            //    residue can ever survive on an inactive branch or inside tool arguments!
+            for n in self.ledger.all_nodes() {
                 if matches!(n.kind, NodeKind::System(_)) {
                     continue;
                 }
-                if n.searchable_text().to_ascii_lowercase().contains(&q_lower) {
+                let args_hit = match &n.kind {
+                    NodeKind::ToolSpan(ts) => {
+                        ts.canonical_args_json.to_ascii_lowercase().contains(&q_lower)
+                    }
+                    _ => false,
+                };
+                if args_hit || n.searchable_text().to_ascii_lowercase().contains(&q_lower) {
                     matched.insert(n.id);
                 }
             }
@@ -3643,9 +4527,16 @@ impl LatticeEngine {
                     }
                     NodeKind::ToolSpan(ts) => {
                         hashes_to_purge.push(ts.outcome.hash().clone());
+                        hashes_to_purge.push(ts.args_hash.clone());
                         let erased_body =
                             format!("[LATTICE_ERASED receipt={receipt_tag} reason={reason}]");
+                        let erased_args = format!(
+                            "{{\"_erased\":\"{receipt_tag}\",\"reason\":\"{reason}\"}}"
+                        );
                         let toks = self.ingress.estimate_tokens(&erased_body);
+                        ts.args_hash = MerkleStore::hash_bytes(erased_args.as_bytes());
+                        ts.args_token_count = self.ingress.estimate_tokens(&erased_args);
+                        ts.canonical_args_json = erased_args;
                         ts.outcome = crate::types::Outcome::Full {
                             hash: MerkleStore::hash_bytes(erased_body.as_bytes()),
                             body: erased_body,
@@ -3692,6 +4583,21 @@ impl LatticeEngine {
         }
         let matched_set: HashSet<NodeId> = matched.iter().copied().collect();
         self.ward_tree.purge_nodes(&matched_set);
+        let redacted_decs =
+            self.decisions
+                .redact_matching_decisions(&q_lower, &matched_set, &receipt_tag, reason);
+        for did in redacted_decs {
+            if !retracted_arts.contains(&did) {
+                retracted_arts.push(did);
+            }
+        }
+        // Scrub any active folds referencing erased nodes or containing the erased substring.
+        self.active_folds.retain(|f| {
+            let refs_erased = f.folded_nodes.iter().any(|n| matched_set.contains(n));
+            let text_hit = !q_lower.is_empty()
+                && f.summary_line.to_ascii_lowercase().contains(&q_lower);
+            !refs_erased && !text_hit
+        });
         let _ = self.glossary.remove_matching(&q_lower);
 
         // Verify zero verbatim residue across MerkleStore, FTS5, and active DAG!

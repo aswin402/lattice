@@ -132,9 +132,57 @@ impl LazySweepScheduler {
         blendable_per_pos: Option<&[bool]>,
         enable_stale_clash_floor: bool,
     ) -> SweepDecision {
+        self.evaluate_v9(
+            ordered_nodes,
+            marked_dead,
+            killed_set,
+            pricing,
+            current_tokens,
+            effective_window,
+            usable_window,
+            rot_rent_delta,
+            enable_lazysweep,
+            enable_chunk_alignment,
+            blendable_per_pos,
+            enable_stale_clash_floor,
+            false,
+            0.45,
+            48,
+        )
+    }
+
+    /// v0.0.9 Deep-Cut Unified 4-Regime Ski-Rental Evaluator:
+    /// - Exact quartic barrier consistency `Phi(u) = 0.03*u^2 + 0.3125*u^4` matching `optimizer::eval_marginal`
+    /// - Nonlinear post-sweep residual rot `Phi(u_post) - Phi(u_live)` weighted by learned shadow price `lambda_t`
+    ///   (eliminates DeepSeek 10:1 tail micro-sweeps that left 20K–40K dead prefix unswept on `W14`!)
+    /// - Online observed stub token size (replaces static `48`-token assumption).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_v9(
+        &mut self,
+        ordered_nodes: &[&DagNode],
+        marked_dead: &HashSet<NodeId>,
+        killed_set: &HashSet<NodeId>,
+        pricing: &ProviderPricing,
+        current_tokens: usize,
+        effective_window: usize,
+        usable_window: usize,
+        rot_rent_delta: f64,
+        enable_lazysweep: bool,
+        enable_chunk_alignment: bool,
+        blendable_per_pos: Option<&[bool]>,
+        enable_stale_clash_floor: bool,
+        enable_deep_cut_v9: bool,
+        lambda_t: f64,
+        observed_stub_tokens: usize,
+    ) -> SweepDecision {
         self.turns_since_sweep += 1;
 
         // Calculate total currently reclaimable dead tokens, kept live tokens, and stale SSA-killed tokens.
+        let stub_est = if enable_deep_cut_v9 {
+            observed_stub_tokens.clamp(24, 96)
+        } else {
+            48
+        };
         let n = ordered_nodes.len();
         let mut reclaimable_per_pos: Vec<usize> = Vec::with_capacity(n);
         let mut live_per_pos: Vec<usize> = Vec::with_capacity(n);
@@ -143,6 +191,13 @@ impl LazySweepScheduler {
         let mut total_reclaimable = 0usize;
         let mut stale_killed_tokens = 0usize;
 
+        // Under v0.0.9 physical KV-block alignment, don't waste a prefix-busting sweep on a tiny
+        // already-crushed span whose savings cannot even free one physical KV block (unless SSA-killed!).
+        let min_non_stale_savings = if enable_deep_cut_v9 {
+            pricing.cache_block_tokens.max(128)
+        } else {
+            1
+        };
         for (idx, node) in ordered_nodes.iter().enumerate() {
             let tok = node.active_token_count();
             let is_blendable = pricing.supports_cache_blend
@@ -150,18 +205,30 @@ impl LazySweepScheduler {
                 && blendable_per_pos
                     .and_then(|flags| flags.get(idx).copied())
                     .unwrap_or(false);
+            let is_killed_node = killed_set.contains(&node.id);
             if marked_dead.contains(&node.id) && node.is_full_tool_span() {
-                // Reclaimable savings = current full tokens minus compact stub (~48 tokens).
-                let savings = tok.saturating_sub(48);
-                let stub_toks = 48.min(tok);
-                reclaimable_per_pos.push(savings);
-                live_per_pos.push(stub_toks);
-                // Newly emitted stub text must always be prefilled (never cached in prior chunks).
-                blended_live_per_pos.push(0);
-                unblended_live_per_pos.push(stub_toks);
-                total_reclaimable += savings;
-                if killed_set.contains(&node.id) {
-                    stale_killed_tokens += savings;
+                let raw_savings = tok.saturating_sub(stub_est);
+                if raw_savings >= min_non_stale_savings || (is_killed_node && raw_savings > 0) {
+                    let stub_toks = stub_est.min(tok);
+                    reclaimable_per_pos.push(raw_savings);
+                    live_per_pos.push(stub_toks);
+                    blended_live_per_pos.push(0);
+                    unblended_live_per_pos.push(stub_toks);
+                    total_reclaimable += raw_savings;
+                    if is_killed_node {
+                        stale_killed_tokens += raw_savings;
+                    }
+                } else {
+                    // Already-compact crushed span (< 1 KV block savings): leave in place to preserve prefix!
+                    reclaimable_per_pos.push(0);
+                    live_per_pos.push(tok);
+                    if is_blendable {
+                        blended_live_per_pos.push(tok);
+                        unblended_live_per_pos.push(0);
+                    } else {
+                        blended_live_per_pos.push(0);
+                        unblended_live_per_pos.push(tok);
+                    }
                 }
             } else {
                 reclaimable_per_pos.push(0);
@@ -251,39 +318,69 @@ impl LazySweepScheduler {
 
         // Case 4: Prefix-cached / CacheBlend API -> Exact per-turn rent r_t and O(t) optimal cut frontier i*.
         let c_cache = pricing.c_cache();
-        let excess_rot = if current_tokens > effective_window {
+        let l_eff_f = effective_window.max(2048) as f64;
+        let phi_quartic = |toks: usize| -> f64 {
+            let u = toks as f64 / l_eff_f;
+            0.03 * u * u + 0.3125 * u.powi(4)
+        };
+        let live_after_full = current_tokens.saturating_sub(total_reclaimable);
+        let excess_rot = if enable_deep_cut_v9 {
+            // Smooth quartic attention-dilution rent across ALL utilizations (exact antiderivative of Phi'(u)!).
+            (phi_quartic(current_tokens) - phi_quartic(live_after_full)).max(0.0)
+        } else if current_tokens > effective_window {
             rot_rent_delta.max(0.0)
         } else {
             0.0
         };
         let stale_clash_ratio =
             (stale_killed_tokens as f64 / current_tokens.max(1) as f64).clamp(0.0, 1.0);
-        let u_eff = (current_tokens as f64 / effective_window.max(2048) as f64).clamp(0.0, 4.0);
-        let rot_economic_weight = pricing.c_prefill() * (effective_window.max(2048) as f64) * 0.24;
+        let u_eff = (current_tokens as f64 / l_eff_f).clamp(0.0, 4.0);
+        let rot_economic_weight = if enable_deep_cut_v9 {
+            // Coupled directly to Layer 7's learned shadow price lambda_t (balances KV hits vs rot).
+            pricing.c_prefill() * l_eff_f * (0.24 + 0.42 * lambda_t.clamp(0.04, 4.0))
+        } else {
+            pricing.c_prefill() * l_eff_f * 0.24
+        };
         let blend_r = if pricing.supports_cache_blend && enable_chunk_alignment {
             pricing.blend_recompute_ratio.clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let clash_util = if enable_stale_clash_floor {
+        let clash_util = if enable_deep_cut_v9 {
+            // Quadratic Context-Clash severity: when stale overwritten files exceed >20% of a lean prompt,
+            // prompt-poisoning severity scales superlinearly in `stale_clash_ratio` (sweeps cleanly without
+            // over-sweeping low-stale high-KVHit workflows!).
+            (u_eff * u_eff)
+                .max(1.0 - blend_r)
+                .max((2.5 * stale_clash_ratio).min(1.25))
+        } else if enable_stale_clash_floor {
             (u_eff * u_eff).max(1.0 - blend_r)
         } else {
             u_eff * u_eff
         };
+        let clash_mult = if enable_deep_cut_v9 { 0.85 } else { 0.50 };
         let clash_rent = pricing.c_prefill()
             * (stale_killed_tokens as f64)
             * stale_clash_ratio
             * clash_util
-            * 0.50;
+            * clash_mult;
         let r_t = c_cache * (total_reclaimable as f64) + rot_economic_weight * excess_rot + clash_rent;
         self.accumulated_rent += r_t;
 
-        // O(t) prefix/suffix sum scan including exact physical chunk-boundary backward bleed:
+        // O(t) prefix/suffix sum scan including exact physical chunk-boundary backward bleed AND
+        // exact unswept prefix stale-killed tokens (`prefix_stale[i]`):
         //   P_buy(i) = (c_write - c_cache) * (r * suffix_blended_live(i) + suffix_unblended_live(i) + (T_prefix(i) mod C))
         let mut prefix_dead = vec![0usize; n + 1];
+        let mut prefix_stale = vec![0usize; n + 1];
         let mut prefix_live = vec![0usize; n + 1];
         for i in 0..n {
             prefix_dead[i + 1] = prefix_dead[i] + reclaimable_per_pos[i];
+            let stale_i = if reclaimable_per_pos[i] > 0 && killed_set.contains(&ordered_nodes[i].id) {
+                reclaimable_per_pos[i]
+            } else {
+                0
+            };
+            prefix_stale[i + 1] = prefix_stale[i] + stale_i;
             prefix_live[i + 1] = prefix_live[i] + live_per_pos[i];
         }
         let mut suffix_blended = vec![0usize; n + 1];
@@ -324,6 +421,14 @@ impl LazySweepScheduler {
             if i == 0 && matches!(ordered_nodes[0].kind, crate::types::NodeKind::System(_)) {
                 continue;
             }
+            // v0.0.9 Context-Clash Dominance: when SSA-killed stale snapshots exist, skip tail cuts
+            // that leave >50% of stale clash behind in `[0..i)` (avoids zero-buy tail micro-sweeps!).
+            if enable_deep_cut_v9
+                && stale_killed_tokens > 0
+                && prefix_stale[i] * 2 > stale_killed_tokens
+            {
+                continue;
+            }
             // Backward intra-chunk bleed: mutating at T_prefix(i) invalidates the unaligned leading
             // slice of chunk floor(T_prefix(i) / C) containing T_prefix(i).
             let bleed_i = if chunk_granularity > 1 {
@@ -336,17 +441,44 @@ impl LazySweepScheduler {
                 + (bleed_i as f64);
             let buy_i = write_minus_cache * effective_recompute_toks;
             // Exact post-sweep residual rent: cache rent on unswept prefix_dead[i], PLUS residual
-            // attention-rot rent ONLY if cutting at `i` still leaves post_sweep_tokens > effective_window!
+            // attention-rot rent! Under v0.0.9 deep-cut mode, use the exact quartic post-sweep
+            // barrier `Phi(post_sweep_toks) - Phi(live_after_full)` so tail micro-sweeps that leave
+            // 20K–40K dead prefix unswept incur their true quartic dilution penalty!
             let post_sweep_toks = current_tokens.saturating_sub(reclaimed_from_i);
-            let residual_rot_frac = if current_tokens > effective_window && post_sweep_toks > effective_window {
-                ((post_sweep_toks - effective_window) as f64
-                    / (current_tokens - effective_window).max(1) as f64)
-                    .clamp(0.0, 1.0)
+            let residual_turn_rent = if enable_deep_cut_v9 {
+                let res_phi = (phi_quartic(post_sweep_toks) - phi_quartic(live_after_full)).max(0.0);
+                // Penalize shallow micro-sweeps that still leave prompt above L_eff despite reclaimable prefix!
+                let super_eff_pen = if post_sweep_toks > effective_window {
+                    let over = (post_sweep_toks - effective_window) as f64 / l_eff_f;
+                    rot_economic_weight * over * over
+                } else {
+                    0.0
+                };
+                // Exact post-sweep residual Context-Clash rent for leaving SSA-killed stale snapshots
+                // unswept in `[0..i)`: forces a single clean cut over stale edits instead of two wasteful sweeps!
+                let post_stale_ratio =
+                    (prefix_stale[i] as f64 / post_sweep_toks.max(1) as f64).clamp(0.0, 1.0);
+                let res_clash = pricing.c_prefill()
+                    * (prefix_stale[i] as f64)
+                    * post_stale_ratio
+                    * clash_util
+                    * clash_mult;
+                c_cache * (prefix_dead[i] as f64)
+                    + rot_economic_weight * res_phi
+                    + super_eff_pen
+                    + res_clash
             } else {
-                0.0
+                let residual_rot_frac =
+                    if current_tokens > effective_window && post_sweep_toks > effective_window {
+                        ((post_sweep_toks - effective_window) as f64
+                            / (current_tokens - effective_window).max(1) as f64)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                c_cache * (prefix_dead[i] as f64)
+                    + rot_economic_weight * excess_rot * residual_rot_frac
             };
-            let residual_turn_rent = c_cache * (prefix_dead[i] as f64)
-                + rot_economic_weight * excess_rot * residual_rot_frac;
             let residual_rent_i = h_hat * residual_turn_rent;
             let obj = buy_i + residual_rent_i;
             if obj < best_obj {

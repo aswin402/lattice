@@ -344,13 +344,5 @@ impl SubagentCoordinator {
 }
 
 fn is_mutating_or_control_tool(tool: &str) -> bool {
-    let lower = tool.to_ascii_lowercase();
-    lower.contains("write")
-        || lower.contains("edit")
-        || lower.contains("delete")
-        || lower.contains("stop_agent")
-        || lower.contains("kill_agent")
-        || lower.contains("list_agents")
-        || lower.contains("exec")
-        || lower.contains("shell")
+    !crate::types::ToolCapabilities::classify(tool, &[]).is_readonly_safe()
 }

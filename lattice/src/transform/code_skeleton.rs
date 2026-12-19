@@ -12,6 +12,9 @@
 //! cold bodies into Merkle-backed anchors. Strictly fail-open: verifies language-specific syntax
 //! balance before accepting any transform.
 
+use crate::transform::lexer::{
+    detect_lexical_grammar, extract_symbol_spans, lex_source, LexTokenKind, LexicalGrammar,
+};
 use crate::transform::{is_diagnostic_text, ContentKind, CrushContext, CrushResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,98 +25,16 @@ pub enum CodeFamily {
 }
 
 pub fn looks_like_source_code(text: &str) -> bool {
-    let mut score = 0usize;
-    for line in text.lines().take(80) {
-        let t = line.trim();
-        if t.starts_with("pub fn ")
-            || t.starts_with("pub(crate) fn ")
-            || t.starts_with("pub async fn ")
-            || t.starts_with("fn ")
-            || t.starts_with("async fn ")
-            || t.starts_with("pub struct ")
-            || t.starts_with("struct ")
-            || t.starts_with("impl ")
-            || t.starts_with("use ")
-            || t.starts_with("import ")
-            || t.starts_with("from ")
-            || t.starts_with("export ")
-            || t.starts_with("function ")
-            || t.starts_with("async function ")
-            || t.starts_with("def ")
-            || t.starts_with("async def ")
-            || t.starts_with("class ")
-            || t.starts_with("module ")
-            || t.starts_with("func ")
-            || t.starts_with("package ")
-            || t.starts_with("require ")
-            || t.starts_with("require_relative ")
-            || t.starts_with("@dataclass")
-            || t.starts_with("@router.")
-            || t.starts_with("@app.")
-        {
-            score += 1;
-        }
-    }
-    score >= 3
+    detect_lexical_grammar(text) != LexicalGrammar::Unknown
 }
 
-/// Deterministically classifies the source language grammar family without hardcoded file extensions.
+/// Deterministically classifies the source language grammar family purely from lexical token
+/// topology (`LexicalGrammar`, zero hardcoded `@router.`/`@app.` framework prefixes!).
 pub fn detect_code_family(raw: &str) -> CodeFamily {
-    let mut py_signals = 0usize;
-    let mut rb_signals = 0usize;
-    let mut brace_signals = 0usize;
-
-    for line in raw.lines().take(120) {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if t.starts_with("async def ")
-            || (t.starts_with("def ") && t.ends_with(':'))
-            || (t.starts_with("class ") && t.ends_with(':'))
-            || (t.starts_with("from ") && t.contains(" import "))
-            || t.starts_with("elif ")
-            || t.starts_with("if __name__")
-            || t.starts_with("@dataclass")
-            || t.starts_with("@router.")
-            || t.starts_with("@app.")
-        {
-            py_signals += 2;
-        } else if t.starts_with("def ") && !t.contains('{') && !t.ends_with(':') {
-            // Could be multi-line Python def OR Ruby def; inspect further.
-            if t.contains('(') && !t.contains(')') {
-                py_signals += 1;
-            } else {
-                rb_signals += 2;
-            }
-        } else if t == "end"
-            || t.starts_with("module ")
-            || t.starts_with("require_relative ")
-            || t.starts_with("attr_reader ")
-            || t.starts_with("attr_accessor ")
-            || (t.starts_with("class ") && !t.contains('{') && !t.ends_with(':'))
-        {
-            rb_signals += 2;
-        } else if t.starts_with("pub fn ")
-            || t.starts_with("fn ")
-            || t.starts_with("async fn ")
-            || t.starts_with("func ")
-            || t.starts_with("function ")
-            || t.starts_with("export ")
-            || t.starts_with("impl ")
-            || t.starts_with("struct ")
-            || t.ends_with('{')
-        {
-            brace_signals += 1;
-        }
-    }
-
-    if py_signals >= 2 && py_signals >= rb_signals && py_signals >= brace_signals {
-        CodeFamily::PythonIndent
-    } else if rb_signals >= 3 && rb_signals > py_signals && rb_signals > brace_signals {
-        CodeFamily::RubyEnd
-    } else {
-        CodeFamily::Brace
+    match detect_lexical_grammar(raw) {
+        LexicalGrammar::PythonIndent => CodeFamily::PythonIndent,
+        LexicalGrammar::RubyEnd => CodeFamily::RubyEnd,
+        LexicalGrammar::Brace | LexicalGrammar::Unknown => CodeFamily::Brace,
     }
 }
 
@@ -129,11 +50,11 @@ pub fn skeletonize_code(raw: &str, ctx: &CrushContext<'_>) -> Option<CrushResult
     match detect_code_family(raw) {
         CodeFamily::PythonIndent => skeletonize_python(&lines, ctx),
         CodeFamily::RubyEnd => skeletonize_ruby(&lines, ctx),
-        CodeFamily::Brace => skeletonize_brace(&lines, ctx),
+        CodeFamily::Brace => skeletonize_brace(raw, &lines, ctx),
     }
 }
 
-fn skeletonize_brace(lines: &[&str], ctx: &CrushContext<'_>) -> Option<CrushResult> {
+fn skeletonize_brace(raw: &str, lines: &[&str], ctx: &CrushContext<'_>) -> Option<CrushResult> {
     let n = lines.len();
     let mut out: Vec<String> = Vec::with_capacity(n / 2 + 8);
     out.push(format!(
@@ -141,81 +62,75 @@ fn skeletonize_brace(lines: &[&str], ctx: &CrushContext<'_>) -> Option<CrushResu
         ctx.hash
     ));
 
-    // Compute intra-file symbol specificity (IDF gate): ignore ubiquitous parameter/context
-    // types (e.g. `AuditContext`, `Session`, `Result`) that appear in >1/3 of functions!
+    // Extract exact non-overlapping function/method/arrow_fn spans via our single-pass Lexical FSM!
+    // Immune to Rust lifetimes `'a`, raw strings `r#"..."#`, nested `/* */` comments, Go receivers,
+    // TS arrows, and C++/Java/C# return-type-first methods!
     let mut fn_spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut scan = 0usize;
-    while scan < n {
-        if is_brace_function_header(lines[scan].trim()) {
-            if let Some(open_line) = find_header_open_brace_line(lines, scan) {
-                let single_line_closed = open_line == scan && lines[scan].trim_end().ends_with('}');
-                if !single_line_closed {
-                    if let Some(end_idx) = find_matching_brace_line(lines, open_line) {
-                        if end_idx.saturating_sub(open_line) >= 4 {
-                            fn_spans.push((scan, open_line, end_idx));
-                            scan = end_idx + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
+    let mut last_end: Option<usize> = None;
+    for sp in extract_symbol_spans(raw) {
+        if !matches!(
+            sp.kind.as_str(),
+            "fn" | "func" | "function" | "arrow_fn" | "method"
+        ) {
+            continue;
         }
-        scan += 1;
+        let s = sp.start_line.saturating_sub(1);
+        let open_line = sp.sig_end_line.saturating_sub(1);
+        let end_idx = sp.end_line.saturating_sub(1);
+        if end_idx >= n || open_line >= n || end_idx.saturating_sub(open_line) < 4 {
+            continue;
+        }
+        if last_end.is_some_and(|le| s <= le) {
+            continue;
+        }
+        fn_spans.push((s, open_line, end_idx));
+        last_end = Some(end_idx);
     }
+
     let distinctive_syms = filter_distinctive_symbols(
         lines,
         &fn_spans.iter().map(|&(s, _, e)| (s, e)).collect::<Vec<_>>(),
         ctx.active_symbols,
     );
 
+    let mut span_map: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::with_capacity(fn_spans.len());
+    for &(s, open_line, end_idx) in &fn_spans {
+        span_map.insert(s, (open_line, end_idx));
+    }
+
     let mut i = 0usize;
     let mut kept_bodies = 0usize;
     let mut folded_bodies = 0usize;
 
     while i < n {
-        let line = lines[i];
-        let trimmed = line.trim();
+        if let Some(&(open_line, end_idx)) = span_map.get(&i) {
+            let block_text = lines[i..=end_idx].join("\n");
+            let touches_active = block_references_active(&block_text, &distinctive_syms, ctx);
+            let has_error = is_diagnostic_text(&block_text);
 
-        // Detect single-line or multi-line brace-delimited function/method header.
-        if is_brace_function_header(trimmed) {
-            if let Some(open_line) = find_header_open_brace_line(lines, i) {
-                let single_line_closed = open_line == i && line.trim_end().ends_with('}');
-                if !single_line_closed {
-                    if let Some(end_idx) = find_matching_brace_line(lines, open_line) {
-                        let body_len = end_idx.saturating_sub(open_line);
-                        if body_len >= 4 {
-                            let block_text = lines[i..=end_idx].join("\n");
-                            let touches_active =
-                                block_references_active(&block_text, &distinctive_syms, ctx);
-                            let has_error = is_diagnostic_text(&block_text);
-
-                            if touches_active || has_error {
-                                for &bl in &lines[i..=end_idx] {
-                                    out.push(bl.to_string());
-                                }
-                                kept_bodies += 1;
-                            } else {
-                                // Emit full multi-line signature verbatim up to the opening `{` line.
-                                for &sl in &lines[i..open_line] {
-                                    out.push(sl.to_string());
-                                }
-                                let sig_prefix = lines[open_line].trim_end();
-                                out.push(format!(
-                                    "{sig_prefix} /* ... L{}..L{} */ }}",
-                                    open_line + 1,
-                                    end_idx + 1,
-                                ));
-                                folded_bodies += 1;
-                            }
-                            i = end_idx + 1;
-                            continue;
-                        }
-                    }
+            if touches_active || has_error {
+                for &bl in &lines[i..=end_idx] {
+                    out.push(bl.to_string());
                 }
+                kept_bodies += 1;
+            } else {
+                for &sl in &lines[i..open_line] {
+                    out.push(sl.to_string());
+                }
+                let sig_prefix = lines[open_line].trim_end();
+                out.push(format!(
+                    "{sig_prefix} /* ... L{}..L{} */ }}",
+                    open_line + 1,
+                    end_idx + 1,
+                ));
+                folded_bodies += 1;
             }
+            i = end_idx + 1;
+            continue;
         }
 
-        out.push(line.to_string());
+        out.push(lines[i].to_string());
         i += 1;
     }
 
@@ -745,76 +660,6 @@ pub fn verify_ruby_balance(code: &str) -> bool {
     depth == 0 && verify_delimiter_balance(code)
 }
 
-fn is_brace_function_header(trimmed: &str) -> bool {
-    trimmed.starts_with("pub fn ")
-        || trimmed.starts_with("pub(crate) fn ")
-        || trimmed.starts_with("pub(super) fn ")
-        || trimmed.starts_with("pub async fn ")
-        || trimmed.starts_with("async fn ")
-        || trimmed.starts_with("fn ")
-        || trimmed.starts_with("func ")
-        || trimmed.starts_with("function ")
-        || trimmed.starts_with("export function ")
-        || trimmed.starts_with("export async function ")
-        || trimmed.starts_with("async function ")
-        || trimmed.starts_with("public async ")
-        || trimmed.starts_with("private async ")
-        || trimmed.starts_with("protected async ")
-}
-
-fn find_header_open_brace_line(lines: &[&str], start: usize) -> Option<usize> {
-    let limit = (start + 10).min(lines.len());
-    for (idx, &line) in lines.iter().enumerate().take(limit).skip(start) {
-        if line.contains('{') {
-            return Some(idx);
-        }
-        if line.trim_end().ends_with(';') {
-            return None; // trait/extern declaration without body
-        }
-    }
-    None
-}
-
-fn find_matching_brace_line(lines: &[&str], start: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut saw_open = false;
-    for (idx, &line) in lines.iter().enumerate().skip(start) {
-        let mut in_str: Option<char> = None;
-        let mut escaped = false;
-        let bytes: Vec<char> = line.chars().collect();
-        let mut c_idx = 0usize;
-        while c_idx < bytes.len() {
-            let ch = bytes[c_idx];
-            if let Some(q) = in_str {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    in_str = None;
-                }
-            } else {
-                if ch == '/' && c_idx + 1 < bytes.len() && bytes[c_idx + 1] == '/' {
-                    break;
-                }
-                if ch == '"' || ch == '\'' {
-                    in_str = Some(ch);
-                } else if ch == '{' {
-                    depth += 1;
-                    saw_open = true;
-                } else if ch == '}' {
-                    depth -= 1;
-                    if saw_open && depth == 0 {
-                        return Some(idx);
-                    }
-                }
-            }
-            c_idx += 1;
-        }
-    }
-    None
-}
-
 /// Information-theoretic intra-file symbol specificity filter:
 /// Drops ubiquitous file-wide parameter/context types (appearing in >1/3 of functions when
 /// a file has >= 5 functions) so 1-hop closure never degenerates into keeping 100% of a file.
@@ -875,85 +720,43 @@ fn block_references_active(
     false
 }
 
-/// Fail-open syntax balance checker ignoring strings and comments.
+/// Fail-open syntax balance checker powered by our single-pass Lexical FSM (`transform/lexer.rs`).
+/// Immune to Rust lifetimes `'a`, raw strings `r#"..."#`, `#![allow(...)]` attributes, nested
+/// `/* /* */ */` comments, triple-quoted Python docstrings, and JS template `${...}` literals!
 pub fn verify_delimiter_balance(code: &str) -> bool {
+    let hash_is_comment = matches!(
+        detect_code_family(code),
+        CodeFamily::PythonIndent | CodeFamily::RubyEnd
+    );
+    let toks = lex_source(code, hash_is_comment);
     let mut brace = 0i32;
     let mut paren = 0i32;
     let mut bracket = 0i32;
-    let mut in_block_comment = false;
-
-    for line in code.lines() {
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0usize;
-        let mut in_str: Option<char> = None;
-        let mut escaped = false;
-
-        while i < chars.len() {
-            let ch = chars[i];
-            if in_block_comment {
-                if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
-                    in_block_comment = false;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(q) = in_str {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    in_str = None;
-                }
-                i += 1;
-                continue;
-            }
-            if ch == '/' && i + 1 < chars.len() {
-                if chars[i + 1] == '/' {
-                    break;
-                }
-                if chars[i + 1] == '*' {
-                    in_block_comment = true;
-                    i += 2;
-                    continue;
+    for t in &toks {
+        match t.kind {
+            LexTokenKind::LBrace => brace += 1,
+            LexTokenKind::RBrace => {
+                brace -= 1;
+                if brace < 0 {
+                    return false;
                 }
             }
-            if ch == '#' && chars.first().copied() != Some('/') {
-                // Skip `#` line comments in Ruby/Python/shell contexts (ignore Rust `#[attr]`).
-                let next_is_bracket = i + 1 < chars.len() && chars[i + 1] == '[';
-                if !next_is_bracket {
-                    break;
+            LexTokenKind::LParen => paren += 1,
+            LexTokenKind::RParen => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
                 }
             }
-            match ch {
-                '"' => in_str = Some('"'),
-                '{' => brace += 1,
-                '}' => {
-                    brace -= 1;
-                    if brace < 0 {
-                        return false;
-                    }
+            LexTokenKind::LBracket => bracket += 1,
+            LexTokenKind::RBracket => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
                 }
-                '(' => paren += 1,
-                ')' => {
-                    paren -= 1;
-                    if paren < 0 {
-                        return false;
-                    }
-                }
-                '[' => bracket += 1,
-                ']' => {
-                    bracket -= 1;
-                    if bracket < 0 {
-                        return false;
-                    }
-                }
-                _ => {}
             }
-            i += 1;
+            _ => {}
         }
     }
-    brace == 0 && paren == 0 && bracket == 0 && !in_block_comment
+    brace == 0 && paren == 0 && bracket == 0
 }

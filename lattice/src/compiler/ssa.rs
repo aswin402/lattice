@@ -109,6 +109,15 @@ impl SsaTracker {
         &self.resolved_lessons
     }
 
+    /// Clears stale non-test `ErrorSignal` pins (`"global:*"`) on a verified phase shift or
+    /// `/model` switch so historical rot-loop errors do not stay permanently pinned forever!
+    pub fn clear_non_test_error_signals(&mut self) -> usize {
+        let before = self.unresolved_test_failures.len();
+        self.unresolved_test_failures
+            .retain(|k, _| !k.starts_with("global:"));
+        before.saturating_sub(self.unresolved_test_failures.len())
+    }
+
     pub fn is_killed(&self, id: NodeId) -> bool {
         self.killed_set.contains(&id)
     }

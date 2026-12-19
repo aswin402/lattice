@@ -4,14 +4,15 @@ use crate::compiler::{
     BitemporalIndex, GlossaryGraph, GlossaryLink, LineSpan, PageFaultKind, PdgEdgeKind,
     ProgramDependenceGraph, RelationKind, SsaTracker, TruthMaintenanceGraph, ValidityPolicy,
 };
-use crate::control::{OnlineController, TurnTelemetry};
+use crate::control::{LoopGuardEngine, LoopGuardReport, OnlineController, TurnTelemetry};
 use crate::error::Result;
 use crate::features::{
     export_okf_bundle, hmac_sha256_hex, parse_okf_bundle, validate_okf_bundle, ActorKind,
     ActorStamp, ArtifactTrailEntry, AttestationReceipt, AttestationVerdict, BranchMergeReport,
     BudgetForecastReport, ContextStateSnapshot, ContextTreeEntry, ContextTreeReport,
-    ContractLattice, DecisionLedger, DecisionRecord, DualTimescaleProfile, ErasureReceipt, FocusedCompactionReport,
-    HandoffPacket, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, NodeAttributionEntry,
+    ContractLattice, DecisionLedger, DecisionRecord, DualTimescaleProfile, ErasureReceipt,
+    FocusedCompactionReport, HandoffPacket, HarnessToolCall, HarnessToolOutput,
+    LoopAndBackstopsReport, MarkovResetReport, MaterializedPrompt, NodeAttributionEntry,
     OkfIngestReport, OkfTrustTier, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
     PrefixCacheAligner, PrefixStabilityMonitor, ProtocolAdapter, ScopedContract,
     SubagentCoordinator, SymbolBodyReport, SymbolEntry, SymbolListingReport,
@@ -23,16 +24,18 @@ use crate::graph::{
     detect_leiden_communities, find_leiden_fold_candidates, fold_expansion_error,
     ClosedBlockWardTree, HeterogeneousContextGraph, SymbolExtractor, UniversalSymbolExtractor,
 };
-use crate::info::{intrinsic_density, CorpusBm25, PhaseShiftDetector};
+use crate::info::{
+    intrinsic_density, CorpusBm25, EngramBoilerplateTable, EngramPhraseIndex, PhaseShiftDetector,
+};
 use crate::ingress::IngressGate;
 use crate::invariants::InvariantGuard;
-use crate::optimizer::{solve_goldilocks_context_v9, OptimizationResult};
+use crate::optimizer::{solve_goldilocks_context_v10, OptimizationResult};
 use crate::rewrite::{RewriteAudit, RewriteEngine};
 use crate::store::{CatalogEntry, DagLedger, FtsIndex, MerkleStore};
 use crate::types::{
     canonical_json_string, AblationConfig, ApiUsageReport, ArtifactHash, DagNode, FoldNode,
-    ModelSpec, NodeId, NodeKind, ResourceKey, SsaVersion, StabilityZone, ToolEffect,
-    ToolSpan, TurnEvent,
+    MediaAttachment, ModelSpec, NodeId, NodeKind, ResourceKey, SsaVersion, StabilityZone,
+    ToolEffect, ToolSpan, TurnEvent,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -161,6 +164,21 @@ pub struct LatticeEngine {
     last_jsd: f64,
     /// v0.0.9: Online EMA of real rendered stub token count (replaces static `48` assumption in LazySweep).
     observed_stub_tokens_ema: f64,
+    /// v0.0.10 (DeepSeek Engram): O(1) multi-head prime-modulo N-gram phrase memory + boilerplate offloader.
+    engram_index: EngramPhraseIndex,
+    engram_boilerplate: EngramBoilerplateTable,
+    /// v0.0.10 (Zhipu SAO): Skip-Observation parallel BOCPD strictly over user/assistant actions.
+    action_phase_detector: PhaseShiftDetector,
+    /// v0.0.10 (qwen-code / MiniMax-M1 / GLM-5.4): 3-tier cycle, collapse & marathon-thinking guard.
+    loop_guard: LoopGuardEngine,
+    last_loop_report: LoopGuardReport,
+    /// v0.0.10 (Cache-Safe Multimodal Tiering): Latest active visual frame rendered cleanly in Zone 3.
+    active_media_frame: Option<(MediaAttachment, String)>,
+    /// v0.0.10: Count of Markovian Horizon Resets & turn index of most recent sweep (for CompactionRL blame).
+    markov_resets: u64,
+    last_sweep_turn: u64,
+    last_turn_was_user: bool,
+    last_closed_blocks_count: usize,
 }
 
 impl LatticeEngine {
@@ -351,6 +369,16 @@ impl LatticeEngine {
             last_phase_boundary_turn: 0,
             last_jsd: 0.0,
             observed_stub_tokens_ema: 48.0,
+            engram_index: EngramPhraseIndex::new(),
+            engram_boilerplate: EngramBoilerplateTable::new(),
+            action_phase_detector: PhaseShiftDetector::default(),
+            loop_guard: LoopGuardEngine::new(),
+            last_loop_report: LoopGuardReport::default(),
+            active_media_frame: None,
+            markov_resets: 0,
+            last_sweep_turn: 0,
+            last_turn_was_user: false,
+            last_closed_blocks_count: 0,
         })
     }
 
@@ -586,8 +614,19 @@ impl LatticeEngine {
                     &clean,
                     self.ablation.enable_bocpd_dtaci_adagres,
                 );
+                // v0.0.10 (Zhipu SAO Skip-Observation BOCPD): Observe strictly user/assistant action stream
+                // cleanly isolated from noisy stdout/DOM tool dumps!
+                let (_, action_shifted) = if self.ablation.enable_utility_credit_and_loop_guards {
+                    self.action_phase_detector.observe_with_bocpd(turn_idx, &clean, true)
+                } else {
+                    (0.0, false)
+                };
                 self.last_jsd = jsd_val;
-                phase_shift = shifted;
+                self.last_turn_was_user = true;
+                phase_shift = shifted || action_shifted;
+                if self.ablation.enable_markov_twoscale_and_host_backstops {
+                    self.invariants.register_pending_ask(node_id, &clean);
+                }
                 if phase_shift {
                     self.last_phase_boundary_turn = turn_idx;
                     self.controller.on_jsd_phase_shift();
@@ -696,6 +735,40 @@ impl LatticeEngine {
                 let resources: BTreeSet<ResourceKey> =
                     ex.file_paths.into_iter().map(ResourceKey::file).collect();
                 let density = intrinsic_density(clean.as_bytes());
+                // v0.0.10 Tier-2/3 Loop Guard: Losslessly offload degenerate repeating marathon-thinking
+                // streams (GLM-5.4 / MiniMax-M1 LZ77 collapse) into MerkleStore BEFORE entering Zone 1!
+                let reasoning = if self.ablation.enable_utility_credit_and_loop_guards {
+                    match reasoning {
+                        Some(mut rb)
+                            if rb.content.len() >= 600
+                                && crate::control::LoopGuardEngine::detect_stream_repetition_collapse(
+                                    &rb.content,
+                                ) =>
+                        {
+                            let r_hash = self.merkle.put(&rb.content)?;
+                            let orig_toks = rb.token_count.max(rb.content.len() / 4);
+                            let stub_r = format!(
+                                "[LATTICE_DEGEN_THINKING_OFFLOADED ref=artifact://{} orig_toks={}]",
+                                r_hash.short(),
+                                orig_toks
+                            );
+                            rb.token_count = self.ingress.estimate_tokens(&stub_r);
+                            rb.content = stub_r;
+                            self.loop_guard.total_marathon_throttles += 1;
+                            self.last_loop_report.stream_collapse_detected = true;
+                            self.last_loop_report.marathon_thinking_detected = true;
+                            self.last_loop_report.recommended_reasoning_effort =
+                                crate::types::ReasoningEffort::Low;
+                            self.last_loop_report.advisory_message = Some(
+                                "Degenerate marathon thinking offloaded losslessly: throttle reasoning_effort=low and take direct action.".to_string(),
+                            );
+                            Some(rb)
+                        }
+                        other => other,
+                    }
+                } else {
+                    reasoning
+                };
                 let r_toks = reasoning.as_ref().map_or(0, |r| r.token_count);
                 let toks = self.ingress.estimate_tokens(&clean) + r_toks;
                 let causal_parents: Vec<NodeId> = self.ledger.head().into_iter().collect();
@@ -1255,7 +1328,35 @@ impl LatticeEngine {
                 }) {
                     active_symbols.extend(last_write.extracted_symbols.iter().cloned());
                 }
-                let detected_kind = crate::transform::classify_content(&tool_name, &sanitized_out);
+                let sanitized_for_ingress = sanitized_out.clone();
+                if self.ablation.enable_utility_credit_and_loop_guards {
+                    let lg = self.loop_guard.observe_tool_step(
+                        &tool_name,
+                        &canonical_args_json,
+                        is_error,
+                        reasoning.as_ref().map(|r| r.content.as_str()),
+                    );
+                    if lg.tool_cycle_detected || lg.stream_collapse_detected {
+                        rot_loop = true;
+                    }
+                    self.last_loop_report = lg;
+                    if effects.iter().any(|e| matches!(e, ToolEffect::TestPass { .. })) {
+                        let dec_ids: Vec<String> = self
+                            .decisions
+                            .active_decisions()
+                            .iter()
+                            .take(4)
+                            .map(|d| d.id.clone())
+                            .collect();
+                        for did in dec_ids {
+                            self.decisions.record_retrieval_outcome(&did, true);
+                        }
+                        let _ = self.decisions.prune_low_utility_wilson(0.45);
+                    }
+                }
+                self.last_turn_was_user = false;
+                let detected_kind =
+                    crate::transform::classify_content(&tool_name, &sanitized_for_ingress);
                 // Schema-Key-Intersection TOIN (v0.0.9): extract exact field names from structured
                 // JSON/Tabular payloads so forward-reference tracking never uses hardcoded field lists!
                 if self.ablation.enable_tool_telemetry
@@ -1446,7 +1547,7 @@ impl LatticeEngine {
                                 &tool_name,
                                 primary_res_label,
                                 ssa_rep.assigned_version,
-                                &sanitized_out,
+                                &sanitized_for_ingress,
                                 sym_vec,
                                 current_tokens + args_token_count,
                                 self.model.effective_window,
@@ -1468,7 +1569,7 @@ impl LatticeEngine {
                             &tool_name,
                             primary_res_label,
                             ssa_rep.assigned_version,
-                            &sanitized_out,
+                            &sanitized_for_ingress,
                             sym_vec,
                             current_tokens + args_token_count,
                             self.model.effective_window,
@@ -1484,6 +1585,63 @@ impl LatticeEngine {
                             toin_fidelity,
                         )
                     };
+
+                // v0.0.10 DeepSeek Engram Zipfian Static Boilerplate Offloading:
+                // Runs strictly AFTER structured crushers (`JsonCrusher`/`DiffCrusher`/`LogCrusher`)
+                // on uncrushed `Outcome::Full` non-direct-read tool envelopes (zero interference with
+                // LogCrusher & zero latency overhead on already-crushed logs/diffs!).
+                let outcome = if self.ablation.enable_engram_phrase_memory
+                    && !is_direct_resource_read
+                    && trust_rec.tier != TrustTier::Quarantined
+                    && live_alias_target.is_none()
+                {
+                    match outcome {
+                        crate::types::Outcome::Full {
+                            hash,
+                            body,
+                            ssa_version,
+                            token_count,
+                            raw_bytes: orig_raw_bytes,
+                        } => {
+                            let live_ids: HashSet<NodeId> = self
+                                .ledger
+                                .active_nodes()
+                                .into_iter()
+                                .filter(|n| n.is_full_tool_span())
+                                .map(|n| n.id)
+                                .collect();
+                            if let Some((rewritten, _saved)) = self
+                                .engram_boilerplate
+                                .offload_repeating_boilerplate(
+                                    node_id,
+                                    &body,
+                                    &live_ids,
+                                    &self.latest_user_query_terms,
+                                )
+                            {
+                                let new_toks = self.ingress.estimate_tokens(&rewritten);
+                                crate::types::Outcome::Full {
+                                    hash,
+                                    body: rewritten,
+                                    ssa_version,
+                                    token_count: new_toks,
+                                    raw_bytes: orig_raw_bytes,
+                                }
+                            } else {
+                                crate::types::Outcome::Full {
+                                    hash,
+                                    body,
+                                    ssa_version,
+                                    token_count,
+                                    raw_bytes: orig_raw_bytes,
+                                }
+                            }
+                        }
+                        other => other,
+                    }
+                } else {
+                    outcome
+                };
 
                 if let crate::types::Outcome::Crushed {
                     content_kind,
@@ -1609,6 +1767,82 @@ impl LatticeEngine {
                 )?;
             }
 
+            TurnEvent::MediaFrame {
+                description,
+                media_type,
+                width,
+                height,
+                raw_payload,
+            } => {
+                // v0.0.10 Cache-Safe Multimodal Frame Tiering (fixes Open-AutoGLM 100% per-turn KV bust!):
+                // Raw Base64 frame is deduplicated once in `MerkleStore`; Zone-1 receives only a compact
+                // lossless `[LATTICE_MEDIA_STUB]` text turn while the active visual frame renders in Zone 3!
+                self.user_turn_epoch += 1;
+                self.last_turn_was_user = true;
+                let frame_hash = self.merkle.put(&raw_payload)?;
+                let est_media_toks = self.ingress.estimate_tokens(&raw_payload);
+                let att = MediaAttachment {
+                    hash: frame_hash.clone(),
+                    media_type: media_type.clone(),
+                    width,
+                    height,
+                    est_tokens: est_media_toks,
+                };
+                let stub_text = if self.ablation.enable_frontier_adapters_and_thinking {
+                    self.active_media_frame = Some((att, description.clone()));
+                    format!(
+                        "[LATTICE_MEDIA_STUB type={media_type} dims={width}x{height} ref=artifact://{}]: {description}",
+                        frame_hash.short()
+                    )
+                } else {
+                    format!("[MEDIA_FRAME type={media_type}] {description}\n{raw_payload}")
+                };
+                let toks = self.ingress.estimate_tokens(&stub_text);
+                let causal_parents: Vec<NodeId> = self.ledger.head().into_iter().collect();
+                let node = DagNode {
+                    id: node_id,
+                    parent_id: self.ledger.head(),
+                    branch_id: self.ledger.active_branch().to_string(),
+                    turn_index: turn_idx,
+                    user_turn_epoch: self.user_turn_epoch,
+                    kind: NodeKind::User {
+                        text: stub_text.clone(),
+                        constraints: Vec::new(),
+                        is_pinned_constraint: false,
+                    },
+                    token_count: toks,
+                    raw_bytes: stub_text.len(),
+                    density_rho: intrinsic_density(stub_text.as_bytes()),
+                    causal_parents: causal_parents.clone(),
+                    pinned_override: false,
+                    stability_zone: StabilityZone::Zone1Stable,
+                    extracted_symbols: BTreeSet::new(),
+                    referenced_resources: BTreeSet::new(),
+                    marked_dead: false,
+                };
+                self.ledger.append(node)?;
+                let empty_syms = BTreeSet::new();
+                let empty_res = BTreeSet::new();
+                let empty_faults = HashSet::new();
+                self.index_ingested_node(
+                    node_id,
+                    turn_idx,
+                    "media_frame",
+                    Some(&frame_hash),
+                    &stub_text,
+                    &stub_text,
+                    &empty_syms,
+                    &empty_res,
+                    false,
+                    false,
+                    None,
+                    &causal_parents,
+                    &[],
+                    &empty_faults,
+                    toks,
+                )?;
+            }
+
             TurnEvent::ExternalFileMutation { .. }
             | TurnEvent::ModelSwitch { .. }
             | TurnEvent::SystemPromptRefresh { .. }
@@ -1659,6 +1893,11 @@ impl LatticeEngine {
         };
         self.standalone_c_cache.insert(node_id, c_val);
         self.bm25.index_document(node_id, full_text);
+        if self.ablation.enable_engram_phrase_memory
+            && !full_text.starts_with("[LATTICE_QUARANTINED ")
+        {
+            self.engram_index.index_node(node_id, full_text);
+        }
         let sym_str: String = syms.iter().cloned().collect::<Vec<_>>().join(" ");
         // Prepend deterministic contextualized AST scope breadcrumb (`code-chunk` zero-LLM pattern)
         // into SQLite FTS5 indexing body so cold recall matches exact file/scope/import context.
@@ -2460,20 +2699,52 @@ impl LatticeEngine {
         let ward_frontier_query = glossary_opt
             .map(|g| g.expand_query_string(&frontier_query, 10))
             .unwrap_or_else(|| frontier_query.clone());
-        let tree_report = self.ward_tree.query_candidates_v7(
-            &ward_frontier_query,
-            &frontier_syms,
-            &frontier_res,
-            &self.bm25,
-            self.controller.ucb_spread_z(),
-            self.controller.ucb_struct_z(),
-            self.controller.ucb_lex_z(),
-            self.ablation.enable_ward_tree,
-            self.ablation.enable_ucb_spread,
-            self.ablation.enable_entropy_beam,
-            self.ablation.enable_turbovec_b4_b2,
-            self.ablation.enable_subspace_cofetch,
-        );
+        let closed_blocks_changed =
+            self.ward_tree.closed_blocks_count() != self.last_closed_blocks_count;
+        self.last_closed_blocks_count = self.ward_tree.closed_blocks_count();
+        let retrieval_mode = if self.ablation.enable_csa2_dsa_hierarchy {
+            self.controller.classify_csa2_retrieval_mode(
+                self.last_jsd,
+                phase_shift,
+                closed_blocks_changed,
+                !faulted_nodes.is_empty(),
+                self.last_turn_was_user,
+            )
+        } else {
+            crate::types::RetrievalMode::Full
+        };
+        let tree_report = if self.ablation.enable_csa2_dsa_hierarchy {
+            self.ward_tree.query_candidates_v10(
+                &ward_frontier_query,
+                &frontier_syms,
+                &frontier_res,
+                &self.bm25,
+                self.controller.ucb_spread_z(),
+                self.controller.ucb_struct_z(),
+                self.controller.ucb_lex_z(),
+                self.ablation.enable_ward_tree,
+                self.ablation.enable_ucb_spread,
+                self.ablation.enable_entropy_beam,
+                self.ablation.enable_turbovec_b4_b2,
+                self.ablation.enable_subspace_cofetch,
+                retrieval_mode,
+            )
+        } else {
+            self.ward_tree.query_candidates_v7(
+                &ward_frontier_query,
+                &frontier_syms,
+                &frontier_res,
+                &self.bm25,
+                self.controller.ucb_spread_z(),
+                self.controller.ucb_struct_z(),
+                self.controller.ucb_lex_z(),
+                self.ablation.enable_ward_tree,
+                self.ablation.enable_ucb_spread,
+                self.ablation.enable_entropy_beam,
+                self.ablation.enable_turbovec_b4_b2,
+                self.ablation.enable_subspace_cofetch,
+            )
+        };
         if tree_report.used_tree_prefilter {
             self.last_frontier_query_vec = build_query_sparse_vec(
                 &ward_frontier_query,
@@ -2560,9 +2831,9 @@ impl LatticeEngine {
         let articulation_nodes = &self.cached_articulation;
         let communities = &self.cached_communities;
 
-        // Layer 4b + 4c: Corpus-scaled BM25 (+ zero-LLM PPMI + char 3-gram + GlossaryGraph synonyms!),
-        // scoped strictly to `active_eval_set` when Layer 3e Ward Context Tree prefiltering is active!
-        let bm25_scores = if self.ablation.enable_ppmi_subword {
+        // Layer 4b + 4c + 4d: Corpus-scaled BM25 (+ zero-LLM PPMI + char 3-gram + GlossaryGraph synonyms
+        // + v0.0.10 Engram O(1) gated multi-token phrase memory!), scoped to `active_eval_set` when WardTree prefilters.
+        let mut bm25_scores = if self.ablation.enable_ppmi_subword {
             self.bm25.normalized_scores_hybrid_with_glossary(
                 &frontier_query,
                 &frontier_set,
@@ -2576,6 +2847,55 @@ impl LatticeEngine {
         } else {
             self.bm25.normalized_scores(&frontier_query)
         };
+        if self.ablation.enable_engram_phrase_memory {
+            // Query Engram conditional memory strictly on active user + unresolved-error query text
+            // (never on 500-line code bodies of recently read files!), rescuing rare surface-variant
+            // compound entities (`"Token-Guard-V2"` <-> `"token guard v2"`) with zero peripheral noise!
+            let mut engram_query_parts: Vec<String> = Vec::new();
+            for &fid in &frontier_ids {
+                if let Some(n) = self.ledger.get(fid) {
+                    match &n.kind {
+                        NodeKind::User { text, .. } => engram_query_parts.push(text.clone()),
+                        NodeKind::ToolSpan(ts) if ts.is_error => {
+                            if let Some(sig) = &ts.error_signature {
+                                engram_query_parts.push(sig.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !engram_query_parts.is_empty() {
+                let engram_q = engram_query_parts.join(" ");
+                let engram_hits = self
+                    .engram_index
+                    .query_engram_gated(&engram_q, self.bm25.vocab_size());
+                for (nid, escore) in engram_hits {
+                    if escore >= 0.45
+                        && active_eval_set.contains(&nid)
+                        && !frontier_set.contains(&nid)
+                    {
+                        let entry = bm25_scores.entry(nid).or_insert(0.0);
+                        let fused = if *entry < 0.30 {
+                            entry.max(0.75 * escore)
+                        } else {
+                            (*entry + 0.12 * escore).min(1.0)
+                        };
+                        *entry = fused;
+                    }
+                }
+            }
+        }
+        // v0.0.10 (DeepSeek DSA): Detached 1-step online KL calibration aligning Stage-1 WardTree
+        // subspace head weights directly to Stage-2 exact BM25+PPR relevance!
+        if self.ablation.enable_csa2_dsa_hierarchy && tree_report.used_tree_prefilter {
+            let mut stage2_teacher: HashMap<NodeId, f64> = HashMap::with_capacity(bm25_scores.len());
+            for (&nid, &b) in &bm25_scores {
+                let p = ppr_scores.get(&nid).copied().unwrap_or(0.0);
+                stage2_teacher.insert(nid, 0.55 * b + 0.45 * p);
+            }
+            self.ward_tree.calibrate_dsa_weights_kl(&stage2_teacher);
+        }
 
         // Layer 5a + 6e: Resource-Aware OS cache priors (ARC + S3-FIFO + LIRS + ACT-R/TinyLFU)
         // + Durable Static Profile anchors.
@@ -2627,6 +2947,17 @@ impl LatticeEngine {
         // Calibrate Ward-Tree orthogonal subspace UCB radii on pruned-bucket faults + keep
         // `cache_prior` synced with `soft_envelope` on non-fault turns as well!
         if !faulted_nodes.is_empty() {
+            if self.ablation.enable_utility_credit_and_loop_guards && self.last_sweep_turn > 0 {
+                let seg_age =
+                    self.turn_counter.saturating_sub(self.last_sweep_turn).min(8) as usize;
+                for &(fid, _) in &faulted_nodes {
+                    self.controller.record_cross_segment_blame(
+                        fid,
+                        seg_age,
+                        &self.last_signal_ranks,
+                    );
+                }
+            }
             let mut struct_faults = 0usize;
             let mut lex_faults = 0usize;
             for (nid, _) in &faulted_nodes {
@@ -2732,7 +3063,7 @@ impl LatticeEngine {
         } else {
             (None, 1.0)
         };
-        let opt = solve_goldilocks_context_v9(
+        let opt = solve_goldilocks_context_v10(
             &ordered_refs,
             &pinned_set,
             &killed_set,
@@ -2750,6 +3081,7 @@ impl LatticeEngine {
             self.ablation.enable_fast_kernels,
             self.ablation.enable_deep_cut_lazysweep,
             self.ablation.enable_bocpd_dtaci_adagres,
+            self.ablation.enable_csa2_dsa_hierarchy,
             &frontier_texts,
             &ppr_scores,
             &bm25_scores,
@@ -2776,8 +3108,8 @@ impl LatticeEngine {
 
         // Layer 6a: Unified 4-Regime Online Ski-Rental / LazySweep Scheduler
         // (Uncached, Strict Prefix with chunk-boundary bleed, LMCache CacheBlend r-scaled, PORTAL,
-        //  + v0.0.9 Deep-Cut nonlinear post-sweep residual rot & observed stub token EMA).
-        let sweep_decision = self.lazysweep.evaluate_v9(
+        //  + v0.0.9 Deep-Cut + v0.0.10 50:1 extreme discount, hybrid DeltaNet replay & lean clash!).
+        let sweep_decision = self.lazysweep.evaluate_v10(
             &ordered_refs,
             &opt.marked_dead,
             &killed_set,
@@ -2791,6 +3123,7 @@ impl LatticeEngine {
             Some(&blendable_per_pos),
             self.ablation.enable_causal_arc_prior,
             self.ablation.enable_deep_cut_lazysweep,
+            self.ablation.enable_frontier_adapters_and_thinking,
             self.controller.lambda(),
             self.observed_stub_tokens_ema.round() as usize,
         );
@@ -2849,6 +3182,9 @@ impl LatticeEngine {
                     }
                 }
                 rewrite_audit = Some(audit);
+                if self.ablation.enable_frontier_adapters_and_thinking {
+                    self.prefix_monitor.on_sweep_boundary(self.user_turn_epoch);
+                }
             }
 
             if self.ablation.enable_leiden_fold {
@@ -2913,6 +3249,7 @@ impl LatticeEngine {
         // Dangling-alias guard: if any swept node was pointed to by a downstream `StubStatus::LiveAlias`,
         // downgrade the alias pointer cleanly to `StubStatus::Offloaded` so no dangling node# ref is emitted!
         if sweep_decision.should_sweep || emergency_swept {
+            self.last_sweep_turn = self.turn_counter;
             self.repair_dangling_live_aliases();
         }
         self.last_turn_swept = sweep_decision.should_sweep
@@ -3152,6 +3489,30 @@ impl LatticeEngine {
                 badges.push(format!("[SUPERSEDED_BY] Decision {old_id} -> {new_id}"));
             }
             tail_manifest.okf_epistemic_badges = badges;
+        }
+        // v0.0.10 Zone-3 Deterministic Host Backstops, HCA Global Epoch Backbone, Media Anchor & Loop Advisory:
+        if self.ablation.enable_markov_twoscale_and_host_backstops {
+            tail_manifest.live_subagent_statuses = self.subagents.active_status_summaries();
+        }
+        if self.ablation.enable_csa2_dsa_hierarchy
+            && self.ablation.enable_ward_tree
+            && (self.total_folds > 0 || self.ward_tree.closed_blocks_count() >= 10)
+        {
+            tail_manifest.hca_global_backbone = self.ward_tree.render_hca_global_backbone(6);
+        }
+        if self.ablation.enable_frontier_adapters_and_thinking {
+            if let Some((ref att, _)) = self.active_media_frame {
+                tail_manifest.active_media_frame_anchor = Some(format!(
+                    "{} {}x{} ref=artifact://{}",
+                    att.media_type,
+                    att.width,
+                    att.height,
+                    att.hash.short(),
+                ));
+            }
+        }
+        if self.ablation.enable_utility_credit_and_loop_guards {
+            tail_manifest.loop_guard_advisory = self.last_loop_report.advisory_message.clone();
         }
         if self.ablation.enable_dual_profile {
             let mut already_rendered: HashSet<String> =
@@ -4045,6 +4406,88 @@ impl LatticeEngine {
                     conflicts,
                 }))
             }
+            HarnessToolCall::EvaluateSubagentSplit {
+                access_mode,
+                requested_write_paths,
+                estimated_trace_tokens,
+                estimated_handoff_tokens,
+                estimated_brief_tokens,
+            } => {
+                let decision = self.subagents.evaluate_split_gate(
+                    access_mode,
+                    &requested_write_paths,
+                    estimated_trace_tokens,
+                    estimated_handoff_tokens,
+                    estimated_brief_tokens,
+                    self.active_token_count(),
+                    self.model.effective_window,
+                    self.controller.cumulative_cache_hit_ratio(),
+                );
+                Ok(HarnessToolOutput::SubagentSplit(decision))
+            }
+            HarnessToolCall::TriggerMarkovReset { keep_recent_tail } => {
+                let ordered = self.ledger.active_nodes();
+                let tokens_before = self.active_token_count();
+                let pinned = self.invariants.compute_pinned_set_scoped(
+                    &ordered,
+                    &self.ssa,
+                    self.last_phase_boundary_turn,
+                );
+                let manifest = self.invariants.build_tail_manifest(&ordered, &self.ssa);
+                let goal = manifest
+                    .active_subtask_goal
+                    .as_deref()
+                    .unwrap_or("Active agent objective");
+                let grounded_decs: Vec<String> = self
+                    .decisions
+                    .active_decisions()
+                    .iter()
+                    .map(|d| format!("{}: {} -> {}", d.id, d.scenario, d.choice))
+                    .collect();
+                let pending_asks = self.invariants.pending_asks();
+                let live_files = self.ssa.read_resources();
+                let (capsule, audit) = RewriteEngine::apply_markov_horizon_reset(
+                    &mut self.ledger,
+                    &self.merkle,
+                    &self.ingress,
+                    &pinned,
+                    &self.killed_registry,
+                    keep_recent_tail,
+                    goal,
+                    &live_files,
+                    &grounded_decs,
+                    &pending_asks,
+                )?;
+                self.repair_dangling_live_aliases();
+                self.markov_resets += 1;
+                self.last_sweep_turn = self.turn_counter;
+                let tokens_after = self.active_token_count();
+                Ok(HarnessToolOutput::MarkovReset(MarkovResetReport {
+                    state_capsule: capsule,
+                    flushed_spans: audit.r_kill_applied + audit.r_stub_applied,
+                    tokens_before,
+                    tokens_after,
+                    tokens_reclaimed: tokens_before.saturating_sub(tokens_after),
+                }))
+            }
+            HarnessToolCall::InspectLoopAndBackstops => {
+                let unresolved = self.ssa.unresolved_error_nodes();
+                let lca = self.ledger.lowest_clean_ancestor(&unresolved);
+                let hp_len = self.ledger.heavy_path_order().len();
+                Ok(HarnessToolOutput::LoopAndBackstops(LoopAndBackstopsReport {
+                    last_loop_report: self.last_loop_report.clone(),
+                    lowest_clean_ancestor: lca,
+                    pending_user_asks: self.invariants.pending_asks(),
+                    completed_user_asks: self.invariants.completed_asks().to_vec(),
+                    active_plan_items: self.invariants.active_plan_items().to_vec(),
+                    live_subagents: self.subagents.active_status_summaries(),
+                    recommended_clear_thinking: self
+                        .prefix_monitor
+                        .last_thinking_clear()
+                        .map(|d| d.should_clear_thinking),
+                    heavy_path_order_len: hp_len,
+                }))
+            }
         }
     }
 
@@ -4583,6 +5026,10 @@ impl LatticeEngine {
         }
         let matched_set: HashSet<NodeId> = matched.iter().copied().collect();
         self.ward_tree.purge_nodes(&matched_set);
+        for &nid in &matched_set {
+            self.engram_index.purge_node(nid);
+            self.engram_boilerplate.invalidate_node(nid);
+        }
         let redacted_decs =
             self.decisions
                 .redact_matching_decisions(&q_lower, &matched_set, &receipt_tag, reason);
@@ -4836,6 +5283,14 @@ impl LatticeEngine {
             glossary_links: self.glossary.len(),
             stale_nodes_count: self.bitemporal.stale_nodes_at(self.turn_counter).len(),
             unverified_after_edit_count: self.trust.unverified_after_edit_nodes().len(),
+            engram_phrase_hits: self.engram_index.total_gated_hits(),
+            engram_boilerplate_bytes_saved: self.engram_boilerplate.total_bytes_saved,
+            csa2_reuse_hits: self.ward_tree.csa2_reuse_hits(),
+            dsa_kl_updates: self.ward_tree.dsa_kl_updates(),
+            markov_resets: self.markov_resets,
+            loop_cycles_caught: self.loop_guard.total_cycles_caught,
+            pending_user_asks_count: self.invariants.pending_asks().len(),
+            tito_frozen_turns: self.prefix_monitor.tito_frozen_count(),
         }
     }
 }

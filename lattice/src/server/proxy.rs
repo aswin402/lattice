@@ -979,6 +979,44 @@ fn intercept_llm_payload(
                 }
             }
         }
+
+        // 5. v0.0.10 Frontier Thinking & Protocol Hygiene (GLM-5.3/5.4, DeepSeek-V3.2/V4.1, MiniMax M4):
+        // - GLM-5.3/5.4 (`requires_forced_thinking`): passing `thinking.type = "disabled"` throws HTTP 400;
+        //   safely rewrite to `thinking.type = "enabled"` + `reasoning_effort = "low"`.
+        if st.model.pricing.requires_forced_thinking {
+            let disabled = obj
+                .get("thinking")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+            if disabled {
+                if let Some(t_obj) = obj.get_mut("thinking").and_then(Value::as_object_mut) {
+                    t_obj.insert("type".to_string(), Value::String("enabled".to_string()));
+                }
+                obj.entry("reasoning_effort".to_string())
+                    .or_insert_with(|| Value::String("low".to_string()));
+            }
+        }
+        // - DeepSeek thinking mode rejects `temperature`, `presence_penalty`, `frequency_penalty`.
+        if st.model.provider == ProviderKind::DeepSeekV32 {
+            let thinking_on = obj
+                .get("thinking")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("enabled"))
+                || obj.get("reasoning_effort").is_some();
+            if thinking_on {
+                obj.remove("temperature");
+                obj.remove("presence_penalty");
+                obj.remove("frequency_penalty");
+            }
+        }
+        // - MiniMax OpenAI-compatible wire format: preserve `reasoning_split: true` so interleaved
+        //   thinking stays cleanly separated in `reasoning_details` instead of polluting `content`.
+        if st.model.provider == ProviderKind::MiniMax && !path.contains("/messages") {
+            obj.entry("reasoning_split".to_string())
+                .or_insert(Value::Bool(true));
+        }
     }
 
     st.stats.blocks_crushed += delta.blocks_crushed;

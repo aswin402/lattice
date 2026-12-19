@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.10] - 2026-12-19
+
+### Added
+
+#### 1. 4-Frontier-Lab Synthesis (`research/12_chinese_frontier_labs_deepseek_minimax_glm_qwen.md`), 4 New Provider Adapters (13 Total), TITO Wire Freeze, Amortized Ski-Rental Thinking & Cache-Safe Multimodal Tiering (`enable_frontier_adapters_and_thinking`)
+- **4-Frontier-Lab Research Dossier (`research/12_chinese_frontier_labs_deepseek_minimax_glm_qwen.md`):** Deep verified synthesis of 2025–2026 papers, OSS harnesses, and API specs from **DeepSeek AI** (*Engram* `arXiv:2601.07372`, *DSA* / *NSA*, *DeepSeek-V3.2* / *V4* *HCA* / *V4.1-Flash* *CSA2* `arXiv:2609.19969`, 30:1–50:1 discounts), **MiniMax** (*MiniMax-M1* `arXiv:2506.13585`, *M3*/*M3.1*/*M4*, *MSA2* / *Tree-MSA*, Interleaved Thinking, MiniMax Code Deterministic Host Backstops), **Zhipu AI / Z.ai (GLM / THUDM)** (*GLM-4.7*/*5*/*5.4*, *TITO*, `clear_thinking`, *CompactionRL* `arXiv:2607.05378`, *SAO*, *Agent-R*, *Open-AutoGLM*), and **Alibaba Qwen / Tongyi Lab** (*Qwen3-Coder* / *Qwen3-Next* / *3.5* / *3.6* 3:1 Gated DeltaNet hybrid linear attention, *IterResearch* Markovian reset, *ReMe* `arXiv:2512.10696`, *MemSkill*, *Qwen-Agent* / *qwen-code* loop detection, *Twilight* `arXiv:2502.02770`).
+- **4 New `ProviderKind` Variants (13 Total) & 10 Frontier `ModelSpec` Presets (`types.rs`, `features/adapters.rs`, `features/contracts.rs`, `server/proxy.rs`, `main.rs`):**
+  - Added `ProviderKind::MiniMax`, `ProviderKind::ZaiGlm`, `ProviderKind::QwenDashScope`, and `ProviderKind::QwenHybridLinear` plus 10 presets (`deepseek-v4-pro`, `deepseek-v41-flash`, `minimax-m4`, `minimax-m3`, `minimax-m31-flash`, `glm-47`, `glm-5`, `glm-54`, `qwen-dashscope`, `qwen-hybrid-linear`) across CLI/MCP/Proxy `--model`.
+  - **Exact Ski-Rental `clear_thinking` Break-Even & Piggybacked Sweeps (`cache/lazysweep.rs`, `features/adapters.rs`):** Analytical crossover $R_{\text{old}} > \frac{c_{\text{write}} - c_{\text{cache}}}{c_{\text{cache}} H_{\text{rem}}} S_{\text{suffix}} \cdot (1 + 0.35 r_{\text{hyb}})$ with stateful amortized watermark `cleared_thinking_before_epoch` piggybacking FOR FREE onto `LazySweep` boundaries (zero per-turn prefix busts!), plus Qwen empty `<think>\n\n</think>` scaffold stripping, 4 explicit `cache_control` breakpoints on `QwenDashScope`, `format_qwen_xml_tool_call`, `decorate_tool_schema_with_defer`, `QWEN.md` contract detection, and proxy-level GLM-5.4 forced-thinking HTTP-400 guard (`thinking.type="disabled"` → `"enabled"` + `reasoning_effort="low"`).
+  - **TITO Verbatim Wire-Byte Freeze (`PrefixStabilityMonitor`):** Freezes completed historical assistant wire JSON once per turn (`freeze_tito_wire_bytes`) preventing silent BPE retokenization drift.
+  - **Cache-Safe Multimodal Visual Frame Tiering (`TurnEvent::MediaFrame`, `MediaAttachment`):** Content-addressed deduplication in `MerkleStore` + compact `[LATTICE_MEDIA_STUB]` in Zone 1 + compact `ActiveVisualFrame` anchor in Zone 3 — eliminating Open-AutoGLM's 100% per-turn KV bust (**`W22_ThinkMedia`: `96.4` Goldi [+2.8 vs `v0.0.9`], Rot `0.49 → 0.10` [-79.6%], Cost `$0.3379 → $0.0434` [-87.2% / 7.8× cheaper!], MeanTok `27,344 → 2,562` [-90.6%]**).
+  - **Frontier `LazySweepScheduler::evaluate_v10`:** Extends `evaluate_v9` (leaving `v0.0.9` 100% frozen!) with `h_cap = 48.0` for 30:1–50:1 extreme cache discounts, hybrid Gated-DeltaNet recurrent suffix-replay multiplier `1 + 0.35 * hybrid_recurrent_ratio`, and lean-prompt Context-Clash boost (`stale_clash_ratio >= 0.22`).
+
+#### 2. DeepSeek Engram Conditional Memory, Static Boilerplate Offloading & Wikilinks (`enable_engram_phrase_memory`)
+- **Zero-LLM Conditional Memory (`lattice/src/info/engram.rs`, `engine.rs`):**
+  - **Surjective Canonicalizer $\mathcal{P}$ (`canonicalize_surjective` + zero-alloc `canonicalize_surjective_hashes_capped`):** Deterministically collapses `"Token-Guard-V2"`, `"TOKEN_GUARD_V2"`, and `"token guard v2"` into one canonical hash stream.
+  - **$O(1)$ 4-Head Prime-Modulo $N$-Gram Phrase Index (`EngramPhraseIndex`):** Disjoint prime moduli (`2053..4129`) + $\ge 3/4$ head consensus + Zipfian rarity filter (`df <= 0.20 * N`) + zero-parameter Beta-centered cosine collision/polysemy gate $\alpha_t$ + calibrated IDF-saturated residual fusion + surgical `purge_node` wired into `forget_semantic`.
+  - **Post-Crusher Zipfian Static Boilerplate Offloader (`EngramBoilerplateTable`):** Single-pass zero-alloc FNV-1a 4-line window offloading on uncrushed `Outcome::Full` tool envelopes while preserving 100% of diagnostics and query hits (**`W21_EngramBoiler`: `98.4` Goldi [+0.5 vs `v0.0.9`, beating all 7 baselines], Cost `$0.0042 → $0.0031` [-26.2%], Rot `0.06 → 0.03` [-50%]**).
+- **Obsidian `[[wikilink]]` Extraction (`features/okf.rs`):** `extract_wikilinks` automatically registers bidirectional `GlossaryLinkKind::RelatedTo` edges during OKF bundle parsing.
+
+#### 3. DeepSeek CSA2/DSA/NSA/HCA, MiniMax MSA2 & Twilight Sort-Free Top-$p$ Nucleus (`enable_csa2_dsa_hierarchy`)
+- **Hierarchical Retrieval Upgrades (`graph/hierarchy_tree.rs`, `control.rs`, `optimizer.rs`):**
+  - **CSA2 3-Mode Cross-Turn Reuse (`classify_csa2_retrieval_mode` + `query_candidates_v10`):** Reuses `last_report` verbatim in $O(1)$ on low-drift intra-subgoal tool bursts (`RetrievalMode::Reuse`), runs lightweight `Reindex` on user turns, and full hierarchical descent on BOCPD shifts or new closed blocks.
+  - **DSA 4-Head ReLU Subspace Scoring + Online Detached KL Mirror Descent (`calibrate_dsa_weights_kl`), MSA2 Exp-Free Max-Max Buried-Needle Rescue & NSA Half-Stride Overlap:** Aligns Stage-1 WardTree subspace weights online to Stage-2 BM25+PPR relevance while rescuing high peak-to-mean single-turn needles (`max_leaf_dot >= 0.65 && max_leaf_dot > 1.5 * centroid_dot`).
+  - **DeepSeek-V4 HCA Global Epoch Backbone (`render_hca_global_backbone`):** Compact macro-epoch topology digest emitted in Zone 3 on ultra-long folded/swept trajectories.
+  - **Twilight (`arXiv:2502.02770`) Sort-Free Binary-Search Top-$p$ Nucleus (`twilight_nucleus_cutoff` + `solve_goldilocks_context_v10`):** Smoothly attenuates zero-signal peripheral tail noise in $O(K \log(1/\epsilon))$ without sorting or starving dense working sets.
+
+#### 4. IterResearch Markovian Reset, Two-Scale Folding, Deterministic Host Backstops, Tree-MSA HLD & Split Gate (`enable_markov_twoscale_and_host_backstops`)
+- **Zero-Duplication Deterministic Host Backstops (`invariants.rs`):** Tracks verbatim `PendingUserAsks`, `CompletedUserAsks`, `ActivePlan`, and `LiveSubagents`; automatically surfaces pending asks in Zone 3 strictly when evicted/folded/reset out of Zone 1 (zero Zone-3 bloat while live; 100% survival across compaction/Markov resets without resurrecting completed asks).
+- **Deterministic Markovian Reset, Two-Scale Folding & S1–S5 Budget Ladder (`rewrite.rs`):** Added `apply_markov_horizon_reset` (zero-LLM Markovian State Capsule), `apply_two_scale_fold` (`FoldScale::Granular` vs `FoldScale::Deep`), and `enforce_hard_budget_s1_s5`.
+- **Tree-MSA Heavy-Path-First HLD (`store/dag.rs::heavy_path_order`) & Analytical Subagent Split Gate (`features/subagents.rs::evaluate_split_gate`):** Optimal tree-traversal ordering and zero-magic-constant isolation-benefit vs coordination-tax subagent admission gate.
+
+#### 5. Wilson-UCB Utility Pruning, CompactionRL Blame, EXP3-IX, Skip-Observation BOCPD, 3-Tier Loop Guards & Agent-R (`enable_utility_credit_and_loop_guards`)
+- **Statistical Utility Pruning (`features/erasure.rs`):** `DecisionLedger::wilson_ucb_95` and `prune_low_utility_wilson` demote empirically unhelpful decisions when their 95% Wilson UCB falls below baseline success rate.
+- **CompactionRL Cross-Segment Blame & EXP3-IX (`control.rs`):** `record_cross_segment_blame` propagates discounted $\gamma^{\Delta_{\text{seg}}}$ blame across compaction boundaries into clipped-variance `EXP3-IX` signal weights.
+- **Skip-Observation BOCPD (`engine.rs`):** Dedicated action-stream `action_phase_detector` isolated from noisy stdout/DOM tool dumps (driving **`W3_ScanAnchor` `95.1 → 95.7` [-15.4% cost]**, **`W5_PhaseShift` `90.5 → 90.9`**, **`W19_GradualDrift` `93.0 → 93.5`**!).
+- **3-Tier Pre-API `LoopGuardEngine` & Agent-R `lowest_clean_ancestor` (`control.rs`, `store/dag.rs`, `engine.rs`):** Catches Tier-1 exact $k$-cycles ($k \in 1..=4$), Tier-2 Rabin-Karp + zstd LZ77 stream collapse (losslessly offloading degenerate marathon-thinking streams into `MerkleStore` before Zone 1!) + MiniMax-M1 conformal logprob saturation E-Detector, and Tier-3 GLM-5.4 marathon-thinking & dropped-prefix transcription drift.
+- **3 New SDK Tools (`33 → 36`) & 3 New MCP Tools (`34 → 37` Universal-Namespace MCP Tools):** `EvaluateSubagentSplit` (`lattice_evaluate_subagent_split`), `TriggerMarkovReset` (`lattice_trigger_markov_reset`), and `InspectLoopAndBackstops` (`lattice_inspect_loop_and_backstops`).
+
+#### 6. Expanded Arena (`24` Workloads × `16` Strategies), `50`-Variant Ablations & `49` Integration Tests
+- Added 4 new frontier stress workloads (`W21_EngramBoiler`, `W22_ThinkMedia`, `W23_HybridCsa2`, `W24_LoopBackstop`), froze `LATTICE(v0.0.9)` as a reference strategy, added 5 new `v0.0.10` controlled ablations (`-EngramPhrase`, `-Csa2DsaHier`, `-FrontierThink`, `-MarkovBackstop`, `-UtilLoopGuard`) → **50-variant ablation study**, and added **6 new integration tests** → **49/49 integration tests passing**.
+
+### Verified `v0.0.10` Grand Summary (`v60 → v63`, 24 Workloads × 16 Strategies)
+- **Goldilocks Score:** **`94.5`** (**#1 overall**, **`+0.2`** over frozen `v0.0.9` `94.3`, **`+1.4`** over `v0.0.8` `93.1`, **`+11.7`** over `B6:HeadroomCrush` `82.8`)
+- **Live Recall%:** **`99.0%`** (**#1 overall** — higher than `KeepAll` `97.4%`)
+- **SSA Page Fault%:** **`0.1%`** (1 single cold-start discovery fault across all 24 workloads)
+- **Context Rot:** **`0.22`** (**`-12.0%`** lower than `v0.0.9` `0.25`, **`7.0×`** lower than `HeadroomCrush` `1.54`, **`9.1×`** lower than `KeepAll` `2.00`)
+- **Total 24-Workload API Cost:** **`$5.9825`** (**`-6.5%`** cheaper than `v0.0.9` `$6.3963`, **`2.98×`** cheaper than `HeadroomCrush` `$17.8324`, **`4.89×`** cheaper than `KeepAll` `$29.2804`, **`7.24×`** cheaper than `ObsMask` `$43.2949`)
+- **KV Prefix Hit%:** **`72.7%`** · **MeanTok:** **`11,022`** (**`-11.1%`** leaner than `v0.0.9` `12,401`, **`3.17×`** leaner than `HeadroomCrush` `34,919`, **`5.07×`** leaner than `KeepAll` `55,828`)
+- **Invariants / Crashes / Latency:** **`100%` Invariants**, **`0` Crashes** (vs `47` on `HeadroomCrush`, `105` on `KeepAll`), **`3.44–3.54 ms` p95** (on par with / faster than `v0.0.9`'s `3.44–3.55 ms`), **100.0000% bit-exact determinism** (384/384 records × 16 fields identical across separate runs), **49/49 tests passing**, **0 unwraps / 0 Clippy warnings**.
+- **Paired Exact Two-Sided McNemar Significance:**
+  - `LATTICE(v0.0.10)` vs `B6:HeadroomCrush`: **`24W / 0L / 0T` (`p = 0.00000 < 0.05`)** — unanimous 24/24 clean sweep!
+  - `LATTICE(v0.0.10)` vs `B3:ObsMask(M=10)`: **`24W / 0L / 0T` (`p = 0.00000 < 0.05`)** — unanimous 24/24 clean sweep!
+  - `LATTICE(v0.0.10)` vs `LATTICE(v0.0.9)`: **`8W / 0L / 16T` (`p = 0.00781 < 0.05`)** — zero losses & statistically significant improvement over `v0.0.9`!
+  - `LATTICE(v0.0.10)` vs `LATTICE(v0.0.8)`: **`20W / 1L / 3T` (`p = 0.00002 < 0.05`)**!
+
+---
+
 ## [0.0.9] - 2026-12-19
 
 ### Added

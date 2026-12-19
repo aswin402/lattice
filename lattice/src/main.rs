@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run full 20-workload x 15-strategy benchmark arena (LATTICE v0.0.9 vs v0.0.8..v0.0.1 vs 7 baselines)
+    /// Run full 24-workload x 16-strategy benchmark arena (LATTICE v0.0.10 vs v0.0.9..v0.0.1 vs 7 baselines)
     Bench {
         /// Emit raw JSON report in addition to summary table
         #[arg(long)]
@@ -211,7 +211,24 @@ fn parse_model_preset(name: &str) -> ModelSpec {
         "openai" | "openai-200k" | "openai-128k" | "gpt-4o" | "gpt-4.1" => {
             ModelSpec::openai_200k()
         }
-        "deepseek" | "deepseek-128k" | "deepseek-v3" => ModelSpec::deepseek_128k(),
+        "deepseek" | "deepseek-128k" | "deepseek-v3" | "deepseek-v3.2" => ModelSpec::deepseek_128k(),
+        "deepseek-v4" | "deepseek-v4-pro" => ModelSpec::deepseek_v4_pro(),
+        "deepseek-flash" | "deepseek-v4.1-flash" | "deepseek-v41-flash" => {
+            ModelSpec::deepseek_v41_flash()
+        }
+        "minimax" | "minimax-m4" => ModelSpec::minimax_m4(),
+        "minimax-m3" => ModelSpec::minimax_m3(),
+        "minimax-m3.1-flash" | "minimax-m31-flash" => ModelSpec::minimax_m31_flash(),
+        "glm" | "glm-5" | "glm-5-200k" => ModelSpec::glm_5_200k(),
+        "glm-4.7" | "glm-47" => ModelSpec::glm_47_200k(),
+        "glm-5.4" | "glm-54" | "glm-5.4-1m" => ModelSpec::glm_54_1m(),
+        "qwen" | "qwen-dashscope" | "qwen3.5" | "qwen3.5-plus" => {
+            ModelSpec::qwen_dashscope_256k()
+        }
+        "qwen-hybrid" | "qwen-hybrid-linear" | "qwen3-next" | "qwen3.6" => {
+            ModelSpec::qwen_hybrid_linear_256k()
+        }
+        "basinkv" | "basinkv-256k" => ModelSpec::basinkv_256k(),
         "local" | "local-32k" | "tight-32k" | "ollama" | "vllm-32k" => {
             ModelSpec::tight_32k_uncached()
         }

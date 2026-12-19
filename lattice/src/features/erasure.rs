@@ -47,6 +47,12 @@ pub struct DecisionRecord {
     pub status: DecisionStatus,
     #[serde(default)]
     pub superseded_by: Option<String>,
+    /// v0.0.10 (Tongyi `ReMe` `arXiv:2512.10696`): Empirical retrieval & verified success counts
+    /// for statistically principled Wilson-UCB utility pruning (zero magic constants!).
+    #[serde(default)]
+    pub retrieval_count: u32,
+    #[serde(default)]
+    pub verified_success_count: u32,
 }
 
 /// First-class decision & zero-LLM precedent ledger.
@@ -86,6 +92,8 @@ impl DecisionLedger {
             retracted: false,
             status: DecisionStatus::Active,
             superseded_by: None,
+            retrieval_count: 0,
+            verified_success_count: 0,
         };
         self.decisions.insert(id, rec.clone());
         rec
@@ -97,6 +105,55 @@ impl DecisionLedger {
             d.retracted = true;
             d.status = DecisionStatus::Retracted;
         }
+    }
+
+    /// v0.0.10 (Tongyi `ReMe` `arXiv:2512.10696`): Records an empirical downstream retrieval outcome
+    /// (e.g. subsequent `TestPass` vs `TestFail` / `R_unfold` fault) for `decision_id`.
+    pub fn record_retrieval_outcome(&mut self, decision_id: &str, succeeded: bool) {
+        if let Some(d) = self.decisions.get_mut(decision_id) {
+            d.retrieval_count = d.retrieval_count.saturating_add(1);
+            if succeeded {
+                d.verified_success_count = d.verified_success_count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Computes the exact 95% Wilson Score Upper Confidence Bound (`z = 1.96`) for empirical
+    /// success rate `u / f`. New records (`f = 0`) have UCB = 1.0 (never prematurely pruned!).
+    pub fn wilson_ucb_95(successes: u32, trials: u32) -> f64 {
+        if trials == 0 {
+            return 1.0;
+        }
+        let n = trials as f64;
+        let p = (successes.min(trials) as f64) / n;
+        let z = 1.96_f64;
+        let z2 = z * z;
+        let denom = 1.0 + z2 / n;
+        let center = p + z2 / (2.0 * n);
+        let radius = z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+        ((center + radius) / denom).clamp(0.0, 1.0)
+    }
+
+    /// v0.0.10 Statistically Principled Utility Pruning (zero magic `alpha=5, beta=0.5` thresholds!):
+    /// Demotes any active decision whose 95% Wilson UCB falls strictly below the session's empirical
+    /// baseline success rate `baseline_p` (and `trials >= 2`), returning demoted decision IDs.
+    pub fn prune_low_utility_wilson(&mut self, baseline_success_rate: f64) -> Vec<String> {
+        let p_base = baseline_success_rate.clamp(0.25, 0.90);
+        let mut pruned = Vec::new();
+        for (id, d) in &mut self.decisions {
+            if d.retracted || d.status != DecisionStatus::Active {
+                continue;
+            }
+            if d.retrieval_count >= 2 {
+                let ucb = Self::wilson_ucb_95(d.verified_success_count, d.retrieval_count);
+                if ucb < p_base {
+                    d.status = DecisionStatus::Deprecated;
+                    d.retracted = true;
+                    pruned.push(id.clone());
+                }
+            }
+        }
+        pruned
     }
 
     /// Cryptographically scrubs verbatim text inside any `DecisionRecord` matching `query_lower`

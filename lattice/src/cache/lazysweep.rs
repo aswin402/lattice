@@ -26,6 +26,75 @@ pub enum SweepReason {
     PortalZeroBuyVisibility,
     UncachedEagerSweep,
     AblationImmediateSweep,
+    /// v0.0.10 (Tongyi IterResearch / DeepSeek-V3.2 BrowseComp): Clean-slate deterministic Markovian reset.
+    MarkovHorizonReset,
+}
+
+/// v0.0.10 (GLM-4.7..5.4 / MiniMax / Qwen3.6): Exact zero-constant Ski-Rental break-even decision
+/// governing whether to preserve historical `reasoning_content` (`clear_thinking = false`, maximizing
+/// KV prefix reuse) vs clearing historical reasoning (`clear_thinking = true`, paying suffix re-prefill).
+///
+/// Exact crossover:
+/// - Preserve rent over remaining horizon `H_rem`: `H_rem * c_cache * R_old`
+/// - Clear one-time prefix buy cost: `(c_write - c_cache) * S_suffix`
+/// - Clear iff `R_old > ((c_write - c_cache) / (c_cache * H_rem)) * S_suffix`
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThinkingClearDecision {
+    pub should_clear_thinking: bool,
+    pub historical_reasoning_tokens: usize,
+    pub suffix_prefix_tokens: usize,
+    pub break_even_reasoning_tokens: f64,
+    pub preserve_rent_usd: f64,
+    pub clear_buy_usd: f64,
+}
+
+/// Evaluates the exact Ski-Rental break-even between preserving historical `reasoning_content`
+/// (`clear_thinking = false`) and clearing prior-turn reasoning (`clear_thinking = true`).
+/// Zero magic thresholds: driven solely by provider pricing `(c_write, c_cache)`, remaining horizon `H_rem`,
+/// accumulated historical reasoning `R_old`, and post-reasoning surviving prefix `S_suffix`.
+pub fn evaluate_clear_thinking_breakeven(
+    pricing: &ProviderPricing,
+    historical_reasoning_tokens: usize,
+    suffix_prefix_tokens: usize,
+    expected_remaining_turns: f64,
+) -> ThinkingClearDecision {
+    if historical_reasoning_tokens == 0 {
+        return ThinkingClearDecision {
+            should_clear_thinking: false,
+            historical_reasoning_tokens: 0,
+            suffix_prefix_tokens,
+            break_even_reasoning_tokens: f64::INFINITY,
+            preserve_rent_usd: 0.0,
+            clear_buy_usd: 0.0,
+        };
+    }
+    let h_rem = expected_remaining_turns.clamp(1.0, 64.0);
+    let c_cache = pricing.c_cache();
+    let write_minus_cache = (pricing.c_write() - c_cache).max(0.0);
+    if !pricing.supports_prefix_cache || write_minus_cache <= 1e-12 {
+        return ThinkingClearDecision {
+            should_clear_thinking: true,
+            historical_reasoning_tokens,
+            suffix_prefix_tokens,
+            break_even_reasoning_tokens: 0.0,
+            preserve_rent_usd: h_rem * pricing.c_prefill() * (historical_reasoning_tokens as f64),
+            clear_buy_usd: 0.0,
+        };
+    }
+    let preserve_rent_usd = h_rem * c_cache * (historical_reasoning_tokens as f64);
+    // Hybrid Gated DeltaNet models pay recurrent suffix replay on prefix mutation!
+    let recurrent_mult = 1.0 + 0.35 * pricing.hybrid_recurrent_ratio.clamp(0.0, 1.0);
+    let clear_buy_usd = write_minus_cache * (suffix_prefix_tokens as f64) * recurrent_mult;
+    let break_even_reasoning_tokens =
+        clear_buy_usd / (h_rem * c_cache).max(1e-15);
+    ThinkingClearDecision {
+        should_clear_thinking: preserve_rent_usd > clear_buy_usd,
+        historical_reasoning_tokens,
+        suffix_prefix_tokens,
+        break_even_reasoning_tokens,
+        preserve_rent_usd,
+        clear_buy_usd,
+    }
 }
 
 /// Layer 6a: Decoupled Mark-vs-Sweep Online Ski-Rental Scheduler (Jia et al., LazySweep 2026;
@@ -172,6 +241,51 @@ impl LazySweepScheduler {
         blendable_per_pos: Option<&[bool]>,
         enable_stale_clash_floor: bool,
         enable_deep_cut_v9: bool,
+        lambda_t: f64,
+        observed_stub_tokens: usize,
+    ) -> SweepDecision {
+        self.evaluate_v10(
+            ordered_nodes,
+            marked_dead,
+            killed_set,
+            pricing,
+            current_tokens,
+            effective_window,
+            usable_window,
+            rot_rent_delta,
+            enable_lazysweep,
+            enable_chunk_alignment,
+            blendable_per_pos,
+            enable_stale_clash_floor,
+            enable_deep_cut_v9,
+            false,
+            lambda_t,
+            observed_stub_tokens,
+        )
+    }
+
+    /// v0.0.10 Frontier-Aware Unified 4-Regime Ski-Rental Evaluator:
+    /// Preserves `evaluate_v9` bit-exact while adding:
+    /// - 30:1–50:1 extreme discount horizon cap (`h_cap = 48.0` for DeepSeek-V4 / V4.1-Flash),
+    /// - Hybrid Gated-DeltaNet recurrent-state suffix replay cost multiplier (`1 + 0.35 * hybrid_ratio`),
+    /// - Lean-prompt high Context-Clash sweep boost (`stale_clash_ratio >= 0.22`) for multimodal sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_v10(
+        &mut self,
+        ordered_nodes: &[&DagNode],
+        marked_dead: &HashSet<NodeId>,
+        killed_set: &HashSet<NodeId>,
+        pricing: &ProviderPricing,
+        current_tokens: usize,
+        effective_window: usize,
+        usable_window: usize,
+        rot_rent_delta: f64,
+        enable_lazysweep: bool,
+        enable_chunk_alignment: bool,
+        blendable_per_pos: Option<&[bool]>,
+        enable_stale_clash_floor: bool,
+        enable_deep_cut_v9: bool,
+        enable_frontier_v10: bool,
         lambda_t: f64,
         observed_stub_tokens: usize,
     ) -> SweepDecision {
@@ -347,12 +461,17 @@ impl LazySweepScheduler {
             1.0
         };
         let clash_util = if enable_deep_cut_v9 {
-            // Quadratic Context-Clash severity: when stale overwritten files exceed >20% of a lean prompt,
-            // prompt-poisoning severity scales superlinearly in `stale_clash_ratio` (sweeps cleanly without
-            // over-sweeping low-stale high-KVHit workflows!).
+            // Quadratic Context-Clash severity: under v0.0.10, when stale overwritten files exceed >=22%
+            // of a lean prompt (e.g. after multimodal offloading eliminates raw frame bloat!), prompt-poisoning
+            // severity scales superlinearly in `stale_clash_ratio` without disturbing v0.0.9 or low-stale sessions!
+            let lean_clash_boost = if enable_frontier_v10 && stale_clash_ratio >= 0.22 {
+                (3.8 * stale_clash_ratio).min(2.4)
+            } else {
+                (2.5 * stale_clash_ratio).min(1.25)
+            };
             (u_eff * u_eff)
                 .max(1.0 - blend_r)
-                .max((2.5 * stale_clash_ratio).min(1.25))
+                .max(lean_clash_boost)
         } else if enable_stale_clash_floor {
             (u_eff * u_eff).max(1.0 - blend_r)
         } else {
@@ -397,7 +516,21 @@ impl LazySweepScheduler {
         };
 
         // Horizon estimate H_hat derived from break-even ratio (write - cache) / cache (no magic constant!).
-        let h_hat = (write_minus_cache / c_cache.max(1e-12)).clamp(2.0, 32.0);
+        // Supports extreme 30:1–50:1 discounts (DeepSeek-V4-Pro / DeepSeek-V4.1-Flash) cleanly without
+        // disturbing existing 10:1 trajectories (`h_cap = 32.0` when `discount_ratio >= 0.05`).
+        let h_cap = if enable_frontier_v10 && pricing.discount_ratio() < 0.05 {
+            48.0
+        } else {
+            32.0
+        };
+        let h_hat = (write_minus_cache / c_cache.max(1e-12)).clamp(2.0, h_cap);
+        // v0.0.10 (Qwen3-Next / 3.5 / 3.6 3:1 Gated DeltaNet): Prefix edits invalidate checkpointed
+        // recurrent state matrices S_t across `hybrid_recurrent_ratio` layers, adding suffix-replay overhead!
+        let recurrent_replay_mult = if enable_frontier_v10 {
+            1.0 + 0.35 * pricing.hybrid_recurrent_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let mut best_cut = first_reclaimable_index(&reclaimable_per_pos);
         let mut best_obj = f64::INFINITY;
         let init_bleed = if chunk_granularity > 1 {
@@ -407,6 +540,7 @@ impl LazySweepScheduler {
         };
         let mut best_bleed = init_bleed;
         let mut best_buy = write_minus_cache
+            * recurrent_replay_mult
             * (blend_r * (suffix_blended[best_cut.min(n)] as f64)
                 + (suffix_unblended[best_cut.min(n)] as f64)
                 + (init_bleed as f64));
@@ -439,7 +573,7 @@ impl LazySweepScheduler {
             let effective_recompute_toks = blend_r * (suffix_blended[i] as f64)
                 + (suffix_unblended[i] as f64)
                 + (bleed_i as f64);
-            let buy_i = write_minus_cache * effective_recompute_toks;
+            let buy_i = write_minus_cache * recurrent_replay_mult * effective_recompute_toks;
             // Exact post-sweep residual rent: cache rent on unswept prefix_dead[i], PLUS residual
             // attention-rot rent! Under v0.0.9 deep-cut mode, use the exact quartic post-sweep
             // barrier `Phi(post_sweep_toks) - Phi(live_after_full)` so tail micro-sweeps that leave

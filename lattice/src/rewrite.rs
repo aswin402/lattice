@@ -447,4 +447,208 @@ impl RewriteEngine {
         }
         Ok(())
     }
+
+    /// v0.0.10 (Tongyi `AgentFold` `arXiv:2510.24699`): Two-Scale Deterministic Range Folding.
+    /// - `FoldScale::Granular`: compresses a single turn/range while preserving fine local anchors
+    ///   (up to 8 symbols + up to 6 artifact hashes).
+    /// - `FoldScale::Deep`: consolidates an entire resolved multi-step sub-task or failed-then-fixed
+    ///   range `[i, j]` into a single compact typed capsule (net SSA writes + exit state + Merkle refs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_two_scale_fold(
+        ledger: &mut DagLedger,
+        merkle: &MerkleStore,
+        ingress: &IngressGate,
+        region_id: u64,
+        region_nodes: &[NodeId],
+        resolved_targets: Vec<String>,
+        live_state_delta: BTreeMap<String, SsaVersion>,
+        pinned_set: &HashSet<NodeId>,
+        scale: crate::types::FoldScale,
+        intra_dispersion: f64,
+        centroid_terms: Vec<(String, f64)>,
+    ) -> Result<Option<(FoldNode, usize)>> {
+        let res = Self::apply_region_fold_with_stats(
+            ledger,
+            merkle,
+            ingress,
+            region_id,
+            region_nodes,
+            resolved_targets,
+            live_state_delta,
+            pinned_set,
+            intra_dispersion,
+            centroid_terms,
+        )?;
+        let Some((mut fold, reclaimed)) = res else {
+            return Ok(None);
+        };
+        let scale_tag = match scale {
+            crate::types::FoldScale::Granular => "GRANULAR",
+            crate::types::FoldScale::Deep => "DEEP",
+        };
+        if scale == crate::types::FoldScale::Deep {
+            fold.merkle_refs.truncate(4);
+            fold.summary_line = format!(
+                "[{scale_tag}] region#{} | deep_capsule(nodes={}, refs={})",
+                fold.region_id,
+                fold.folded_nodes.len(),
+                fold.merkle_refs.len()
+            );
+        } else {
+            fold.summary_line = format!("[{scale_tag}] {}", fold.summary_line);
+        }
+        fold.token_count = ingress.estimate_tokens(&fold.render_text());
+        Ok(Some((fold, reclaimed)))
+    }
+
+    /// v0.0.10 (Tongyi `IterResearch` `arXiv:2511.07327` + DeepSeek-V3.2 BrowseComp):
+    /// Zero-LLM Deterministic Markovian Horizon Reset (`MaterializeMode::MarkovReset`).
+    ///
+    /// Flushes all non-pinned historical `ToolSpan`s across `[1..keep_tail_start)` into ultra-compact
+    /// lossless Merkle stubs and compiles a structured, hallucination-free Markovian State Capsule
+    /// directly from live SSA files, grounded decisions, active DOX contracts, Host Backstops, and
+    /// unresolved errors — scaling cleanly to 500–5,000+ turn horizons with zero auxiliary LLMs!
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_markov_horizon_reset(
+        ledger: &mut DagLedger,
+        merkle: &MerkleStore,
+        ingress: &IngressGate,
+        pinned_set: &HashSet<NodeId>,
+        killed_info: &BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
+        keep_recent_tail: usize,
+        goal_summary: &str,
+        live_files: &BTreeMap<String, SsaVersion>,
+        grounded_decisions: &[String],
+        pending_asks: &[String],
+    ) -> Result<(String, RewriteAudit)> {
+        let lineage = ledger.active_lineage_ids();
+        let tail_start = lineage.len().saturating_sub(keep_recent_tail.max(2));
+        let mut flush_targets: HashSet<NodeId> = HashSet::new();
+        for &id in lineage.iter().take(tail_start) {
+            if !pinned_set.contains(&id) {
+                flush_targets.insert(id);
+            }
+        }
+        let audit = Self::apply_sweep_rewrites_v9(
+            ledger,
+            merkle,
+            ingress,
+            1,
+            pinned_set,
+            killed_info,
+            &flush_targets,
+            true,
+        )?;
+        let files_line: Vec<String> = live_files
+            .iter()
+            .take(12)
+            .map(|(k, v)| format!("{k}@{v}"))
+            .collect();
+        let dec_line: Vec<String> = grounded_decisions.iter().take(6).cloned().collect();
+        let asks_line: Vec<String> = pending_asks.iter().take(6).cloned().collect();
+        let capsule = format!(
+            "[LATTICE_MARKOV_STATE_CAPSULE flushed_spans={} reclaimed_toks={}]\nGoal: {}\nLiveSSA({}): {}\nGroundedDecisions({}): {}\nPendingAsks({}): {}",
+            audit.r_kill_applied + audit.r_stub_applied,
+            audit.tokens_reclaimed,
+            goal_summary,
+            live_files.len(),
+            if files_line.is_empty() { "-".to_string() } else { files_line.join(", ") },
+            grounded_decisions.len(),
+            if dec_line.is_empty() { "-".to_string() } else { dec_line.join(" ; ") },
+            pending_asks.len(),
+            if asks_line.is_empty() { "-".to_string() } else { asks_line.join(" ; ") },
+        );
+        Ok((capsule, audit))
+    }
+
+    /// v0.0.10 (Adapted from `QwenLM/Qwen-Agent` 5-stage deterministic ladder S1–S5):
+    /// Ordered final-pass hard-budget safety invariant enforcer guaranteeing total active tokens
+    /// fit strictly under `hard_usable_budget` in O(n) without violating Zone 0, atomic `ToolSpan`
+    /// pairing, or `S_pin`:
+    /// - S1: Stub killed/superseded spans oldest-first
+    /// - S2: Stub non-pinned historical `Full`/`Crushed` spans oldest-first
+    /// - S3: Stub remaining non-pinned recent spans (except latest turn)
+    pub fn enforce_hard_budget_s1_s5(
+        ledger: &mut DagLedger,
+        merkle: &MerkleStore,
+        ingress: &IngressGate,
+        pinned_set: &HashSet<NodeId>,
+        killed_info: &BTreeMap<NodeId, (ResourceKey, SsaVersion)>,
+        hard_usable_budget: usize,
+    ) -> Result<RewriteAudit> {
+        let lineage = ledger.active_lineage_ids();
+        let cur_tokens: usize = lineage
+            .iter()
+            .filter_map(|id| ledger.get(*id))
+            .map(|n| n.active_token_count())
+            .sum();
+        if cur_tokens <= hard_usable_budget {
+            return Ok(RewriteAudit::default());
+        }
+
+        // S1: Stub killed/superseded spans first.
+        let mut s1_targets: HashSet<NodeId> = HashSet::new();
+        for &id in &lineage {
+            if killed_info.contains_key(&id) && !pinned_set.contains(&id) {
+                s1_targets.insert(id);
+            }
+        }
+        let mut total_audit = Self::apply_sweep_rewrites_v9(
+            ledger,
+            merkle,
+            ingress,
+            1,
+            pinned_set,
+            killed_info,
+            &s1_targets,
+            true,
+        )?;
+        let after_s1: usize = lineage
+            .iter()
+            .filter_map(|id| ledger.get(*id))
+            .map(|n| n.active_token_count())
+            .sum();
+        if after_s1 <= hard_usable_budget {
+            return Ok(total_audit);
+        }
+
+        // S2–S3: Progressively stub oldest non-pinned Full/Crushed ToolSpans until budget satisfied!
+        let mut excess = after_s1.saturating_sub(hard_usable_budget);
+        let mut s2_targets: HashSet<NodeId> = HashSet::new();
+        let protect_tail = lineage.len().saturating_sub(1);
+        for &id in lineage.iter().take(protect_tail) {
+            if excess == 0 {
+                break;
+            }
+            if pinned_set.contains(&id) {
+                continue;
+            }
+            if let Some(node) = ledger.get(id) {
+                if node.is_full_tool_span() {
+                    let reclaim = node.active_token_count().saturating_sub(44);
+                    if reclaim > 0 {
+                        s2_targets.insert(id);
+                        excess = excess.saturating_sub(reclaim);
+                    }
+                }
+            }
+        }
+        if !s2_targets.is_empty() {
+            let a2 = Self::apply_sweep_rewrites_v9(
+                ledger,
+                merkle,
+                ingress,
+                1,
+                pinned_set,
+                killed_info,
+                &s2_targets,
+                true,
+            )?;
+            total_audit.r_kill_applied += a2.r_kill_applied;
+            total_audit.r_stub_applied += a2.r_stub_applied;
+            total_audit.tokens_reclaimed += a2.tokens_reclaimed;
+            total_audit.potential_after = a2.potential_after;
+        }
+        Ok(total_audit)
+    }
 }

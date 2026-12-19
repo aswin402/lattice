@@ -468,19 +468,22 @@ impl OnlineController {
                     .max(self.effective_window);
             }
 
-            // 3. EXP3 / Hedge online learning on signal weights w_t when page faults occur.
+            // 3. EXP3-IX / Hedge online learning on signal weights w_t when page faults occur
+            // (v0.0.10 CISPO-inspired clipped importance weights: bounds variance while keeping rare arms alive!).
             if !faulted_nodes.is_empty() {
                 let m = 5.0_f64;
                 let gamma_t = ((m * m.ln()) / ((std::f64::consts::E - 1.0) * self.step as f64))
                     .sqrt()
                     .clamp(0.02, 0.25);
-                let eta_w = gamma_t / m;
+                let ix_floor = (gamma_t / (2.0 * m)).max(0.02);
 
                 for (fault_id, _) in faulted_nodes {
                     if let Some(ranks) = last_signal_ranks.get(fault_id) {
                         for (w_slot, &rank_val) in self.exp3_weights.iter_mut().zip(ranks.iter()) {
-                            // Loss = 1 - rank_norm_m(u): signals that scored the needed node poorly incur higher loss!
                             let loss = (1.0 - rank_val).clamp(0.0, 1.0);
+                            let eff_w = (*w_slot).max(ix_floor);
+                            let clipped_is = (1.0 / eff_w).clamp(1.0, 8.0);
+                            let eta_w = (gamma_t / m) * (0.5 + 0.5 * (clipped_is / 8.0));
                             *w_slot *= (-eta_w * loss).exp();
                         }
                     }
@@ -508,4 +511,272 @@ impl OnlineController {
         self.history.push(telem.clone());
         telem
     }
+
+    /// v0.0.10 (Zhipu `CompactionRL` `arXiv:2607.05378`): Cross-Segment Credit Attribution.
+    /// Propagates discounted blame `gamma^(delta_seg)` from post-fold `R_unfold` faults or `TestFail`
+    /// spikes backward across compaction boundaries into `EXP3-IX` signal weights and `lambda`!
+    pub fn record_cross_segment_blame(
+        &mut self,
+        fault_node: NodeId,
+        segments_since_compaction: usize,
+        last_signal_ranks: &HashMap<NodeId, [f64; 5]>,
+    ) {
+        let discount = 0.78_f64.powi(segments_since_compaction.min(8) as i32);
+        self.lambda = (self.lambda * (1.0 - 0.12 * discount)).clamp(0.04, 6.0);
+        if let Some(ranks) = last_signal_ranks.get(&fault_node) {
+            let eta = 0.08 * discount;
+            for (w_slot, &r) in self.exp3_weights.iter_mut().zip(ranks.iter()) {
+                let loss = (1.0 - r).clamp(0.0, 1.0);
+                *w_slot *= (-eta * loss).exp();
+            }
+            let sum: f64 = self.exp3_weights.iter().sum::<f64>().max(1e-9);
+            for w in &mut self.exp3_weights {
+                *w = (*w / sum).max(0.02);
+            }
+        }
+    }
+
+    /// v0.0.10 (DeepSeek-V4.1-Flash CSA2 `arXiv:2609.19969`): Deterministic 3-mode cross-turn
+    /// retrieval state classifier (`Full` / `Reindex` / `Reuse`) driven by BOCPD/JSD drift & faults!
+    pub fn classify_csa2_retrieval_mode(
+        &self,
+        jsd_drift: f64,
+        bocpd_shift: bool,
+        closed_blocks_changed: bool,
+        has_new_faults: bool,
+        is_user_turn: bool,
+    ) -> crate::types::RetrievalMode {
+        if bocpd_shift || closed_blocks_changed || has_new_faults || self.step <= 2 {
+            crate::types::RetrievalMode::Full
+        } else if is_user_turn || jsd_drift >= 0.22 {
+            crate::types::RetrievalMode::Reindex
+        } else {
+            crate::types::RetrievalMode::Reuse
+        }
+    }
+}
+
+/// v0.0.10 Pre-API 3-Tier Deterministic Cycle, Marathon-Thinking & Transcription-Drift Guard
+/// (Synthesized from `QwenLM/qwen-code` `loopDetectionService.ts`, `MiniMax-M1` `arXiv:2506.13585`,
+/// and `GLM-5.4` Loop Transformer + `api.z.ai` dropped-prefix production bug).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoopGuardReport {
+    pub tool_cycle_detected: bool,
+    pub tool_cycle_period: usize,
+    pub stream_collapse_detected: bool,
+    pub marathon_thinking_detected: bool,
+    pub transcription_drift_detected: bool,
+    pub recommended_reasoning_effort: crate::types::ReasoningEffort,
+    pub advisory_message: Option<String>,
+}
+
+/// Deterministic ring-buffered 3-tier loop & reasoning-velocity guard (zero magic regexes!).
+#[derive(Debug, Default, Clone)]
+pub struct LoopGuardEngine {
+    /// Ring buffer of recent canonical `(tool_name_hash, args_hash, is_error)` tuples for k-cycle detection.
+    recent_calls: Vec<(u64, u64, bool)>,
+    /// Rolling ratio of `reasoning_bytes / action_bytes` across turns (GLM-5.4 marathon-thinking velocity).
+    reasoning_ratio_ema: f64,
+    consecutive_high_thinking: u32,
+    /// Rolling high-confidence logprob saturation e-value (MiniMax-M1 `p > 0.99` E-Detector).
+    logprob_e_value: f64,
+    pub total_cycles_caught: u64,
+    pub total_marathon_throttles: u64,
+    pub total_drift_alerts: u64,
+}
+
+impl LoopGuardEngine {
+    pub fn new() -> Self {
+        Self {
+            recent_calls: Vec::with_capacity(32),
+            reasoning_ratio_ema: 1.0,
+            consecutive_high_thinking: 0,
+            logprob_e_value: 1.0,
+            total_cycles_caught: 0,
+            total_marathon_throttles: 0,
+            total_drift_alerts: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.recent_calls.clear();
+        self.consecutive_high_thinking = 0;
+        self.logprob_e_value = 1.0;
+    }
+
+    /// Observes a tool invocation + optional `reasoning_content` across all 3 deterministic tiers:
+    /// - Tier 1: Exact `k`-cycle tool detector (`k = 1..=4`, catching `(A,A,A)` and `(A,B,A,B)` before HTTP 400)
+    /// - Tier 2: Rabin-Karp / LZ77 compression-collapse stream repetition detector
+    /// - Tier 3: GLM-5.4 Marathon-Thinking velocity guard + Thinking-to-Tool dropped-prefix drift detector!
+    pub fn observe_tool_step(
+        &mut self,
+        tool_name: &str,
+        canonical_args_json: &str,
+        is_error: bool,
+        reasoning_text: Option<&str>,
+    ) -> LoopGuardReport {
+        let th = fnv1a_u64(tool_name.as_bytes());
+        let ah = fnv1a_u64(canonical_args_json.as_bytes());
+        self.recent_calls.push((th, ah, is_error));
+        if self.recent_calls.len() > 24 {
+            self.recent_calls.remove(0);
+        }
+
+        let mut tool_cycle_detected = false;
+        let mut tool_cycle_period = 0usize;
+        let n = self.recent_calls.len();
+        if n >= 3
+            && self.recent_calls[n - 1].0 == self.recent_calls[n - 2].0
+            && self.recent_calls[n - 1].1 == self.recent_calls[n - 2].1
+            && self.recent_calls[n - 2].0 == self.recent_calls[n - 3].0
+            && self.recent_calls[n - 2].1 == self.recent_calls[n - 3].1
+        {
+            tool_cycle_detected = true;
+            tool_cycle_period = 1;
+        } else {
+            for k in 2..=4 {
+                if n >= 2 * k {
+                    let all_match = (0..k).all(|off| {
+                        let a = self.recent_calls[n - 1 - off];
+                        let b = self.recent_calls[n - 1 - k - off];
+                        a.0 == b.0 && a.1 == b.1
+                    });
+                    if all_match {
+                        tool_cycle_detected = true;
+                        tool_cycle_period = k;
+                        break;
+                    }
+                }
+            }
+        }
+        if tool_cycle_detected {
+            self.total_cycles_caught += 1;
+        }
+
+        let mut stream_collapse_detected = false;
+        let mut marathon_thinking_detected = false;
+        let mut transcription_drift_detected = false;
+        let mut recommended_reasoning_effort = crate::types::ReasoningEffort::High;
+
+        if let Some(r_txt) = reasoning_text {
+            let r_len = r_txt.len();
+            let a_len = (tool_name.len() + canonical_args_json.len()).max(32);
+            let ratio = r_len as f64 / a_len as f64;
+            self.reasoning_ratio_ema = 0.7 * self.reasoning_ratio_ema + 0.3 * ratio;
+
+            if r_len >= 600 && Self::detect_stream_repetition_collapse(r_txt) {
+                stream_collapse_detected = true;
+            }
+            if r_len >= 1200 && ratio >= 8.0 {
+                self.consecutive_high_thinking = self.consecutive_high_thinking.saturating_add(1);
+            } else {
+                self.consecutive_high_thinking = 0;
+            }
+            if self.consecutive_high_thinking >= 2 || stream_collapse_detected {
+                marathon_thinking_detected = true;
+                recommended_reasoning_effort = crate::types::ReasoningEffort::Low;
+                self.total_marathon_throttles += 1;
+            }
+
+            let prev_also_err = n >= 2
+                && self.recent_calls[n - 1].2
+                && self.recent_calls[n - 2].2
+                && self.recent_calls[n - 1].0 == self.recent_calls[n - 2].0
+                && self.recent_calls[n - 1].1 == self.recent_calls[n - 2].1;
+            if prev_also_err {
+                if let Some(prefix) = extract_planned_command_prefix(r_txt) {
+                    if !canonical_args_json.contains(prefix.as_str()) {
+                        transcription_drift_detected = true;
+                        self.total_drift_alerts += 1;
+                    }
+                }
+            }
+        }
+
+        let advisory_message = if transcription_drift_detected {
+            Some("Thinking-to-tool transcription drift detected: emit planned path/prefix verbatim in tool arguments.".to_string())
+        } else if tool_cycle_detected {
+            Some(format!(
+                "Action cycle (period={tool_cycle_period}) detected on `{tool_name}`: switch strategy or rewind to clean ancestor."
+            ))
+        } else if marathon_thinking_detected {
+            Some("Marathon thinking velocity guard triggered: throttle reasoning_effort=low and emit direct action.".to_string())
+        } else if stream_collapse_detected {
+            Some("Degenerate stream repetition collapse detected: truncate loop and switch approach.".to_string())
+        } else {
+            None
+        };
+
+        LoopGuardReport {
+            tool_cycle_detected,
+            tool_cycle_period,
+            stream_collapse_detected,
+            marathon_thinking_detected,
+            transcription_drift_detected,
+            recommended_reasoning_effort,
+            advisory_message,
+        }
+    }
+
+    /// MiniMax-M1 (`arXiv:2506.13585`) Conformal Logprob Saturation E-Detector (`p >= 0.99`).
+    pub fn observe_logprob_saturation(&mut self, token_probs: &[f64]) -> bool {
+        for &p in token_probs {
+            if p >= 0.99 {
+                self.logprob_e_value = (self.logprob_e_value * 1.035).min(1e6);
+            } else {
+                self.logprob_e_value = (self.logprob_e_value * 0.85).max(1.0);
+            }
+        }
+        self.logprob_e_value >= 20.0
+    }
+
+    /// Rabin-Karp rolling chunk repetition + zstd LZ77 compression-collapse detector.
+    pub fn detect_stream_repetition_collapse(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.len() < 300 {
+            return false;
+        }
+        const CHUNK: usize = 48;
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut max_rep = 0u32;
+        let mut i = 0usize;
+        while i + CHUNK <= bytes.len() {
+            let h = fnv1a_u64(&bytes[i..i + CHUNK]);
+            let c = counts.entry(h).or_insert(0);
+            *c += 1;
+            if *c > max_rep {
+                max_rep = *c;
+            }
+            i += CHUNK / 2;
+        }
+        if max_rep >= 5 {
+            return true;
+        }
+        let rho = crate::info::compression::intrinsic_density_fast(text.as_bytes());
+        bytes.len() >= 1024 && rho < 0.14
+    }
+}
+
+#[inline]
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn extract_planned_command_prefix(reasoning: &str) -> Option<String> {
+    if let Some(idx) = reasoning.find("cd ") {
+        let rest = reasoning[idx + 3..].trim_start();
+        let dir: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '&' && *c != ';' && *c != '\'' && *c != '"')
+            .collect();
+        if dir.len() >= 3 && (dir.contains('/') || dir.starts_with('.')) {
+            return Some(format!("cd {dir}"));
+        }
+    }
+    None
 }

@@ -1,10 +1,10 @@
 # Agent Harness Tools, Features & Provider Adapters
 
-LATTICE ships as a complete context runtime—not just an eviction algorithm—providing **33 SDK context tools**, **34 universal-namespace MCP tools**, a **multi-tenant HTTP/1.1 reverse proxy**, dynamic stream rules, multi-agent isolation guards, and **9 provider protocol adapters** required by modern AI agent harnesses.
+LATTICE ships as a complete context runtime—not just an eviction algorithm—providing **36 SDK context tools**, **37 universal-namespace MCP tools**, a **multi-tenant HTTP/1.1 reverse proxy**, dynamic stream rules, multi-agent isolation guards, and **13 provider protocol adapters** required by modern AI agent harnesses.
 
 ---
 
-## 1. Exposed Context Tool Suite (`HarnessToolCall`, 33 SDK Tools)
+## 1. Exposed Context Tool Suite (`HarnessToolCall`, 36 SDK Tools)
 
 Invoke any tool via `LatticeEngine::execute_tool(call)`:
 
@@ -42,8 +42,11 @@ Invoke any tool via `LatticeEngine::execute_tool(call)`:
 | `ValidateOkfBundle { root_dir }` | Near-linear | Validates an OKF v0.3 Markdown+YAML knowledge bundle directory with strict canonical symlink containment |
 | `IngestOkfBundle { root_dir }` | Near-linear | Parses and ingests a validated OKF v0.3 bundle into LATTICE (contracts, `GlossaryGraph`, `TrustLattice`, `BitemporalIndex`, footnote DRed premises & `DecisionLedger`) |
 | `ExportOkfBundle { output_dir }` | Near-linear | Exports active LATTICE contracts, grounded decisions, glossary links, and verified lessons into a compliant OKF v0.3 directory bundle with `x-*` metadata preserved |
+| `EvaluateSubagentSplit { access_mode, requested_write_paths, estimated_trace_tokens, estimated_handoff_tokens, estimated_brief_tokens }` | $O(|R|)$ | Analytical DeepSeek-V3.2 / MiniMax Subagent Split Gate weighing context-isolation benefit $\gamma_{\text{rot}}(u)$ against briefing/coordination/prefix-rebuild tax and write-lock conflicts |
+| `TriggerMarkovReset { keep_recent_tail }` | Near-linear | Executes an *IterResearch*-inspired zero-LLM deterministic Markovian horizon reset into a lossless `MARKOV_STATE_CAPSULE` while preserving `PendingUserAsks` Host Backstops & pinned invariants |
+| `InspectLoopAndBackstops` | $O(1)$ | Returns live 3-tier `LoopGuardReport` ($k$-cycles, LZ77 collapse, marathon-thinking velocity, transcription drift), pending/completed Host Backstops, active plan items, and subagent statuses |
 
-*(Total: 33 `HarnessToolCall` variants — counting `PinInvariant` and `UnpinInvariant` separately.)*
+*(Total: 36 `HarnessToolCall` variants — counting `PinInvariant` and `UnpinInvariant` separately.)*
 
 ---
 
@@ -77,14 +80,18 @@ Eliminates MAST multi-agent failure modes (`FC2`, `FM-1.3`, Cosmic Stack `#74`, 
 
 ## 4. Universal Provider Protocol Adapters (`features/adapters.rs`)
 
-`ProtocolAdapter::render()` and `render_with_options()` adapt the canonical DAG view for **9 target provider grammars**, followed by an $O(n)$ pre-flight validator (`verify_rendered`) guaranteeing 0% HTTP 400 crashes:
+`ProtocolAdapter::render()` and `render_with_options()` adapt the canonical DAG view for **13 target provider grammars** (17 `--model` presets), followed by an $O(n)$ pre-flight validator (`verify_rendered`) guaranteeing 0% HTTP 400 crashes:
 
 | `ProviderKind` | Role & Tool Grammar | Reasoning Lifecycle | Caching Behavior |
 | :--- | :--- | :--- | :--- |
-| `Anthropic` | Strict role alternation; `tool_result` in `user`; non-empty text | Opaque signed `thinking` preserved cleanly | Explicit `cache_control` breakpoints on Zone 0 + pre-tail history |
+| `Anthropic` | Strict role alternation; `tool_result` in `user`; non-empty text | Opaque signed `thinking` preserved cleanly | Explicit `cache_control` breakpoints on Zone 0 + pre-tail history; native `defer_loading` |
 | `OpenAiResponses` | `assistant` tool call + `tool` output | Opaque `encrypted_content` preserved verbatim | Automatic prefix cache (`>= 1024` tok, 128-tok chunks) |
 | `OpenAiChat` | Standard chat completions (`tool` role) | Stripped unless supported | Automatic prefix cache (`>= 1024` tok, 128-tok chunks) |
-| `DeepSeekV32` | Standard `tool` role | **Turn-scoped retention:** kept verbatim inside active `user_turn_epoch`, stripped cleanly on prior turns | 64-token automatic disk prefix cache |
+| `DeepSeekV32` | Standard `tool` role; proxy strips invalid sampling params in thinking mode | **Turn-scoped retention:** kept verbatim inside active `user_turn_epoch`, stripped cleanly on prior turns | 64-token automatic disk prefix cache (10:1 `V3.2`, 30:1 `V4-Pro`, 50:1 `V4.1-Flash` + `defer_loading`) |
+| `MiniMax` | Standard `tool` role; proxy enforces `reasoning_split: true` | **Interleaved Thinking** preserved across trajectory + piggybacked/amortized Ski-Rental clear | 16-tok MSA2/M4 blocks (16:1 discount on `M4`, 10:1 `M3`/`M3.1-Flash`) + TITO wire freeze |
+| `ZaiGlm` | Standard `tool` role; proxy enforces GLM-5.4 forced-thinking guard (`disabled` → `enabled` + `low`) | **Preserved Thinking** (`clear_thinking` governed by exact Ski-Rental crossover + piggybacked sweep) | 64-tok blocks (`GLM-4.7`/`5`/`5.4` 1M) + TITO verbatim wire-byte freeze |
+| `QwenDashScope` | Standard `tool` role + optional Qwen3-Coder XML (`format_qwen_xml_tool_call`) + `QWEN.md` contracts | Empty `<think>\n\n</think>` Jinja scaffolds stripped; substantive thinking Ski-Rental governed | Up to 4 explicit `cache_control` breakpoints + 10:1 cache discount + `defer_loading` |
+| `QwenHybridLinear` | Standard `tool` role + `QWEN.md` contracts | Empty `<think>\n\n</think>` stripped; higher Ski-Rental break-even accounting for recurrent replay | 75% Gated DeltaNet recurrent suffix-replay penalty (`1 + 0.35 * r_hyb`) in `LazySweep::evaluate_v10` |
 | `LmCachePrefix` | Standard OpenAI/vLLM chat grammar + rolling chunk-chain alignment | Preserved | 256-token chunk-aligned distributed prefix cache + HMAC-SHA256 `cache_salt` isolation |
 | `LmCacheBlend` | SSA/PDG-gated `LMCACHE_BLEND_SEPARATOR` (`"\n # # \n"`) framing around read-only decoupled chunks | Preserved | 256-token CacheBlend non-prefix KV reuse (`r = 0.15` HKVD recompute costing + `(u_eff^2).max(1 - r)` LazySweep clash floor) |
 | `BasinKVLocal` | Local paged-KV OpenAI/vLLM chat grammar + pricing-derived incumbent hysteresis | Preserved | `B = 16` fine-grained local paged KV blocks (`ModelSpec::basinkv_256k()`) |
@@ -93,17 +100,11 @@ Eliminates MAST multi-agent failure modes (`FC2`, `FM-1.3`, Cosmic Stack `#74`, 
 
 ---
 
-## 5. Drop-In 34-Tool Multi-Tenant MCP Server (`lattice mcp`) & HTTP Reverse Proxy (`lattice proxy`) (`v0.0.9`)
+## 5. Drop-In 37-Tool Multi-Tenant MCP Server (`lattice mcp`) & HTTP Reverse Proxy (`lattice proxy`) (`v0.0.10`)
 
-- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with `--model <preset>` selection (`anthropic-200k`, `openai-128k`, `deepseek-128k`, `local-32k`, `lmcache-prefix`, `lmcache-blend`, `portal-128k`), crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), and **universal per-call `namespace` isolation on all 34 MCP tools**:
-  - *Core Compression, Retrieval & Inspection:* `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_inspect_state`, `lattice_explain_attribution`, `lattice_forecast_budget`, `lattice_compact_with_focus`, `lattice_export_handoff`, `lattice_browse_context_tree`
+- **MCP JSON-RPC 2.0 Stdio Server (`lattice/src/server/mcp.rs`):** Implements MCP `2024-11-05` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) with 17 `--model <preset>` selections (`anthropic-200k`, `openai-128k`, `deepseek-128k`, `deepseek-v4-pro`, `deepseek-v41-flash`, `minimax-m4`, `minimax-m3`, `minimax-m31-flash`, `glm-47`, `glm-5`, `glm-54`, `qwen-dashscope`, `qwen-hybrid-linear`, `local-32k`, `lmcache-prefix`, `lmcache-blend`, `portal-128k`), crash-safe cross-restart `epistemic_state.json` persistence (`--state-dir`), and **universal per-call `namespace` isolation on all 37 MCP tools**:
+  - *Core Compression, Retrieval & Inspection:* `lattice_compress`, `lattice_fetch_artifact`, `lattice_search_session`, `lattice_discover_tools`, `lattice_inspect_state`, `lattice_explain_attribution`, `lattice_forecast_budget`, `lattice_compact_with_focus`, `lattice_trigger_markov_reset`, `lattice_inspect_loop_and_backstops`, `lattice_export_handoff`, `lattice_browse_context_tree`
   - *Code & Symbol Navigation:* `lattice_repo_map`, `lattice_list_symbols`, `lattice_read_symbol`
-  - *Pinning, DAG Branching & Subagent Orchestration:* `lattice_pin_invariant`, `lattice_unpin_invariant`, `lattice_pin_with_lease`, `lattice_list_pins`, `lattice_branch_context`, `lattice_switch_branch`, `lattice_rewind_context`, `lattice_merge_subagent_branch`, `lattice_spawn_subagent`, `lattice_commit_subagent_handoff`
+  - *Pinning, DAG Branching & Subagent Orchestration:* `lattice_pin_invariant`, `lattice_unpin_invariant`, `lattice_pin_with_lease`, `lattice_list_pins`, `lattice_branch_context`, `lattice_switch_branch`, `lattice_rewind_context`, `lattice_merge_subagent_branch`, `lattice_evaluate_subagent_split`, `lattice_spawn_subagent`, `lattice_commit_subagent_handoff`
   - *Contracts, Epistemic Memory, Erasure & OKF v0.3:* `lattice_register_contract`, `lattice_inspect_dox`, `lattice_record_decision`, `lattice_find_precedents`, `lattice_query_bitemporal`, `lattice_forget_semantic`, `lattice_inspect_profile`, `lattice_register_glossary_links`, `lattice_validate_okf_bundle`, `lattice_ingest_okf_bundle`, `lattice_export_okf_bundle`
-- **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages` (with accurate `tool_use_id -> tool_name` lookup), OpenAI/DeepSeek/vLLM `/v1/chat/completions`, and OpenAI `/v1/responses` with:
-  - `--model <preset>` pricing/window selection + 64 MiB HTTP body DoS cap
-  - Multi-tenant namespace isolation via `/ns/<namespace>/...` or `x-lattice-namespace`
-  - **Control & Telemetry Endpoints:** `GET /health`, `GET /lattice/stats`, `GET /lattice/attribution`, `POST /lattice/compact`, `POST /lattice/forget`, and `GET /lattice/artifact/<hash>?start_line=1&end_line=50`
-  - **CVE-2025-46570 Proxy-Side `cache_salt` Isolation (`--inject-cache-salt`, `--cache-salt-secret`):** Strips untrusted client salts and injects proxy-derived RFC 2104 HMAC-SHA256 `cache_salt`
-  - **Wire-Level Reverse-CAPTCHA Quarantine & `lmcache.skip_save`:** Screens tool outputs against Unicode Tags, Bidi overrides, UTS #39 confusables, Base64 smuggling, and entropy secrets, archiving raw payloads in `MerkleStore` and auto-injecting `kv_transfer_params["lmcache.skip_save"] = true`
-  - SHA-256 request idempotency deduplication (`x-idempotency-key`), multi-block Zone-0 DFA/diff hoisting (`stabilize_zone0_blocks`), memoized live-zone compression, SSE streaming passthrough, and fail-open advisory `POST /evict` to `lmcache.v1.api_server`.
+- **HTTP/1.1 Reverse Proxy (`lattice/src/server/proxy.rs`):** Intercepts Anthropic `/v1/messages`, OpenAI/DeepSeek/MiniMax/Z.ai/Qwen/vLLM `/v1/chat/completions`, and OpenAI `/v1/responses` with GLM-5.4 forced-thinking HTTP-400 protection, DeepSeek thinking sampling-param stripping, MiniMax `reasoning_split: true` injection, `--model <preset>` (all 17 presets), 64 MiB HTTP body cap, `/ns/<namespace>/...`, `/lattice/attribution`, `/lattice/compact`, `/lattice/forget`, CVE-2025-46570 HMAC-SHA256 `cache_salt`, wire-level quarantine + `lmcache.skip_save`, and fail-open LMCache `/evict`.

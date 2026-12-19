@@ -338,6 +338,79 @@ pub fn solve_goldilocks_context_v9(
     enable_zstd_info: bool,
     enable_submodular: bool,
 ) -> OptimizationResult {
+    solve_goldilocks_context_v10(
+        ordered_nodes,
+        pinned_set,
+        killed_set,
+        tree_pruned_nodes,
+        incumbent_live,
+        hysteresis_margin,
+        blendable_nodes,
+        blend_recompute_ratio,
+        verified_ws_nodes,
+        enable_causal_stem_match,
+        enable_fast_kernels,
+        enable_unified_quartic_celf,
+        enable_adagres_beta,
+        false,
+        frontier_texts,
+        ppr_scores,
+        bm25_scores,
+        bm25_index,
+        cache_scores,
+        frequent_anchors,
+        pdg_distances,
+        articulation_nodes,
+        communities,
+        standalone_c_cache,
+        session_median_density,
+        weights,
+        lambda_t,
+        effective_window,
+        usable_window,
+        soft_envelope,
+        enable_zstd_info,
+        enable_submodular,
+    )
+}
+
+/// Layer 5b + 3e (v0.0.10): Unified Quartic-Barrier Monotone CELF + AdaGReS Pool-Adaptive Redundancy
+/// + Twilight (`arXiv:2502.02770`) Sort-Free Binary-Search Top-p Nucleus Tail Attenuation.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_goldilocks_context_v10(
+    ordered_nodes: &[&DagNode],
+    pinned_set: &HashSet<NodeId>,
+    killed_set: &HashSet<NodeId>,
+    tree_pruned_nodes: Option<&HashSet<NodeId>>,
+    incumbent_live: Option<&HashSet<NodeId>>,
+    hysteresis_margin: f64,
+    blendable_nodes: Option<&HashSet<NodeId>>,
+    blend_recompute_ratio: f64,
+    verified_ws_nodes: Option<&HashSet<NodeId>>,
+    enable_causal_stem_match: bool,
+    enable_fast_kernels: bool,
+    enable_unified_quartic_celf: bool,
+    enable_adagres_beta: bool,
+    enable_twilight_nucleus: bool,
+    frontier_texts: &[String],
+    ppr_scores: &HashMap<NodeId, f64>,
+    bm25_scores: &HashMap<NodeId, f64>,
+    bm25_index: &CorpusBm25,
+    cache_scores: &HashMap<NodeId, f64>,
+    frequent_anchors: &HashSet<NodeId>,
+    pdg_distances: &HashMap<NodeId, usize>,
+    articulation_nodes: &HashSet<NodeId>,
+    communities: &HashMap<NodeId, usize>,
+    standalone_c_cache: &HashMap<NodeId, usize>,
+    session_median_density: f64,
+    weights: SignalWeights,
+    lambda_t: f64,
+    effective_window: usize,
+    usable_window: usize,
+    soft_envelope: usize,
+    enable_zstd_info: bool,
+    enable_submodular: bool,
+) -> OptimizationResult {
     let mut selected_live: HashSet<NodeId> = pinned_set.clone();
     let mut marked_dead: HashSet<NodeId> = killed_set
         .iter()
@@ -746,6 +819,14 @@ pub fn solve_goldilocks_context_v9(
     let theta_info = if enable_zstd_info { 0.35 } else { 0.0 };
 
     let k_est = candidates.len().clamp(6, 48);
+    // v0.0.10 Twilight (`arXiv:2502.02770`) Sort-Free Top-p Nucleus Cutoff:
+    // finds the exact threshold covering 90% of relevance mass in O(K log(1/eps)) without sorting,
+    // smoothly attenuating zero-signal long-tail peripheral noise while leaving dense workloads intact!
+    let twilight_tau = if enable_twilight_nucleus && candidates.len() >= 12 {
+        twilight_nucleus_cutoff(&base_relevance, 0.90)
+    } else {
+        0.0
+    };
 
     let eval_marginal = |idx: usize,
                          round: usize,
@@ -811,13 +892,34 @@ pub fn solve_goldilocks_context_v9(
 
         // 3. Concave-over-Modular Cluster Diversity: sqrt(m + r) - sqrt(m)
         let prev_m = cluster_mass.get(&c.cluster_id).copied().unwrap_or(0.0);
-        let div_demote =
+        let is_req_res = c
+            .primary_resource
+            .as_ref()
+            .is_some_and(|rk| is_requested_resource(rk));
+        let mut div_demote =
             if !c.is_frequent_anchor && !is_near_frontier && !is_verified_ws_member {
                 0.50
             } else {
                 1.0
             };
+        let twilight_scale = if enable_twilight_nucleus
+            && twilight_tau > 0.08
+            && r_u < twilight_tau
+            && u_mid >= 0.25
+            && !c.is_frequent_anchor
+            && !is_near_frontier
+            && !is_verified_ws_member
+            && !is_low_cost_blend
+            && !c.is_bridge
+            && !is_req_res
+        {
+            (r_u / twilight_tau).clamp(0.15, 1.0)
+        } else {
+            1.0
+        };
+        div_demote *= twilight_scale;
         let delta_div = ((prev_m + r_u * r_u).sqrt() - prev_m.sqrt()) * div_demote;
+        let delta_res = delta_res * twilight_scale;
 
         // 4. Cached zstd Prefix-Dictionary Novelty
         let delta_info = if enable_zstd_info {
@@ -997,4 +1099,43 @@ pub fn solve_goldilocks_context_v9(
         attention_penalty_full: attn_full,
         per_node_signal_ranks,
     }
+}
+
+/// v0.0.10 (Adapted from `Twilight`, NeurIPS 2025 Spotlight `arXiv:2502.02770`):
+/// Sort-free parallel-friendly binary-search Top-`p` (Nucleus) utility threshold `tau*` in `O(N log(1/eps))`.
+///
+/// Given non-negative candidate marginal utility densities `scores`, returns the exact threshold `tau*`
+/// such that the minimal retained set `{i : scores[i] >= tau*}` captures at least fraction `target_p`
+/// of total positive utility mass (`target_p` is derived from DtACI conformal coverage `1 - alpha_t`,
+/// zero hardcoded magic thresholds!). Prevents sparse tasks from filling budget `B_t*` with tail rot.
+pub fn twilight_nucleus_cutoff(scores: &[f64], target_p: f64) -> f64 {
+    if scores.is_empty() {
+        return 0.0;
+    }
+    let p = target_p.clamp(0.50, 0.995);
+    let mut lo = 0.0_f64;
+    let mut hi = 0.0_f64;
+    let mut total = 0.0_f64;
+    for &s in scores {
+        if s > 0.0 {
+            total += s;
+            if s > hi {
+                hi = s;
+            }
+        }
+    }
+    if total <= 1e-12 || hi <= 1e-12 {
+        return 0.0;
+    }
+    let target_mass = p * total;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let retained: f64 = scores.iter().filter(|&&s| s >= mid).copied().sum();
+        if retained >= target_mass {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }

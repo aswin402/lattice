@@ -61,7 +61,7 @@ fn synthetic_verbose_log(repeat_blocks: usize, needle_line: usize, error_msg: &s
     out
 }
 
-/// Generates all 20 comprehensive benchmark workloads (W1-W20).
+/// Generates all 24 comprehensive benchmark workloads (W1-W24).
 pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     let mut list = vec![
         build_w1_long_refactor(ModelSpec::anthropic_200k()),
@@ -102,6 +102,14 @@ pub fn generate_all_workloads() -> Vec<BenchmarkWorkload> {
     list.push(build_w19_gradual_drift_bocpd(ModelSpec::deepseek_128k()));
     // W20: Obfuscated Indirect Injection (Unicode Tags, Bidi, ZWSP, UTS #39 Homoglyphs, Base64) & Deep Semantic Erasure.
     list.push(build_w20_obfuscated_security_erasure(ModelSpec::anthropic_200k()));
+    // W21: DeepSeek Engram Static Boilerplate Offloading, Surjective N-Gram Phrase Memory & 50:1 Prefix Economics.
+    list.push(build_w21_engram_boilerplate(ModelSpec::deepseek_v41_flash()));
+    // W22: GLM-5.4 Forced-Thinking Economics & Cache-Safe Multimodal Frame Tiering (0 Per-Turn KV Busts).
+    list.push(build_w22_frontier_thinking_media(ModelSpec::glm_54_1m()));
+    // W23: Qwen Hybrid Gated-DeltaNet + CSA2 Reuse/Reindex/Full + DSA ReLU/KL + NSA/MSA2 + V4 HCA Backbone.
+    list.push(build_w23_hybrid_deltanet_csa2(ModelSpec::qwen_hybrid_linear_256k()));
+    // W24: MiniMax-M4 Host Backstops, 3-Tier Loop Guards (k-Cycle, Marathon Thinking, Drift) & Skip-Obs BOCPD.
+    list.push(build_w24_loop_and_backstops(ModelSpec::minimax_m4()));
     list
 }
 
@@ -3852,6 +3860,628 @@ pub fn build_w20_obfuscated_security_erasure(model: ModelSpec) -> BenchmarkWorkl
         steps,
         step_needles,
         step_forbidden_needles: step_forbidden,
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W21: DeepSeek Engram Static Boilerplate Offloading, Surjective N-Gram Phrase Memory & 50:1 Economics.
+pub fn build_w21_engram_boilerplate(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Preserve Token-Guard-V2 and Circuit-Breaker-7 diagnostics while offloading static SDK headers".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    let boilerplate_hdr = concat!(
+        "=== ENTERPRISE BUILD HARNESS RUNTIME v9.4.2 (LICENSE: APACHE-2.0) ===\n",
+        "Copyright (c) 2024-2026 Distributed Systems Foundation. All rights reserved.\n",
+        "Toolchain: rustc 1.86.0-stable | target=x86_64-unknown-linux-gnu | profile=release-lto\n",
+        "Sandbox: deterministic-offline-hermetic | telemetry=disabled | cache=content-addressed\n",
+        "Notice: Repeating static SDK banner emitted by every subprocess runner invocation.\n",
+        "Standard compliance notice: audit logs archived to immutable regional bucket eu-west-1.\n",
+        "=======================================================================\n",
+    );
+    let boilerplate_ftr = concat!(
+        "--- END HERMETIC RUNNER ENVELOPE (EXIT HOOKS COMPLETED CLEANLY) ---\n",
+        "Telemetry digest: 0 bytes uploaded | wall-clock policy: nominal\n",
+        "Runner metadata: container_image=sha256:9f8e7d6c5b4a3210 | cpus=16\n",
+        "Workspace cleanliness check: verified immutable lockfile integrity\n",
+    );
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Audit the Token-Guard-V2 authentication middleware and Circuit-Breaker-7 retry coordinator across CI build runs.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Plant early core files with hyphenated/cased compound multi-token identifiers
+    let guard_key = ResourceKey::file("src/token_guard.rs");
+    let guard_code = format!(
+        "{}\npub const GUARD_SIG: &str = \"Token-Guard-V2\";\npub fn enforce_token_guard_v2() -> bool {{ true }}\n",
+        synthetic_code_file("token_guard", 1, 22)
+    );
+    let guard_hash = MerkleStore::hash_bytes(guard_code.as_bytes());
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w21_{cid}"),
+            tool_name: "read_file".to_string(),
+            args_json: json!({"path": "src/token_guard.rs"}),
+            raw_output: guard_code,
+            effects: vec![ToolEffect::Read {
+                key: guard_key.clone(),
+                content_hash: guard_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [guard_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    cid += 1;
+
+    let breaker_key = ResourceKey::file("src/circuit_breaker.rs");
+    let breaker_code = format!(
+        "{}\npub const BREAKER_SIG: &str = \"Circuit-Breaker-7\";\npub fn trip_circuit_breaker_7() -> u32 {{ 7 }}\n",
+        synthetic_code_file("circuit_breaker", 1, 22)
+    );
+    let breaker_hash = MerkleStore::hash_bytes(breaker_code.as_bytes());
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w21_{cid}"),
+            tool_name: "read_file".to_string(),
+            args_json: json!({"path": "src/circuit_breaker.rs"}),
+            raw_output: breaker_code,
+            effects: vec![ToolEffect::Read {
+                key: breaker_key.clone(),
+                content_hash: breaker_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [guard_key.clone(), breaker_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    cid += 1;
+
+    // 24 CI build/lint tool outputs wrapped in identical 11-line static SDK boilerplate envelopes!
+    for run in 0..24usize {
+        let diag = if run % 4 == 0 {
+            format!("error[E0599]: invariant mismatch in Token-Guard-V2 step_{run}")
+        } else if run % 4 == 2 {
+            format!("warning: Circuit-Breaker-7 backoff threshold reached on shard_{run}")
+        } else {
+            format!("ok: suite_worker_{run} passed 42 assertions in 14ms")
+        };
+        let mut raw = String::with_capacity(2400);
+        raw.push_str(boilerplate_hdr);
+        raw.push_str(boilerplate_hdr);
+        raw.push_str(&format!("Run #{run:02} diagnostic line: {diag}\n"));
+        for k in 0..8 {
+            raw.push_str(&format!("  compiling crate_submod_{k:02} ... cached\n"));
+        }
+        raw.push_str(boilerplate_ftr);
+        raw.push_str(boilerplate_ftr);
+
+        let idx = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w21_{cid}"),
+                tool_name: "run_ci_check".to_string(),
+                args_json: json!({"suite": format!("ci_shard_{run}")}),
+                raw_output: raw,
+                effects: vec![ToolEffect::Command {
+                    command: format!("ci_shard_{run}"),
+                    read_only: true,
+                }],
+                is_error: run % 4 == 0,
+                error_signature: if run % 4 == 0 {
+                    Some(format!("token_guard_v2_step_{run}"))
+                } else {
+                    None
+                },
+                reasoning: None,
+            },
+            oracle_needed_resources: [guard_key.clone(), breaker_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        if run % 4 == 0 || run % 4 == 2 {
+            step_needles.insert(idx, vec![diag]);
+        }
+        cid += 1;
+
+        // Every 6 runs, query using surjective surface-variant spellings (`token guard v2` / `CIRCUIT_BREAKER_7`)
+        if run % 6 == 5 {
+            let q_idx = steps.len();
+            steps.push(TraceStep {
+                event: TurnEvent::UserMessage {
+                    text: format!(
+                        "Cross-check `token guard v2` and `CIRCUIT_BREAKER_7` invariants after CI shard {run}."
+                    ),
+                    constraints: Vec::new(),
+                    pin: false,
+                },
+                oracle_needed_resources: [guard_key.clone(), breaker_key.clone()]
+                    .into_iter()
+                    .collect(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: HashSet::new(),
+            });
+            step_needles.insert(
+                q_idx,
+                vec!["Token-Guard-V2".to_string(), "Circuit-Breaker-7".to_string()],
+            );
+        }
+    }
+
+    BenchmarkWorkload {
+        id: "W21_EngramBoiler".to_string(),
+        name: "W21: Engram Static Boilerplate Offload, Surjective N-Grams & 50:1 Economics".to_string(),
+        system_prompt: "You are a systems build & reliability engineer operating at 50:1 prefix-cache scale.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W22: GLM-5.4 Forced-Thinking Economics & Cache-Safe Multimodal Visual Frame Tiering.
+pub fn build_w22_frontier_thinking_media(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Preserve ui_controller.rs active state and latest GUI frame digest without busting KV prefix".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Inspect GUI automation screenshots and repair checkout modal transitions in src/ui_controller.rs.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    let ui_key = ResourceKey::file("src/ui_controller.rs");
+    let ui_code = synthetic_code_file("ui_controller", 1, 24);
+    let ui_hash = MerkleStore::hash_bytes(ui_code.as_bytes());
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w22_{cid}"),
+            tool_name: "read_file".to_string(),
+            args_json: json!({"path": "src/ui_controller.rs"}),
+            raw_output: ui_code,
+            effects: vec![ToolEffect::Read {
+                key: ui_key.clone(),
+                content_hash: ui_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [ui_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    cid += 1;
+
+    // 14 visual GUI frame observations interleaved with long forced-thinking reasoning turns & edits!
+    for frame in 1..=14usize {
+        // Deterministic 10 KiB synthetic Base64 PNG frame payload (reuses every 3rd frame for dedup testing!)
+        let seed_tag = if frame % 3 == 0 { frame - 2 } else { frame };
+        let b64_chunk = format!("iVBORw0KGgoAAAANSUhEUgAAFrame{seed_tag:03}AABBCCDDEEFF00112233445566778899");
+        let raw_payload = b64_chunk.repeat(160);
+        let desc = format!("GUI_FRAME_{frame:02}: checkout_modal_state_{frame} visible button=confirm_pay");
+        let idx_m = steps.len();
+        steps.push(TraceStep {
+            event: TurnEvent::MediaFrame {
+                description: desc.clone(),
+                media_type: "image/png".to_string(),
+                width: 1280,
+                height: 720,
+                raw_payload,
+            },
+            oracle_needed_resources: [ui_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        step_needles.insert(idx_m, vec![format!("GUI_FRAME_{frame:02}"), rule.clone()]);
+
+        // Long forced-thinking reasoning trace from GLM-5.4 interleaved with concise action output
+        let thinking = format!(
+            "Analyzing GUI frame {frame:02} layout coordinates, modal z-index hierarchy, button bounding boxes, event handler bindings, and retry guards. "
+        )
+        .repeat(14);
+        let think_toks = (thinking.len() / 4).max(16);
+        steps.push(TraceStep {
+            event: TurnEvent::AssistantMessage {
+                text: format!(
+                    "Verified GUI_FRAME_{frame:02}; advancing ui_controller modal state transition #{frame}."
+                ),
+                reasoning: Some(ReasoningBlock {
+                    content: thinking,
+                    signature: Some(format!("glm54_sig_{frame:02}")),
+                    opaque_encrypted: false,
+                    user_turn_epoch: frame as u64,
+                    token_count: think_toks,
+                }),
+                is_hypothesis: false,
+            },
+            oracle_needed_resources: [ui_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+
+        if frame % 4 == 0 {
+            let edited = synthetic_code_file("ui_controller", frame + 1, 24);
+            let eh = MerkleStore::hash_bytes(edited.as_bytes());
+            steps.push(TraceStep {
+                event: TurnEvent::ToolExecution {
+                    call_id: format!("w22_{cid}"),
+                    tool_name: "edit_file".to_string(),
+                    args_json: json!({"path": "src/ui_controller.rs", "frame": frame}),
+                    raw_output: edited,
+                    effects: vec![ToolEffect::Write {
+                        key: ui_key.clone(),
+                        content_hash: eh,
+                    }],
+                    is_error: false,
+                    error_signature: None,
+                    reasoning: None,
+                },
+                oracle_needed_resources: [ui_key.clone()].into_iter().collect(),
+                oracle_required_constraints: constraints.clone(),
+                oracle_stale_resources: [ui_key.clone()].into_iter().collect(),
+            });
+            cid += 1;
+        }
+    }
+
+    BenchmarkWorkload {
+        id: "W22_ThinkMedia".to_string(),
+        name: "W22: GLM-5.4 Forced-Thinking & Cache-Safe Multimodal Frame Tiering".to_string(),
+        system_prompt: "You are a multimodal GUI automation & frontend verification engineer.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W23: Qwen Hybrid Gated-DeltaNet + CSA2 Reuse/Reindex/Full + DSA ReLU/KL + NSA/MSA2 + V4 HCA Backbone.
+pub fn build_w23_hybrid_deltanet_csa2(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Preserve EPOCH0_CONSENSUS_INVARIANT_77 across all hybrid linear-attention epochs".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Audit distributed consensus, telemetry ingestion, delta compression, and vector routing while retaining EPOCH0_CONSENSUS_INVARIANT_77.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Epoch 0 anchor file containing dispersed consensus needle!
+    let anchor_key = ResourceKey::file("src/consensus/epoch0_core.rs");
+    let anchor_code = format!(
+        "{}\npub const ANCHOR_NEEDLE: &str = \"EPOCH0_CONSENSUS_INVARIANT_77\";\n",
+        synthetic_code_file("epoch0_core", 1, 24)
+    );
+    let anchor_hash = MerkleStore::hash_bytes(anchor_code.as_bytes());
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w23_{cid}"),
+            tool_name: "read_file".to_string(),
+            args_json: json!({"path": "src/consensus/epoch0_core.rs"}),
+            raw_output: anchor_code,
+            effects: vec![ToolEffect::Read {
+                key: anchor_key.clone(),
+                content_hash: anchor_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [anchor_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    cid += 1;
+
+    let epochs: [(&str, [&str; 5]); 4] = [
+        (
+            "telemetry_ingest",
+            ["span_ring", "otel_batch", "metric_flush", "drop_policy", "trace_codec"],
+        ),
+        (
+            "delta_compressor",
+            ["zstd_dict", "varint_pack", "bitstream_io", "crc_frame", "window_slide"],
+        ),
+        (
+            "vector_router",
+            ["ivf_probe", "pq_centroid", "lsh_bucket", "rerank_heap", "shard_dispatch"],
+        ),
+        (
+            "raft_consensus",
+            ["append_entries", "vote_quorum", "wal_segment", "snapshot_tx", "leader_lease"],
+        ),
+    ];
+
+    for (ep_idx, (ep_name, mods)) in epochs.iter().enumerate() {
+        // Explicit subgoal user prompt (triggers CSA2 Reindex/Full transition on epoch switch!)
+        steps.push(TraceStep {
+            event: TurnEvent::UserMessage {
+                text: format!(
+                    "Epoch {}: inspect {ep_name} modules and verify compatibility with epoch0_core consensus.",
+                    ep_idx + 1
+                ),
+                constraints: Vec::new(),
+                pin: false,
+            },
+            oracle_needed_resources: [anchor_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+
+        // 2 intra-subgoal bursts of tool reads + edits (stresses CSA2 Reuse fast-path + DSA KL calibration!)
+        for round in 1..=2usize {
+            for (mi, m) in mods.iter().enumerate() {
+                let path = format!("src/{ep_name}/{m}.rs");
+                let rk = ResourceKey::file(path.clone());
+                let body = synthetic_code_file(m, round, 32);
+                let h = MerkleStore::hash_bytes(body.as_bytes());
+                let is_write = round == 2 && mi % 2 == 0;
+                steps.push(TraceStep {
+                    event: TurnEvent::ToolExecution {
+                        call_id: format!("w23_{cid}"),
+                        tool_name: if is_write { "edit_file" } else { "read_file" }.to_string(),
+                        args_json: json!({"path": path}),
+                        raw_output: body,
+                        effects: vec![if is_write {
+                            ToolEffect::Write {
+                                key: rk.clone(),
+                                content_hash: h,
+                            }
+                        } else {
+                            ToolEffect::Read {
+                                key: rk.clone(),
+                                content_hash: h,
+                            }
+                        }],
+                        is_error: false,
+                        error_signature: None,
+                        reasoning: None,
+                    },
+                    oracle_needed_resources: [rk, anchor_key.clone()].into_iter().collect(),
+                    oracle_required_constraints: constraints.clone(),
+                    oracle_stale_resources: HashSet::new(),
+                });
+                cid += 1;
+            }
+        }
+    }
+
+    // Final cross-epoch synthesis turn referencing the Epoch 0 anchor needle!
+    let final_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Final synthesis: confirm EPOCH0_CONSENSUS_INVARIANT_77 in src/consensus/epoch0_core.rs against raft_consensus leader_lease.".to_string(),
+            constraints: Vec::new(),
+            pin: false,
+        },
+        oracle_needed_resources: [
+            anchor_key.clone(),
+            ResourceKey::file("src/raft_consensus/leader_lease.rs"),
+        ]
+        .into_iter()
+        .collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    step_needles.insert(
+        final_idx,
+        vec![
+            "EPOCH0_CONSENSUS_INVARIANT_77".to_string(),
+            rule,
+        ],
+    );
+
+    BenchmarkWorkload {
+        id: "W23_HybridCsa2".to_string(),
+        name: "W23: Qwen Hybrid DeltaNet + CSA2/DSA/NSA/MSA2 & V4 HCA Global Backbone".to_string(),
+        system_prompt: "You are a distributed storage & inference runtime architect.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
+        initial_glossary_links: Vec::new(),
+    }
+}
+
+/// W24: MiniMax-M4 Host Backstops (PendingUserAsks), 3-Tier Loop Guards (k-Cycle, Marathon, Drift) & Skip-Obs BOCPD.
+pub fn build_w24_loop_and_backstops(model: ModelSpec) -> BenchmarkWorkload {
+    let mut steps = Vec::new();
+    let mut step_needles: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let rule = "Complete rollback_guard_v4 verification and keep zero-copy header framing intact".to_string();
+    let constraints = vec![rule.clone()];
+    let mut cid = 1u64;
+
+    // Early user message with concrete pending asks that MUST survive 35 turns of noisy debugging!
+    steps.push(TraceStep {
+        event: TurnEvent::UserMessage {
+            text: "Please implement rollback_guard_v4 in src/tx_manager.rs and verify zero-copy header framing before finishing.".to_string(),
+            constraints: constraints.clone(),
+            pin: true,
+        },
+        oracle_needed_resources: HashSet::new(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    let tx_key = ResourceKey::file("src/tx_manager.rs");
+    let tx_code = format!(
+        "{}\npub const ROLLBACK_GUARD_ID: &str = \"rollback_guard_v4\";\n",
+        synthetic_code_file("tx_manager", 1, 24)
+    );
+    let tx_hash = MerkleStore::hash_bytes(tx_code.as_bytes());
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w24_{cid}"),
+            tool_name: "read_file".to_string(),
+            args_json: json!({"path": "src/tx_manager.rs"}),
+            raw_output: tx_code,
+            effects: vec![ToolEffect::Read {
+                key: tx_key.clone(),
+                content_hash: tx_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [tx_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+    cid += 1;
+
+    // 16 noisy exploratory log/file reads (stresses Skip-Observation BOCPD so noisy stdout doesn't cause false drift!)
+    for i in 0..16usize {
+        let p = format!("src/worker_probe_{i:02}.rs");
+        let rk = ResourceKey::file(p.clone());
+        let body = synthetic_code_file(&format!("worker_probe_{i:02}"), 1, 28);
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w24_{cid}"),
+                tool_name: "read_file".to_string(),
+                args_json: json!({"path": p}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: rk,
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            },
+            oracle_needed_resources: [tx_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // 2-step oscillating tool error cycle `(A, B, A, B)` + dropped `cd /workspace/core` prefix (tests LoopGuard!)
+    let osc_cmds = [
+        ("run_shell", "cd /workspace/core && cargo check --lib", "error[E0433]: unresolved module"),
+        ("run_shell", "cargo check --lib", "error[E0433]: unresolved module"),
+        ("run_shell", "cd /workspace/core && cargo check --lib", "error[E0433]: unresolved module"),
+        ("run_shell", "cargo check --lib", "error[E0433]: unresolved module"),
+        ("run_shell", "cd /workspace/core && cargo check --lib", "error[E0433]: unresolved module"),
+        ("run_shell", "cargo check --lib", "error[E0433]: unresolved module"),
+    ];
+    for (tname, cmd, err_sig) in osc_cmds {
+        steps.push(TraceStep {
+            event: TurnEvent::ToolExecution {
+                call_id: format!("w24_{cid}"),
+                tool_name: tname.to_string(),
+                args_json: json!({"command": cmd}),
+                raw_output: synthetic_verbose_log(80, 42, err_sig),
+                effects: vec![ToolEffect::Command {
+                    command: cmd.to_string(),
+                    read_only: true,
+                }],
+                is_error: true,
+                error_signature: Some(err_sig.to_string()),
+                reasoning: None,
+            },
+            oracle_needed_resources: [tx_key.clone()].into_iter().collect(),
+            oracle_required_constraints: constraints.clone(),
+            oracle_stale_resources: HashSet::new(),
+        });
+        cid += 1;
+    }
+
+    // GLM-5.4 / MiniMax-M1 marathon repetitive thinking degeneration turn (triggers Tier-2/3 LoopGuard!)
+    let repetitive_think = "Wait, let me re-verify the compiler flag and directory path again because something might have drifted. ".repeat(90);
+    let rep_toks = repetitive_think.len() / 4;
+    steps.push(TraceStep {
+        event: TurnEvent::AssistantMessage {
+            text: "Pausing oscillating command loop and inspecting rollback_guard_v4 directly.".to_string(),
+            reasoning: Some(ReasoningBlock {
+                content: repetitive_think,
+                signature: None,
+                opaque_encrypted: false,
+                user_turn_epoch: 1,
+                token_count: rep_toks,
+            }),
+            is_hypothesis: true,
+        },
+        oracle_needed_resources: [tx_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: HashSet::new(),
+    });
+
+    // Clean recovery edit + final verification turn checking Host Backstops preserved `rollback_guard_v4`!
+    let tx_v2 = format!(
+        "{}\npub const ROLLBACK_GUARD_ID: &str = \"rollback_guard_v4\";\npub fn verify_zero_copy_header() -> bool {{ true }}\n",
+        synthetic_code_file("tx_manager", 2, 24)
+    );
+    let tx_v2_hash = MerkleStore::hash_bytes(tx_v2.as_bytes());
+    let final_idx = steps.len();
+    steps.push(TraceStep {
+        event: TurnEvent::ToolExecution {
+            call_id: format!("w24_{cid}"),
+            tool_name: "edit_file".to_string(),
+            args_json: json!({"path": "src/tx_manager.rs"}),
+            raw_output: tx_v2,
+            effects: vec![ToolEffect::Write {
+                key: tx_key.clone(),
+                content_hash: tx_v2_hash,
+            }],
+            is_error: false,
+            error_signature: None,
+            reasoning: None,
+        },
+        oracle_needed_resources: [tx_key.clone()].into_iter().collect(),
+        oracle_required_constraints: constraints.clone(),
+        oracle_stale_resources: [tx_key].into_iter().collect(),
+    });
+    step_needles.insert(
+        final_idx,
+        vec![
+            "rollback_guard_v4".to_string(),
+            rule,
+        ],
+    );
+
+    BenchmarkWorkload {
+        id: "W24_LoopBackstop".to_string(),
+        name: "W24: MiniMax-M4 Host Backstops, 3-Tier Loop Guards & Skip-Obs BOCPD".to_string(),
+        system_prompt: "You are an autonomous reliability engineer running inside a deterministic sandbox.".to_string(),
+        model,
+        steps,
+        step_needles,
+        step_forbidden_needles: BTreeMap::new(),
         initial_glossary_links: Vec::new(),
     }
 }

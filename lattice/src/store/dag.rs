@@ -293,4 +293,103 @@ impl DagLedger {
             .map(|(idx, id)| (id, idx))
             .collect()
     }
+
+    /// v0.0.10 (MiniMax M4 Tree-MSA `arXiv:2612.11484` Heavy-Path-First Prefix-Tree Linearization):
+    /// Computes bottom-up subtree token mass `W(u) = tok(u) + sum_{v in ch(u)} W(v)` across all
+    /// branches of the DAG and emits a 1D Heavy-Light DFS traversal visiting the heaviest child first!
+    /// Guarantees every root-to-leaf path crosses at most `floor(log2 |V|)` light edges, maximizing
+    /// contiguous KV-cache page sharing across branched explorations and subagent trajectories.
+    pub fn heavy_path_order(&self) -> Vec<NodeId> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut roots: Vec<NodeId> = Vec::new();
+        for (&id, node) in &self.nodes {
+            match node.parent_id {
+                Some(pid) if self.nodes.contains_key(&pid) => {
+                    children.entry(pid).or_default().push(id);
+                }
+                _ => roots.push(id),
+            }
+        }
+        roots.sort_unstable();
+        for ch in children.values_mut() {
+            ch.sort_unstable();
+        }
+
+        // Iterative post-order pass to compute subtree token mass W(u) without recursion stack risk!
+        let mut mass: HashMap<NodeId, usize> = HashMap::with_capacity(self.nodes.len());
+        let mut post_order: Vec<NodeId> = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<(NodeId, bool)> = roots.iter().rev().map(|&r| (r, false)).collect();
+        while let Some((u, expanded)) = stack.pop() {
+            if expanded {
+                post_order.push(u);
+            } else {
+                stack.push((u, true));
+                if let Some(ch) = children.get(&u) {
+                    for &c in ch.iter().rev() {
+                        stack.push((c, false));
+                    }
+                }
+            }
+        }
+        for u in post_order {
+            let own = self.nodes.get(&u).map(|n| n.active_token_count()).unwrap_or(0);
+            let ch_sum: usize = children
+                .get(&u)
+                .map(|ch| ch.iter().map(|c| mass.get(c).copied().unwrap_or(0)).sum())
+                .unwrap_or(0);
+            mass.insert(u, own.saturating_add(ch_sum));
+        }
+
+        // Sort roots and children by descending subtree mass (deterministic tie-break by NodeId).
+        roots.sort_by(|a, b| {
+            mass.get(b)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&mass.get(a).copied().unwrap_or(0))
+                .then_with(|| a.cmp(b))
+        });
+        for ch in children.values_mut() {
+            ch.sort_by(|a, b| {
+                mass.get(b)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&mass.get(a).copied().unwrap_or(0))
+                    .then_with(|| a.cmp(b))
+            });
+        }
+
+        // Pre-order Heavy-Path-First DFS!
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut dfs_stack: Vec<NodeId> = roots.into_iter().rev().collect();
+        while let Some(u) = dfs_stack.pop() {
+            out.push(u);
+            if let Some(ch) = children.get(&u) {
+                for &c in ch.iter().rev() {
+                    dfs_stack.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// v0.0.10 (THUDM `Agent-R` `arXiv:2501.11425` Deterministic Error-Recovery Ancestor):
+    /// Given the set of currently unresolved error nodes on the active branch, locates the latest
+    /// clean ancestor immediately preceding the earliest active error onset (never rewinding past
+    /// Zone 0 root). Returns `None` if no unresolved errors exist on the active lineage.
+    pub fn lowest_clean_ancestor(&self, unresolved_errors: &HashSet<NodeId>) -> Option<NodeId> {
+        if unresolved_errors.is_empty() {
+            return None;
+        }
+        let lineage = self.active_lineage_ids();
+        let first_err_pos = lineage
+            .iter()
+            .position(|id| unresolved_errors.contains(id))?;
+        if first_err_pos == 0 {
+            return lineage.first().copied();
+        }
+        Some(lineage[first_err_pos - 1])
+    }
 }

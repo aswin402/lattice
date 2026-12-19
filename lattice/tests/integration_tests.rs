@@ -234,18 +234,25 @@ fn test_ttsr_zero_baseline_and_provider_adapters_zero_crash() {
 }
 
 #[test]
-fn test_all_twenty_workloads_zero_crashes_and_100pct_invariants() {
+fn test_all_twenty_four_workloads_zero_crashes_and_100pct_invariants() {
     let workloads = generate_all_workloads();
-    assert_eq!(workloads.len(), 20);
+    assert_eq!(workloads.len(), 24);
     let mut seen_ids = HashSet::new();
+    let mut sum_v010 = 0.0;
     let mut sum_v009 = 0.0;
     let mut sum_v008 = 0.0;
     let mut sum_v007 = 0.0;
     let mut sum_v001 = 0.0;
     for wl in &workloads {
         seen_ids.insert(wl.id.clone());
-        let m9 = run_lattice_on_workload("LATTICE(v0.0.9)", AblationConfig::default(), wl)
-            .expect("workload run v0.0.9");
+        let m10 = run_lattice_on_workload("LATTICE(v0.0.10)", AblationConfig::default(), wl)
+            .expect("workload run v0.0.10");
+        let m9 = run_lattice_on_workload(
+            "LATTICE(v0.0.9)",
+            AblationConfig::v0_0_9_reference(),
+            wl,
+        )
+        .expect("workload run v0.0.9");
         let m8 = run_lattice_on_workload(
             "LATTICE(v0.0.8)",
             AblationConfig::v0_0_8_reference(),
@@ -264,29 +271,32 @@ fn test_all_twenty_workloads_zero_crashes_and_100pct_invariants() {
             wl,
         )
         .expect("workload run v0.0.1");
+        assert_eq!(m10.crashes, 0, "v0.0.10 workload {} had crashes!", wl.id);
         assert_eq!(m9.crashes, 0, "v0.0.9 workload {} had crashes!", wl.id);
         assert_eq!(m8.crashes, 0, "v0.0.8 workload {} had crashes!", wl.id);
         assert_eq!(m7.crashes, 0, "v0.0.7 workload {} had crashes!", wl.id);
         assert_eq!(m1.crashes, 0, "v0.0.1 workload {} had crashes!", wl.id);
         assert!(
-            m9.invariant_retention_pct >= 99.9,
-            "v0.0.9 workload {} dropped invariants: {:.1}%",
+            m10.invariant_retention_pct >= 99.9,
+            "v0.0.10 workload {} dropped invariants: {:.1}%",
             wl.id,
-            m9.invariant_retention_pct
+            m10.invariant_retention_pct
         );
+        sum_v010 += m10.goldilocks_score;
         sum_v009 += m9.goldilocks_score;
         sum_v008 += m8.goldilocks_score;
         sum_v007 += m7.goldilocks_score;
         sum_v001 += m1.goldilocks_score;
     }
-    assert_eq!(seen_ids.len(), 20);
+    assert_eq!(seen_ids.len(), 24);
     assert!(
-        sum_v009 > sum_v008 && sum_v008 > sum_v007 && sum_v007 > sum_v001,
-        "v0.0.9 grand mean ({:.2}) must beat v0.0.8 ({:.2}) > v0.0.7 ({:.2}) > v0.0.1 ({:.2})",
-        sum_v009 / 20.0,
-        sum_v008 / 20.0,
-        sum_v007 / 20.0,
-        sum_v001 / 20.0
+        sum_v010 > sum_v009 && sum_v009 > sum_v008 && sum_v008 > sum_v007 && sum_v007 > sum_v001,
+        "v0.0.10 grand mean ({:.2}) must beat v0.0.9 ({:.2}) > v0.0.8 ({:.2}) > v0.0.7 ({:.2}) > v0.0.1 ({:.2})",
+        sum_v010 / 24.0,
+        sum_v009 / 24.0,
+        sum_v008 / 24.0,
+        sum_v007 / 24.0,
+        sum_v001 / 24.0
     );
 }
 
@@ -694,13 +704,13 @@ fn test_mcp_stdio_jsonrpc_full_session() {
         .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .is_none());
 
-    // 3. tools/list exposes all 34 LATTICE MCP tools (v0.0.9 full parity + 10 new tools + universal namespace!)
+    // 3. tools/list exposes all 37 LATTICE MCP tools (v0.0.10 full parity + 3 frontier tools + universal namespace!)
     let list_resp = srv
         .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .expect("list reply");
     let list_val: serde_json::Value = serde_json::from_str(&list_resp).expect("json");
     let tools = list_val["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 37);
     for t in tools {
         assert!(
             t["inputSchema"]["properties"].get("namespace").is_some(),
@@ -4246,4 +4256,559 @@ fn test_v009_mcp_34_tool_parity_and_proxy_attribution_compact_routes() {
 
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn test_v010_frontier_adapters_tito_thinking_breakeven_and_media_tiering() {
+    use lattice::cache::lazysweep::evaluate_clear_thinking_breakeven;
+    use lattice::features::contracts::is_contract_filename;
+    use lattice::features::{
+        decorate_tool_schema_with_defer, format_qwen_xml_tool_call, select_reasoning_with_policy,
+    };
+    use lattice::types::{ProviderKind, ReasoningBlock, ThinkingRetentionPolicy};
+
+    // 1. Verify all 10 frontier ModelSpec presets & pricing properties
+    let ds41 = ModelSpec::deepseek_v41_flash();
+    assert_eq!(ds41.nominal_window, 1_000_000);
+    assert!(ds41.pricing.discount_ratio() < 0.03); // 50:1 discount!
+    assert!(ds41.pricing.supports_defer_loading);
+
+    let glm54 = ModelSpec::glm_54_1m();
+    assert_eq!(glm54.provider, ProviderKind::ZaiGlm);
+    assert!(glm54.pricing.requires_forced_thinking);
+
+    let mm4 = ModelSpec::minimax_m4();
+    assert_eq!(mm4.provider, ProviderKind::MiniMax);
+    assert!(mm4.pricing.interleaved_thinking_default);
+    assert_eq!(mm4.pricing.cache_block_tokens, 16);
+
+    let qhyb = ModelSpec::qwen_hybrid_linear_256k();
+    assert_eq!(qhyb.provider, ProviderKind::QwenHybridLinear);
+    assert!((qhyb.pricing.hybrid_recurrent_ratio - 0.75).abs() < 1e-6);
+    assert!(is_contract_filename("QWEN.md"));
+
+    // 2. Exact Ski-Rental clear_thinking break-even (higher threshold under hybrid DeltaNet replay!)
+    let mut std_pricing = qhyb.pricing;
+    std_pricing.hybrid_recurrent_ratio = 0.0;
+    let dec_std = evaluate_clear_thinking_breakeven(&std_pricing, 4000, 5000, 6.0);
+    let dec_hyb = evaluate_clear_thinking_breakeven(&qhyb.pricing, 4000, 5000, 6.0);
+    assert!(
+        dec_hyb.break_even_reasoning_tokens > dec_std.break_even_reasoning_tokens,
+        "Hybrid linear-attention recurrent replay must strictly raise clear_thinking break-even threshold!"
+    );
+
+    // 3. Empty Qwen `<think>\n\n</think>` scaffold is stripped (prevents Jinja KV cache bust!),
+    //    while substantive MiniMax Interleaved Thinking is preserved cleanly!
+    let empty_rb = ReasoningBlock {
+        content: "<think>\n\n</think>".into(),
+        signature: None,
+        opaque_encrypted: false,
+        user_turn_epoch: 1,
+        token_count: 4,
+    };
+    assert_eq!(
+        select_reasoning_with_policy(
+            Some(&empty_rb),
+            ProviderKind::QwenDashScope,
+            1,
+            1,
+            ThinkingRetentionPolicy::PreserveAll,
+            false
+        ),
+        (None, None)
+    );
+    let real_rb = ReasoningBlock {
+        content: "Checking lock ordering across shards.".into(),
+        signature: Some("sig_mm4".into()),
+        opaque_encrypted: false,
+        user_turn_epoch: 1,
+        token_count: 18,
+    };
+    let (rc, rs) = select_reasoning_with_policy(
+        Some(&real_rb),
+        ProviderKind::MiniMax,
+        1,
+        2,
+        ThinkingRetentionPolicy::SkiRentalAdaptive,
+        false,
+    );
+    assert!(rc.is_some() && rs.as_deref() == Some("sig_mm4"));
+
+    // 4. Qwen XML tool call + defer_loading decoration
+    let xml = format_qwen_xml_tool_call("edit_file", &json!({"path": "src/lib.rs", "line": 42}));
+    assert!(xml.contains("<function=edit_file>") && xml.contains("<parameter=path>"));
+    let dec_schema = decorate_tool_schema_with_defer(json!({"name": "heavy_tool"}), &ds41.pricing, true);
+    assert_eq!(dec_schema["defer_loading"], json!(true));
+
+    // 5. Cache-safe Multimodal Frame Tiering (Merkle dedup + Zone-1 stub + TITO wire freeze)
+    let mut engine = LatticeEngine::new("Visual GUI engineer.", glm54, AblationConfig::default())
+        .expect("engine");
+    let raw_png = "iVBORw0KGgoAAAANSUhEUgAA".repeat(400);
+    engine
+        .ingest(TurnEvent::MediaFrame {
+            description: "Checkout modal frame #1".into(),
+            media_type: "image/png".into(),
+            width: 1280,
+            height: 720,
+            raw_payload: raw_png.clone(),
+        })
+        .expect("m1");
+    engine
+        .ingest(TurnEvent::AssistantMessage {
+            text: "Clicked confirm button on frame #1.".into(),
+            reasoning: Some(real_rb),
+            is_hypothesis: false,
+        })
+        .expect("a1");
+    engine
+        .ingest(TurnEvent::MediaFrame {
+            description: "Checkout modal frame #2 (deduped payload)".into(),
+            media_type: "image/png".into(),
+            width: 1280,
+            height: 720,
+            raw_payload: raw_png,
+        })
+        .expect("m2");
+    let p = engine.materialize_prompt().expect("prompt");
+    assert!(
+        p.total_tokens_est < 600,
+        "MediaFrame tiering must keep prompt tiny (<600 tok), got {}",
+        p.total_tokens_est
+    );
+    assert!(p.messages.iter().any(|m| m.content.contains("[LATTICE_MEDIA_STUB")));
+    assert!(p.messages.iter().any(|m| m.content.contains("ActiveVisualFrame:")));
+    assert!(
+        engine.diagnostics().tito_frozen_turns >= 1,
+        "Completed historical assistant turn must be TITO-frozen!"
+    );
+}
+
+#[test]
+fn test_v010_engram_surjective_phrase_memory_boilerplate_wikilinks_and_erasure() {
+    use lattice::features::okf::extract_wikilinks;
+    use lattice::info::{canonicalize_surjective, EngramBoilerplateTable, EngramPhraseIndex};
+    use lattice::types::NodeId;
+
+    // 1. Surjective canonicalizer P collapses surface variants deterministically
+    let v1 = canonicalize_surjective("Token-Guard-V2");
+    let v2 = canonicalize_surjective("TOKEN_GUARD_V2");
+    let v3 = canonicalize_surjective("token guard v2");
+    assert_eq!(v1, v2);
+    assert_eq!(v2, v3);
+
+    // 2. O(1) 4-head prime-modulo EngramPhraseIndex + Beta-centered collision gate + surgical purge
+    let mut idx = EngramPhraseIndex::new();
+    idx.index_node(NodeId(1), "Middleware enforces Token-Guard-V2 signature verification on auth edge.");
+    idx.index_node(NodeId(2), "Billing invoice tax ledger proration schedule settlement.");
+    idx.index_node(NodeId(3), "Kubernetes envoy sidecar grpc circuit routing policy.");
+    let hits = idx.query_engram_gated("Check token guard v2 signature verification", 512);
+    assert!(
+        hits.get(&NodeId(1)).copied().unwrap_or(0.0) > 0.35,
+        "Surjective variant query must recall NodeId(1), got {:?}",
+        hits
+    );
+    assert!(hits.get(&NodeId(2)).copied().unwrap_or(0.0) < 0.05);
+    idx.purge_node(NodeId(1));
+    assert!(idx.query_engram_gated("Check token guard v2 signature verification", 512).is_empty());
+
+    // 3. Zipfian Static Boilerplate Offloader preserves diagnostic lines while collapsing repeat banners
+    let mut bp = EngramBoilerplateTable::new();
+    let banner = concat!(
+        "=== STATIC SDK HARNESS ENVELOPE v10.0 ===\n",
+        "Copyright 2026 Systems Labs. All rights reserved.\n",
+        "Hermetic runner profile=release target=linux-gnu\n",
+        "Compliance bucket=eu-west-1 telemetry=off\n",
+        "Line 5 static metadata footer checksum=deadbeef\n",
+        "Line 6 static metadata footer checksum=cafebabe\n",
+        "Line 7 static metadata footer checksum=01234567\n",
+        "Line 8 static metadata footer checksum=89abcdef\n",
+    );
+    let mut live: HashSet<NodeId> = [NodeId(10)].into_iter().collect();
+    let q_terms: HashSet<String> = ["critical_token".to_string()].into_iter().collect();
+    assert!(bp.offload_repeating_boilerplate(NodeId(10), banner, &live, &q_terms).is_none());
+    let run2 = format!("{banner}error[E0308]: mismatch in critical_token handler\n");
+    let (rewritten, saved) = bp
+        .offload_repeating_boilerplate(NodeId(11), &run2, &live, &q_terms)
+        .expect("repeat banner must offload!");
+    assert!(saved >= 160);
+    assert!(rewritten.contains("[ENGRAM_BOILERPLATE_REF #"));
+    assert!(rewritten.contains("error[E0308]: mismatch in critical_token handler"));
+    live.clear();
+    bp.invalidate_node(NodeId(10));
+
+    // 4. Obsidian `[[wikilink]]` & `[[target|alias]]` extraction
+    let links = extract_wikilinks("See [[auth_token]] and [[ledger_settlement|Billing Ledger]] for details.");
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0], "auth_token");
+    assert_eq!(links[1], "ledger_settlement");
+
+    // 5. End-to-end `forget_semantic` purges Engram index cleanly!
+    let mut eng = LatticeEngine::new("Engram erasure test", ModelSpec::deepseek_v41_flash(), AblationConfig::default())
+        .expect("eng");
+    eng.ingest(TurnEvent::ToolExecution {
+        call_id: "e1".into(),
+        tool_name: "read_file".into(),
+        args_json: json!({"path": "tmp/secret.txt"}),
+        raw_output: "Proprietary Secret-Vault-Omega99 credential bundle".into(),
+        effects: vec![ToolEffect::NoOp],
+        is_error: false,
+        error_signature: None,
+        reasoning: None,
+    })
+    .expect("ing");
+    let receipt = eng
+        .execute_tool(HarnessToolCall::ForgetSemantic {
+            query: "Secret-Vault-Omega99".into(),
+            reason: "purge".into(),
+            dry_run: false,
+        })
+        .expect("forget");
+    assert!(matches!(receipt, HarnessToolOutput::ErasureReceipt(r) if r.zero_residue_verified));
+}
+
+#[test]
+fn test_v010_csa2_reuse_dsa_relu_kl_msa2_nsa_and_twilight() {
+    use lattice::control::OnlineController;
+    use lattice::optimizer::twilight_nucleus_cutoff;
+    use lattice::types::RetrievalMode;
+
+    // 1. CSA2 RetrievalMode classifier (Full on cold-start/shift, Reindex on user/drift, Reuse on stable tool bursts!)
+    let mut ctrl = OnlineController::new(128_000, 64_000);
+    assert_eq!(ctrl.classify_csa2_retrieval_mode(0.02, false, false, false, false), RetrievalMode::Full);
+    for step in 1..=3u64 {
+        let _ = ctrl.update_turn(step, 4000, 0, &[], 0, 0, false, 0.90, &std::collections::HashMap::new(), true);
+    }
+    assert_eq!(ctrl.classify_csa2_retrieval_mode(0.02, false, false, false, false), RetrievalMode::Reuse);
+    assert_eq!(ctrl.classify_csa2_retrieval_mode(0.25, false, false, false, true), RetrievalMode::Reindex);
+    assert_eq!(ctrl.classify_csa2_retrieval_mode(0.02, false, true, false, false), RetrievalMode::Full);
+    assert_eq!(ctrl.classify_csa2_retrieval_mode(0.45, true, false, false, true), RetrievalMode::Full);
+
+    // 2. Twilight sort-free Top-p nucleus binary search cutoff
+    let peaked = vec![0.95, 0.88, 0.04, 0.03, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01];
+    let tau = twilight_nucleus_cutoff(&peaked, 0.90);
+    assert!(tau > 0.05 && tau <= 0.88, "Peaked scores must produce crisp Twilight cutoff, got {tau}");
+    let uniform = vec![0.50; 12];
+    let tau_u = twilight_nucleus_cutoff(&uniform, 0.90);
+    assert!(tau_u <= 0.50);
+
+    // 3. End-to-end CSA2 Reuse hits & DSA online KL calibration on multi-epoch trajectory
+    let mut engine = LatticeEngine::new(
+        "Hybrid DeltaNet CSA2/DSA/HCA test",
+        ModelSpec::qwen_hybrid_linear_256k(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+    for i in 0..85usize {
+        let body = format!("// src/ep_{}/mod_{i}.rs\npub fn worker_{i}() -> usize {{ {i} }}\n", i / 20);
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        engine
+            .ingest(TurnEvent::ToolExecution {
+                call_id: format!("c_{i}"),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": format!("src/ep_{}/mod_{i}.rs", i / 20)}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: ResourceKey::file(format!("src/ep_{}/mod_{i}.rs", i / 20)),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            })
+            .expect("ing");
+    }
+    let diag = engine.diagnostics();
+    assert!(diag.ward_tree_closed_blocks >= 2);
+    assert!(
+        diag.csa2_reuse_hits >= 1,
+        "Intra-subgoal low-drift tool turns must trigger CSA2 O(1) Reuse fast-path!"
+    );
+    let w_sum: f64 = engine.ward_tree().dsa_head_weights().iter().sum();
+    assert!((w_sum - 1.0).abs() < 1e-6, "DSA head weights must stay on probability simplex!");
+}
+
+#[test]
+fn test_v010_markov_reset_twoscale_fold_host_backstops_hld_and_split_gate() {
+    use lattice::features::SubagentAccessMode;
+
+    let mut engine = LatticeEngine::new(
+        "Host backstops & Markovian reset test",
+        ModelSpec::minimax_m4(),
+        AblationConfig::default(),
+    )
+    .expect("engine");
+
+    // Plant early user ask + constraint
+    engine
+        .ingest(TurnEvent::UserMessage {
+            text: "Verify rollback_guard_v4 and document latency budget.".into(),
+            constraints: vec!["Never drop rollback_guard_v4".into()],
+            pin: true,
+        })
+        .expect("u1");
+    for i in 0..8 {
+        let body = format!("// src/tmp_{i}.rs\n{}", "pub fn pad() {}\n".repeat(40));
+        let h = MerkleStore::hash_bytes(body.as_bytes());
+        engine
+            .ingest(TurnEvent::ToolExecution {
+                call_id: format!("m_{i}"),
+                tool_name: "read_file".into(),
+                args_json: json!({"path": format!("src/tmp_{i}.rs")}),
+                raw_output: body,
+                effects: vec![ToolEffect::Read {
+                    key: ResourceKey::file(format!("src/tmp_{i}.rs")),
+                    content_hash: h,
+                }],
+                is_error: false,
+                error_signature: None,
+                reasoning: None,
+            })
+            .expect("ing");
+    }
+
+    // 1. Trigger deterministic Markovian Reset (zero-LLM State Capsule + Host Backstops survival!)
+    let reset_out = engine
+        .execute_tool(HarnessToolCall::TriggerMarkovReset { keep_recent_tail: 2 })
+        .expect("markov reset");
+    let HarnessToolOutput::MarkovReset(rep) = reset_out else {
+        panic!("expected MarkovReset");
+    };
+    assert!(rep.flushed_spans >= 4);
+    assert!(rep.state_capsule.contains("MARKOV_STATE_CAPSULE"));
+    assert_eq!(engine.diagnostics().markov_resets, 1);
+
+    // Verify backstops & constraint survive after reset!
+    let p = engine.materialize_prompt().expect("prompt");
+    assert!(p.messages.iter().any(|m| m.content.contains("rollback_guard_v4")));
+
+    // 2. Tree-MSA Heavy-Path-First HLD ordering visits all active DAG nodes deterministically
+    let hld = engine.ledger().heavy_path_order();
+    assert_eq!(hld.len(), engine.ledger().active_nodes().len());
+
+    // 3. DeepSeek-V3.2 / MiniMax Subagent Split Gate (defer tiny task, admit bulky isolated trace!)
+    let defer_split = engine
+        .execute_tool(HarnessToolCall::EvaluateSubagentSplit {
+            access_mode: SubagentAccessMode::ReadOnly,
+            requested_write_paths: BTreeSet::new(),
+            estimated_trace_tokens: 400,
+            estimated_handoff_tokens: 300,
+            estimated_brief_tokens: 600,
+        })
+        .expect("defer split");
+    assert!(matches!(defer_split, HarnessToolOutput::SubagentSplit(d) if !d.should_split));
+
+    let admit_split = engine
+        .execute_tool(HarnessToolCall::EvaluateSubagentSplit {
+            access_mode: SubagentAccessMode::ReadOnly,
+            requested_write_paths: BTreeSet::new(),
+            estimated_trace_tokens: 18_000,
+            estimated_handoff_tokens: 500,
+            estimated_brief_tokens: 400,
+        })
+        .expect("admit split");
+    assert!(matches!(admit_split, HarnessToolOutput::SubagentSplit(d) if d.should_split));
+}
+
+#[test]
+fn test_v010_wilson_ucb_exp3ix_blame_loop_guards_and_agent_r() {
+    use lattice::control::{LoopGuardEngine, OnlineController};
+    use lattice::features::DecisionLedger;
+    use lattice::types::NodeId;
+    use std::collections::HashMap;
+
+    // 1. Wilson-UCB decision utility pruning (MemSkill / Trajectory-Informed Memory)
+    let mut dl = DecisionLedger::new();
+    let d_good = dl
+        .record_decision(
+            1,
+            None,
+            "cache".into(),
+            "keep_prefix".into(),
+            "high hit rate".into(),
+            BTreeSet::new(),
+            Some(0.8),
+        )
+        .id;
+    let d_bad = dl
+        .record_decision(
+            1,
+            None,
+            "cache".into(),
+            "thrash_prefix".into(),
+            "always misses".into(),
+            BTreeSet::new(),
+            Some(0.8),
+        )
+        .id;
+    for _ in 0..8 {
+        dl.record_retrieval_outcome(&d_good, true);
+        dl.record_retrieval_outcome(&d_bad, false);
+    }
+    assert!(DecisionLedger::wilson_ucb_95(8, 8) > 0.85);
+    assert!(DecisionLedger::wilson_ucb_95(0, 8) < 0.35);
+    let pruned = dl.prune_low_utility_wilson(0.45);
+    assert_eq!(pruned, vec![d_bad]);
+
+    // 2. CompactionRL cross-segment blame + EXP3-IX clipped importance weights
+    let mut ctrl = OnlineController::new(128_000, 64_000);
+    let mut ranks = HashMap::new();
+    ranks.insert(NodeId(42), [0.1, 0.9, 0.2, 0.3, 0.8]);
+    ctrl.record_cross_segment_blame(NodeId(42), 2, &ranks);
+    let w = ctrl.signal_weights();
+    let sum = w.ppr + w.bm25 + w.ncd + w.cache_prior + w.pdg_causal;
+    assert!((sum - 1.0).abs() < 1e-6);
+
+    // 3. 3-Tier LoopGuardEngine: k-cycle (k=2), LZ77 collapse, MiniMax-M1 logprob saturation, GLM-5.4 drift
+    let mut lg = LoopGuardEngine::new();
+    let _ = lg.observe_tool_step("run_cmd", "{\"c\":\"A\"}", true, None);
+    let _ = lg.observe_tool_step("run_cmd", "{\"c\":\"B\"}", true, None);
+    let _ = lg.observe_tool_step("run_cmd", "{\"c\":\"A\"}", true, None);
+    let r2 = lg.observe_tool_step("run_cmd", "{\"c\":\"B\"}", true, None);
+    assert!(r2.tool_cycle_detected && r2.tool_cycle_period == 2);
+
+    let degen = "Wait let me recheck the path again because maybe I missed a flag. ".repeat(30);
+    assert!(LoopGuardEngine::detect_stream_repetition_collapse(&degen));
+    assert!(lg.observe_logprob_saturation(&vec![0.995; 100]));
+
+    let _ = lg.observe_tool_step("bash", "{\"cmd\":\"cargo test\"}", true, None);
+    let drift = lg.observe_tool_step(
+        "bash",
+        "{\"cmd\":\"cargo test\"}",
+        true,
+        Some("I will run `cd /workspace/core && cargo test` now."),
+    );
+    assert!(drift.transcription_drift_detected);
+
+    // 4. Agent-R `lowest_clean_ancestor` skips failed/error suffix cleanly!
+    let mut eng = LatticeEngine::new("Agent-R test", ModelSpec::minimax_m4(), AblationConfig::default())
+        .expect("eng");
+    let clean_id = eng
+        .ingest(TurnEvent::UserMessage {
+            text: "Start clean task".into(),
+            constraints: vec![],
+            pin: false,
+        })
+        .expect("u")
+        .node_id
+        .expect("id");
+    let err_id = eng
+        .ingest(TurnEvent::ToolExecution {
+            call_id: "err1".into(),
+            tool_name: "run_shell".into(),
+            args_json: json!({"cmd": "bad"}),
+            raw_output: "error: failed".into(),
+            effects: vec![ToolEffect::NoOp],
+            is_error: true,
+            error_signature: Some("bad_cmd".into()),
+            reasoning: None,
+        })
+        .expect("err")
+        .node_id
+        .expect("err_id");
+    let unresolved: HashSet<NodeId> = [err_id].into_iter().collect();
+    assert_eq!(eng.ledger().lowest_clean_ancestor(&unresolved), Some(clean_id));
+}
+
+#[test]
+fn test_v010_mcp_37_tools_and_glm_forced_thinking_proxy_guard() {
+    use lattice::{LatticeProxy, McpServer, ProxyConfig};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
+
+    // 1. Exercise all 3 new v0.0.10 MCP tools over JSON-RPC 2.0
+    let mut srv = McpServer::in_memory(ModelSpec::glm_54_1m()).expect("mcp");
+    for (id, name, args) in [
+        (21, "lattice_evaluate_subagent_split", r#"{"access_mode":"read_only","estimated_trace_tokens":16000,"estimated_handoff_tokens":500,"estimated_brief_tokens":400,"namespace":"v10"}"#),
+        (22, "lattice_inspect_loop_and_backstops", r#"{"namespace":"v10"}"#),
+        (23, "lattice_trigger_markov_reset", r#"{"keep_recent_tail":2,"namespace":"v10"}"#),
+    ] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+        );
+        let resp = srv.handle_line(&req).expect("resp");
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("json");
+        assert_eq!(v["result"]["isError"], false, "MCP tool {name} failed: {resp}");
+    }
+
+    // 2. Live HTTP Proxy GLM-5.4 forced-thinking HTTP-400 guard (`thinking.type="disabled"` -> `"enabled"` + `reasoning_effort="low"`)
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let mock_up = TcpListener::bind("127.0.0.1:0").expect("bind up");
+    let up_addr = mock_up.local_addr().expect("up addr");
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = mock_up.accept() {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut clen = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; clen];
+            let _ = reader.read_exact(&mut body);
+            if let Ok(v) = serde_json::from_slice(&body) {
+                cap_clone.lock().expect("lock").push(v);
+            }
+            let resp = r#"{"id":"glm_ok","usage":{"prompt_tokens":64,"completion_tokens":8}}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let mut s = stream;
+            let _ = s.write_all(wire.as_bytes());
+        }
+    });
+
+    let proxy = LatticeProxy::bind(ProxyConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        upstream_base_url: format!("http://{up_addr}"),
+        state_dir: None,
+        model: ModelSpec::glm_54_1m(),
+        inject_cache_salt: false,
+        cache_salt_secret: None,
+        lmcache_controller_url: None,
+    })
+    .expect("proxy");
+    let p_addr = proxy.local_addr();
+    let shutdown = proxy.shutdown_handle();
+    let p_handle = std::thread::spawn(move || {
+        let _ = proxy.serve();
+    });
+
+    let payload = json!({
+        "model": "glm-5.4",
+        "thinking": {"type": "disabled"},
+        "messages": [
+            {"role": "system", "content": "GLM system root."},
+            {"role": "user", "content": "Say hello."}
+        ]
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let mut client = TcpStream::connect(p_addr).expect("connect");
+    client.write_all(req.as_bytes()).expect("write");
+    let mut resp_buf = String::new();
+    let _ = client.read_to_string(&mut resp_buf);
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = p_handle.join();
+
+    let ups = captured.lock().expect("lock");
+    assert_eq!(ups.len(), 1);
+    assert_eq!(
+        ups[0]["thinking"]["type"],
+        json!("enabled"),
+        "GLM-5.4 forced-thinking guard MUST rewrite thinking.type='disabled' -> 'enabled'!"
+    );
+    assert_eq!(ups[0]["reasoning_effort"], json!("low"));
 }

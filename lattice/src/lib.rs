@@ -29,29 +29,34 @@ pub use compiler::{
 pub use engine::{CompressedPayloadReport, LatticeEngine, TurnStepOutcome};
 pub use error::{LatticeError, Result};
 pub use features::{
-    compute_rolling_chunk_chain, diff_rolling_chunk_chains, export_okf_bundle, hmac_sha256_hex,
-    parse_okf_bundle, parse_okf_frontmatter, resolve_okf_link, validate_okf_bundle, ActorKind,
-    ActorStamp, ArtifactTrailEntry, AttestationReceipt, AttestationVerdict, AttestedCheck,
-    BranchMergeReport, BudgetForecastReport, ChunkChainReport, ConflictResolution,
-    ContextStateSnapshot, ContextTreeEntry, ContextTreeReport, ContractLattice, DecisionLedger,
-    DecisionRecord, DecisionStatus, DualTimescaleProfile, ErasureReceipt, FocusedCompactionReport,
-    HandoffPacket, HarnessToolCall, HarnessToolOutput, MaterializedPrompt, NodeAttributionEntry,
+    compute_rolling_chunk_chain, decorate_tool_schema_with_defer, diff_rolling_chunk_chains,
+    export_okf_bundle, extract_wikilinks, format_qwen_xml_tool_call, hmac_sha256_hex,
+    parse_okf_bundle, parse_okf_frontmatter, resolve_okf_link, select_reasoning_with_policy,
+    validate_okf_bundle, ActorKind, ActorStamp, ArtifactTrailEntry, AttestationReceipt,
+    AttestationVerdict, AttestedCheck, BranchMergeReport, BudgetForecastReport, ChunkChainReport,
+    ConflictResolution, ContextStateSnapshot, ContextTreeEntry, ContextTreeReport, ContractLattice,
+    DecisionLedger, DecisionRecord, DecisionStatus, DualTimescaleProfile, ErasureReceipt,
+    FocusedCompactionReport, HandoffPacket, HarnessToolCall, HarnessToolOutput,
+    LoopAndBackstopsReport, MarkovResetReport, MaterializedPrompt, NodeAttributionEntry,
     OkfConceptDoc, OkfExportReport, OkfFrontmatter, OkfIngestReport, OkfTrustTier,
     OkfValidationIssue, OkfValidationReport, PhiMergeEntry, PinInventoryReport, PinLeaseEntry,
     PrefixCacheAligner, ProfileSnapshot, ScopedContract, SourceRef, SubagentAccessMode,
-    SubagentBrief, SubagentHandoff, SymbolBodyReport, SymbolEntry, SymbolListingReport,
-    TokenAttributionReport, ToolTelemetryMatrix, TrustLattice, TrustTier, LMCACHE_BLEND_SEPARATOR,
+    SubagentBrief, SubagentHandoff, SubagentSplitDecision, SymbolBodyReport, SymbolEntry,
+    SymbolListingReport, TokenAttributionReport, ToolTelemetryMatrix, TrustLattice, TrustTier,
+    LMCACHE_BLEND_SEPARATOR,
 };
 pub use graph::{ClosedBlockWardTree, TreeRetrievalReport};
 pub use info::{
-    compute_beta_lloyd_max, fwht_inplace_orthonormal, project_sparse_to_dense,
-    spherical_cap_noise_floor, BitPlaneQuantizedVec, FeatureInterner, InternedSparseVec,
-    QuantBits, TurboVecCodebook, ZeroFnBitSignature,
+    canonicalize_surjective, compute_beta_lloyd_max, fwht_inplace_orthonormal,
+    project_sparse_to_dense, spherical_cap_noise_floor, BitPlaneQuantizedVec,
+    EngramBoilerplateTable, EngramPhraseIndex, FeatureInterner, InternedSparseVec, QuantBits,
+    TurboVecCodebook, ZeroFnBitSignature,
 };
 pub use invariants::PinLease;
 pub use server::{LatticeProxy, McpServer, ProxyConfig, ProxyStats};
 pub use transform::ContentKind;
 pub use types::{
-    AblationConfig, ApiUsageReport, ArtifactHash, DagNode, ModelSpec, NodeId, ProviderKind,
-    ProviderPricing, ResourceKey, SsaVersion, ToolEffect, TurnEvent,
+    AblationConfig, ApiUsageReport, ArtifactHash, DagNode, FoldScale, MediaAttachment, ModelSpec,
+    NodeId, ProviderKind, ProviderPricing, ReasoningEffort, ResourceKey, RetrievalMode,
+    SsaVersion, ThinkingRetentionPolicy, ToolEffect, TurnEvent,
 };

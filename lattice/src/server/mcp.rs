@@ -1098,6 +1098,84 @@ impl McpServer {
                 }
             }
 
+            // v0.0.10 3 New Frontier-Lab Harness Tools (37 total universal-namespace MCP tools):
+            "lattice_evaluate_subagent_split" => {
+                let mode_str = args
+                    .get("access_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read_only");
+                let access_mode = if mode_str.eq_ignore_ascii_case("exclusive_writer") {
+                    crate::features::SubagentAccessMode::ExclusiveWriter
+                } else {
+                    crate::features::SubagentAccessMode::ReadOnly
+                };
+                let requested_write_paths: BTreeSet<crate::types::ResourceKey> = args
+                    .get("requested_write_paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| crate::types::ResourceKey::file(s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let estimated_trace_tokens = args
+                    .get("estimated_trace_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000) as usize;
+                let estimated_handoff_tokens = args
+                    .get("estimated_handoff_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(600) as usize;
+                let estimated_brief_tokens = args
+                    .get("estimated_brief_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(500) as usize;
+                let out = engine
+                    .execute_tool(HarnessToolCall::EvaluateSubagentSplit {
+                        access_mode,
+                        requested_write_paths,
+                        estimated_trace_tokens,
+                        estimated_handoff_tokens,
+                        estimated_brief_tokens,
+                    })
+                    .map_err(|e| format!("evaluate_subagent_split failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::SubagentSplit(dec) => {
+                        serde_json::to_value(&dec).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_trigger_markov_reset" => {
+                let keep_recent_tail = args
+                    .get("keep_recent_tail")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4) as usize;
+                let out = engine
+                    .execute_tool(HarnessToolCall::TriggerMarkovReset { keep_recent_tail })
+                    .map_err(|e| format!("trigger_markov_reset failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::MarkovReset(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
+            "lattice_inspect_loop_and_backstops" => {
+                let out = engine
+                    .execute_tool(HarnessToolCall::InspectLoopAndBackstops)
+                    .map_err(|e| format!("inspect_loop_and_backstops failed: {e}"))?;
+                match out {
+                    HarnessToolOutput::LoopAndBackstops(rep) => {
+                        serde_json::to_value(&rep).map_err(|e| format!("serialization error: {e}"))
+                    }
+                    _ => Err("unexpected tool output variant".to_string()),
+                }
+            }
+
             other => Err(format!("unknown LATTICE MCP tool: '{other}'")),
         }
     }
@@ -1498,6 +1576,38 @@ fn tool_definitions() -> Vec<Value> {
                     "branch_name": { "type": "string", "description": "Source branch name to merge into active branch" }
                 },
                 "required": ["branch_name"]
+            }
+        }),
+        json!({
+            "name": "lattice_evaluate_subagent_split",
+            "description": "Quantitative pre-split subagent admission gate (Context First, Parallelize Second): compares isolation benefit against briefing, uncached prefix rebuild, coordination tax, and write-lock conflicts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "access_mode": { "type": "string", "enum": ["read_only", "exclusive_writer"], "default": "read_only" },
+                    "requested_write_paths": { "type": "array", "items": { "type": "string" } },
+                    "estimated_trace_tokens": { "type": "integer", "default": 8000 },
+                    "estimated_handoff_tokens": { "type": "integer", "default": 600 },
+                    "estimated_brief_tokens": { "type": "integer", "default": 500 }
+                }
+            }
+        }),
+        json!({
+            "name": "lattice_trigger_markov_reset",
+            "description": "Executes a zero-LLM deterministic Markovian Horizon Reset: flushes non-pinned historical spans into lossless Merkle stubs and returns a structured SSA/Decision/Backstop State Capsule.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keep_recent_tail": { "type": "integer", "minimum": 1, "default": 4 }
+                }
+            }
+        }),
+        json!({
+            "name": "lattice_inspect_loop_and_backstops",
+            "description": "Returns 3-tier cycle/marathon-thinking/drift guard diagnostics, Agent-R lowest_clean_ancestor rewind target, Deterministic Host Backstops (pending/completed asks, plan, live subagents), and Ski-Rental clear_thinking verdict.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }),
     ];

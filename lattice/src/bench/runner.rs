@@ -224,7 +224,7 @@ pub fn run_lattice_on_workload(
     ))
 }
 
-/// Runs the complete 20-workload x 15-strategy benchmark arena (LATTICE v0.0.9 vs v0.0.8..v0.0.1 vs 7 baselines).
+/// Runs the complete 24-workload x 16-strategy benchmark arena (LATTICE v0.0.10 vs v0.0.9..v0.0.1 vs 7 baselines).
 pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let mut all_results = Vec::new();
@@ -269,6 +269,11 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
         )?);
         all_results.push(run_lattice_on_workload(
             "LATTICE(v0.0.9)",
+            AblationConfig::v0_0_9_reference(),
+            wl,
+        )?);
+        all_results.push(run_lattice_on_workload(
+            "LATTICE(v0.0.10)",
             AblationConfig::default(),
             wl,
         )?);
@@ -276,11 +281,12 @@ pub fn run_full_benchmark_suite() -> Result<Vec<StrategyMetrics>> {
     Ok(all_results)
 }
 
-/// Runs controlled scientific ablations removing each mathematical layer one at a time (44 variants).
+/// Runs controlled scientific ablations removing each mathematical layer one at a time (50 variants).
 pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
     let workloads = generate_all_workloads();
     let variants: Vec<(&str, AblationConfig)> = vec![
-        ("LATTICE:v0.0.9", AblationConfig::default()),
+        ("LATTICE:v0.0.10", AblationConfig::default()),
+        ("LATTICE:v0.0.9", AblationConfig::v0_0_9_reference()),
         ("LATTICE:v0.0.8", AblationConfig::v0_0_8_reference()),
         ("LATTICE:v0.0.7", AblationConfig::v0_0_7_reference()),
         ("LATTICE:v0.0.6", AblationConfig::v0_0_6_reference()),
@@ -288,6 +294,41 @@ pub fn run_ablation_suite() -> Result<Vec<StrategyMetrics>> {
         ("LATTICE:v0.0.3", AblationConfig::v0_0_3_reference()),
         ("LATTICE:v0.0.2", AblationConfig::v0_0_2_reference()),
         ("LATTICE:v0.0.1", AblationConfig::v0_0_1_reference()),
+        (
+            "Ablate:-EngramPhrase",
+            AblationConfig {
+                enable_engram_phrase_memory: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-Csa2DsaHier",
+            AblationConfig {
+                enable_csa2_dsa_hierarchy: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-FrontierThink",
+            AblationConfig {
+                enable_frontier_adapters_and_thinking: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-MarkovBackstop",
+            AblationConfig {
+                enable_markov_twoscale_and_host_backstops: false,
+                ..Default::default()
+            },
+        ),
+        (
+            "Ablate:-UtilLoopGuard",
+            AblationConfig {
+                enable_utility_credit_and_loop_guards: false,
+                ..Default::default()
+            },
+        ),
         (
             "Ablate:-IfcUnicodeSec",
             AblationConfig {
@@ -630,11 +671,11 @@ pub fn format_results_table(results: &[StrategyMetrics]) -> String {
 
     // Paired Exact Two-Sided McNemar Significance Summary (BasinKV scientific benchmark hygiene)
     let pairs_to_check = [
-        ("LATTICE(v0.0.9)", "B6:HeadroomCrush"),
-        ("LATTICE(v0.0.9)", "B3:ObsMask(M=10)"),
-        ("LATTICE(v0.0.9)", "LATTICE(v0.0.8)"),
-        ("LATTICE(v0.0.9)", "LATTICE(v0.0.7)"),
-        ("LATTICE:v0.0.9", "LATTICE:v0.0.8"),
+        ("LATTICE(v0.0.10)", "B6:HeadroomCrush"),
+        ("LATTICE(v0.0.10)", "B3:ObsMask(M=10)"),
+        ("LATTICE(v0.0.10)", "LATTICE(v0.0.9)"),
+        ("LATTICE(v0.0.10)", "LATTICE(v0.0.8)"),
+        ("LATTICE:v0.0.10", "LATTICE:v0.0.9"),
     ];
     let mut mcnemar_lines = Vec::new();
     for (a_name, b_name) in pairs_to_check {

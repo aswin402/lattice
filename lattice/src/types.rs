@@ -576,7 +576,69 @@ pub enum ProviderKind {
     LmCacheBlend,
     /// BasinKV bounded-VRAM local/RAM/NVMe sparse KV serving (`OKVP1`/`OKVS1`, 16-token blocks).
     BasinKVLocal,
+    /// v0.0.10: MiniMax M4/M3/M3.1-Flash (mandatory Interleaved Thinking, 16/128-tok MSA/MSA2 blocks, up to 93.75% cache discount).
+    MiniMax,
+    /// v0.0.10: Zhipu AI / Z.ai GLM-4.7..GLM-5.4 (Preserved/Interleaved `clear_thinking`, forced thinking, `reasoning_effort`, 64-tok blocks).
+    ZaiGlm,
+    /// v0.0.10: Alibaba Model Studio / DashScope (up to 4 explicit `cache_control` breakpoints, 1024-tok floor, Qwen3/3.5/3.6 `<think>` hygiene).
+    QwenDashScope,
+    /// v0.0.10: Qwen3-Next / Qwen3.5 / Qwen3.6 3:1 Hybrid Gated DeltaNet (75% recurrent state + 25% full attention; checkpoint-aligned suffix replay).
+    QwenHybridLinear,
     Generic,
+}
+
+/// v0.0.10 (GLM-5.3/5.4 & MiniMax): Structured reasoning-effort level for forced-thinking models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReasoningEffort {
+    Low,
+    #[default]
+    High,
+    Max,
+}
+
+/// v0.0.10 (GLM-4.7..5.4 / MiniMax / Qwen3.6): Governs historical `reasoning_content` retention across turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThinkingRetentionPolicy {
+    /// Preserve all historical reasoning verbatim (`clear_thinking: false`, max KV prefix reuse).
+    PreserveAll,
+    /// Preserve reasoning only inside active `user_turn_epoch` (`clear_thinking: true`, DeepSeek-V3.2 style).
+    ActiveTurnEpochOnly,
+    /// Analytical Ski-Rental break-even: preserve while `R_old <= ((1 - rho) / (rho * H_rem)) * S_suffix`, else clear.
+    #[default]
+    SkiRentalAdaptive,
+}
+
+/// v0.0.10 (DeepSeek-V4.1-Flash CSA2): Cross-turn retrieval execution mode driven by BOCPD/JSD drift.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetrievalMode {
+    /// Full WardTree + PPR + CELF recomputation (phase shift, epoch close, or sweep).
+    #[default]
+    Full,
+    /// Reuse cached closed-block sketches, re-score only against new query.
+    Reindex,
+    /// Reuse prior structural selection verbatim and append only fresh open-window turns (sub-ms + 100% prefix stability).
+    Reuse,
+}
+
+/// v0.0.10 (Tongyi AgentFold): Dual-granularity deterministic folding scale.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FoldScale {
+    /// Single-step granular condensation preserving local code/log/diff anchors.
+    #[default]
+    Granular,
+    /// Multi-step deep consolidation collapsing a resolved SESE/Leiden sub-task into one typed capsule.
+    Deep,
+}
+
+/// v0.0.10 (Cache-Safe Multimodal Frame Tiering, generalizing Open-AutoGLM without per-turn KV busts):
+/// Content-addressed media metadata stored once in `MerkleStore` (exact SHA-256 dedup across unchanged frames).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub hash: ArtifactHash,
+    pub media_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub est_tokens: usize,
 }
 
 /// Exact provider / serving-engine pricing and KV-cache physics (not heuristics).
@@ -601,12 +663,25 @@ pub struct ProviderPricing {
     /// Minimum chunk size in tokens eligible for CacheBlend framing (prevents tiny-chunk BPE/sink drift).
     #[serde(default)]
     pub blend_min_tokens: usize,
-    /// Block granularity in tokens (e.g. 256 for LMCache, 128 for OpenAI, 64 for DeepSeek, 16 for vLLM/PORTAL).
+    /// Block granularity in tokens (e.g. 256 for LMCache, 128 for OpenAI, 64 for DeepSeek/GLM, 16 for BasinKV/MSA2/PORTAL).
     pub cache_block_tokens: usize,
     /// Minimum prefix length before caching activates.
     pub min_cache_prefix_tokens: usize,
     /// Cache TTL in seconds (used for active cache-warming telemetry).
     pub cache_ttl_secs: u64,
+    /// v0.0.10 (GLM-5.3/5.4): True if API rejects `thinking.type = "disabled"` with HTTP 400 (must use `reasoning_effort`).
+    #[serde(default)]
+    pub requires_forced_thinking: bool,
+    /// v0.0.10 (DeepSeek-V4.1-Flash / Anthropic / MiniMax / Qwen): Native `defer_loading: true` tool schema deferral.
+    #[serde(default)]
+    pub supports_defer_loading: bool,
+    /// v0.0.10 (Qwen3-Next / 3.5 / 3.6 Gated DeltaNet 3:1): Fraction of linear-recurrent state layers in `[0.0, 1.0]`.
+    /// Non-zero recurrent ratio forces checkpoint-aligned suffix replay on prefix edits (disables CacheBlend/PORTAL).
+    #[serde(default)]
+    pub hybrid_recurrent_ratio: f64,
+    /// v0.0.10 (MiniMax / GLM-5.4 / Anthropic / Qwen3.6): Default interleaved thinking retention across tool loops.
+    #[serde(default)]
+    pub interleaved_thinking_default: bool,
 }
 
 fn default_blend_recompute_ratio() -> f64 {
@@ -627,6 +702,10 @@ impl ProviderPricing {
             cache_block_tokens: 1,
             min_cache_prefix_tokens: 1024,
             cache_ttl_secs: 300,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
         }
     }
 
@@ -643,6 +722,10 @@ impl ProviderPricing {
             cache_block_tokens: 128,
             min_cache_prefix_tokens: 1024,
             cache_ttl_secs: 600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
         }
     }
 
@@ -659,6 +742,220 @@ impl ProviderPricing {
             cache_block_tokens: 64,
             min_cache_prefix_tokens: 64,
             cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
+        }
+    }
+
+    /// DeepSeek-V4-Pro (2026, 1M ctx, 30:1 off-peak cache discount `$0.66 / $0.022`, CSA+HCA).
+    pub fn deepseek_v4_pro() -> Self {
+        Self {
+            prefill_per_mtok: 0.66,
+            cache_write_per_mtok: 0.66,
+            cache_read_per_mtok: 0.022,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
+        }
+    }
+
+    /// DeepSeek-V4.1-Flash (`deepseek-flash`, Dec 2026, 1M ctx, **50:1** off-peak discount `$0.15 / $0.003`, CSA2 + `defer_loading: true`).
+    pub fn deepseek_v41_flash() -> Self {
+        Self {
+            prefill_per_mtok: 0.15,
+            cache_write_per_mtok: 0.15,
+            cache_read_per_mtok: 0.003,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
+        }
+    }
+
+    /// MiniMax-M4 (Dec 2026, 1M ctx / 400K workbench, **16:1** cache discount `$0.80 / $0.05`, 16-tok MSA2 NVMe blocks).
+    pub fn minimax_m4() -> Self {
+        Self {
+            prefill_per_mtok: 0.80,
+            cache_write_per_mtok: 0.80,
+            cache_read_per_mtok: 0.05,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 16,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// MiniMax-M3 (2026, 1M ctx / 400K workbench, 5:1 cache discount `$0.30 / $0.06`, 128-tok MSA blocks).
+    pub fn minimax_m3() -> Self {
+        Self {
+            prefill_per_mtok: 0.30,
+            cache_write_per_mtok: 0.30,
+            cache_read_per_mtok: 0.06,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 128,
+            min_cache_prefix_tokens: 128,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// MiniMax-M3.1-Flash (Oct 2026, 1M ctx / 512K workbench, 10:1 cache discount `$0.15 / $0.015`).
+    pub fn minimax_m31_flash() -> Self {
+        Self {
+            prefill_per_mtok: 0.15,
+            cache_write_per_mtok: 0.15,
+            cache_read_per_mtok: 0.015,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 128,
+            min_cache_prefix_tokens: 128,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// Z.ai / Zhipu GLM-4.7 (Dec 2025, 200K ctx, `$0.60 / $0.11`, 64-tok blocks, Preserved/Interleaved thinking).
+    pub fn zai_glm_47() -> Self {
+        Self {
+            prefill_per_mtok: 0.60,
+            cache_write_per_mtok: 0.60,
+            cache_read_per_mtok: 0.11,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// Z.ai / Zhipu GLM-5 (Feb 2026, 200K ctx, DSA, `$1.00 / $0.20`, 64-tok blocks).
+    pub fn zai_glm_5() -> Self {
+        Self {
+            prefill_per_mtok: 1.00,
+            cache_write_per_mtok: 1.00,
+            cache_read_per_mtok: 0.20,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// Z.ai / Zhipu GLM-5.4 (Nov 2026, 1M ctx, Loop Transformer, forced thinking + `clear_thinking: false` default, `$1.40 / $0.26`).
+    pub fn zai_glm_54() -> Self {
+        Self {
+            prefill_per_mtok: 1.40,
+            cache_write_per_mtok: 1.40,
+            cache_read_per_mtok: 0.26,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 64,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: true,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// Alibaba Qwen DashScope explicit Context Cache (`1.25x` write / `0.10x` read, 1024-tok floor, up to 4 breakpoints).
+    pub fn qwen_dashscope() -> Self {
+        Self {
+            prefill_per_mtok: 0.50,
+            cache_write_per_mtok: 0.625,
+            cache_read_per_mtok: 0.05,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 1024,
+            cache_ttl_secs: 300,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: true,
+        }
+    }
+
+    /// Qwen3-Next / Qwen3.5 / Qwen3.6 3:1 Gated DeltaNet Hybrid Linear Attention (75% recurrent state $S_t$ + 25% Gated Attention).
+    pub fn qwen_hybrid_linear() -> Self {
+        Self {
+            prefill_per_mtok: 0.25,
+            cache_write_per_mtok: 0.25,
+            cache_read_per_mtok: 0.05,
+            supports_prefix_cache: true,
+            supports_portal_visibility: false,
+            supports_cache_blend: false,
+            blend_recompute_ratio: 1.0,
+            blend_min_tokens: 0,
+            cache_block_tokens: 64,
+            min_cache_prefix_tokens: 256,
+            cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: true,
+            hybrid_recurrent_ratio: 0.75,
+            interleaved_thinking_default: true,
         }
     }
 
@@ -675,6 +972,10 @@ impl ProviderPricing {
             cache_block_tokens: 1,
             min_cache_prefix_tokens: 0,
             cache_ttl_secs: 0,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
         }
     }
 
@@ -691,6 +992,10 @@ impl ProviderPricing {
             cache_block_tokens: 16,
             min_cache_prefix_tokens: 16,
             cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
         }
     }
 
@@ -708,6 +1013,10 @@ impl ProviderPricing {
             cache_block_tokens: 256,
             min_cache_prefix_tokens: 256,
             cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
         }
     }
 
@@ -725,6 +1034,10 @@ impl ProviderPricing {
             cache_block_tokens: 256,
             min_cache_prefix_tokens: 256,
             cache_ttl_secs: 3600,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
         }
     }
 
@@ -742,6 +1055,10 @@ impl ProviderPricing {
             cache_block_tokens: 16,
             min_cache_prefix_tokens: 64,
             cache_ttl_secs: 7200,
+            requires_forced_thinking: false,
+            supports_defer_loading: false,
+            hybrid_recurrent_ratio: 0.0,
+            interleaved_thinking_default: false,
         }
     }
 
@@ -875,6 +1192,126 @@ impl ModelSpec {
         }
     }
 
+    /// DeepSeek-V4-Pro (1M nominal, 30:1 cache discount, CSA+HCA).
+    pub fn deepseek_v4_pro() -> Self {
+        Self {
+            model_id: "deepseek-v4-pro".to_string(),
+            provider: ProviderKind::DeepSeekV32,
+            nominal_window: 1_000_000,
+            max_output_tokens: 32_768,
+            effective_window: 48_000,
+            pricing: ProviderPricing::deepseek_v4_pro(),
+        }
+    }
+
+    /// DeepSeek-V4.1-Flash (`deepseek-flash`, 1M nominal, **50:1** cache discount, CSA2 + `defer_loading`).
+    pub fn deepseek_v41_flash() -> Self {
+        Self {
+            model_id: "deepseek-v4.1-flash".to_string(),
+            provider: ProviderKind::DeepSeekV32,
+            nominal_window: 1_000_000,
+            max_output_tokens: 32_768,
+            effective_window: 32_768,
+            pricing: ProviderPricing::deepseek_v41_flash(),
+        }
+    }
+
+    /// MiniMax-M4 (1M Warehouse / 400K Workbench, 16:1 cache discount, 16-tok MSA2 NVMe blocks, Interleaved Thinking).
+    pub fn minimax_m4() -> Self {
+        Self {
+            model_id: "minimax-m4".to_string(),
+            provider: ProviderKind::MiniMax,
+            nominal_window: 1_000_000,
+            max_output_tokens: 32_768,
+            effective_window: 40_000,
+            pricing: ProviderPricing::minimax_m4(),
+        }
+    }
+
+    /// MiniMax-M3 (1M nominal, 5:1 cache discount, 128-tok MSA blocks).
+    pub fn minimax_m3() -> Self {
+        Self {
+            model_id: "minimax-m3".to_string(),
+            provider: ProviderKind::MiniMax,
+            nominal_window: 1_000_000,
+            max_output_tokens: 16_384,
+            effective_window: 36_000,
+            pricing: ProviderPricing::minimax_m3(),
+        }
+    }
+
+    /// MiniMax-M3.1-Flash (1M nominal, 10:1 cache discount, 128-tok MSA blocks).
+    pub fn minimax_m31_flash() -> Self {
+        Self {
+            model_id: "minimax-m3.1-flash".to_string(),
+            provider: ProviderKind::MiniMax,
+            nominal_window: 1_000_000,
+            max_output_tokens: 16_384,
+            effective_window: 36_000,
+            pricing: ProviderPricing::minimax_m31_flash(),
+        }
+    }
+
+    /// Z.ai GLM-4.7 (200K ctx, Preserved/Interleaved Thinking).
+    pub fn glm_47_200k() -> Self {
+        Self {
+            model_id: "glm-4.7".to_string(),
+            provider: ProviderKind::ZaiGlm,
+            nominal_window: 200_000,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::zai_glm_47(),
+        }
+    }
+
+    /// Z.ai GLM-5 (200K ctx, DSA, TITO).
+    pub fn glm_5_200k() -> Self {
+        Self {
+            model_id: "glm-5".to_string(),
+            provider: ProviderKind::ZaiGlm,
+            nominal_window: 200_000,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::zai_glm_5(),
+        }
+    }
+
+    /// Z.ai GLM-5.4 (1M ctx, Loop Transformer, forced thinking + `clear_thinking: false` default).
+    pub fn glm_54_1m() -> Self {
+        Self {
+            model_id: "glm-5.4".to_string(),
+            provider: ProviderKind::ZaiGlm,
+            nominal_window: 1_000_000,
+            max_output_tokens: 32_768,
+            effective_window: 36_000,
+            pricing: ProviderPricing::zai_glm_54(),
+        }
+    }
+
+    /// Alibaba Qwen DashScope (256K ctx, up to 4 explicit `cache_control` breakpoints, 1024-tok floor).
+    pub fn qwen_dashscope_256k() -> Self {
+        Self {
+            model_id: "qwen3.5-plus".to_string(),
+            provider: ProviderKind::QwenDashScope,
+            nominal_window: 262_144,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::qwen_dashscope(),
+        }
+    }
+
+    /// Qwen3-Next / Qwen3.6 3:1 Hybrid Gated DeltaNet (256K ctx, 75% recurrent state checkpointing).
+    pub fn qwen_hybrid_linear_256k() -> Self {
+        Self {
+            model_id: "qwen3.6-35b-a3b".to_string(),
+            provider: ProviderKind::QwenHybridLinear,
+            nominal_window: 262_144,
+            max_output_tokens: 16_384,
+            effective_window: 32_768,
+            pricing: ProviderPricing::qwen_hybrid_linear(),
+        }
+    }
+
     /// Strict usable input token ceiling: W_model - R_output - R_safety(2% of usable).
     /// Prevents raw-vs-usable deadlock (Codex #40095).
     pub fn usable_window(&self) -> usize {
@@ -951,6 +1388,15 @@ pub enum TurnEvent {
         query: String,
         reason: String,
         dry_run: bool,
+    },
+    /// v0.0.10 (Cache-Safe Multimodal Frame Tiering): Content-addressed visual frame observation
+    /// stored once in `MerkleStore` and rendered in Zone 3 / swept at LazySweep break-even (0 per-turn KV busts!).
+    MediaFrame {
+        description: String,
+        media_type: String,
+        width: u32,
+        height: u32,
+        raw_payload: String,
     },
 }
 
@@ -1029,6 +1475,21 @@ pub struct AblationConfig {
     /// v0.0.9 Layer 4c/5b/7 (BOCPD + Conformal E-Detector + DtACI + AdaGReS): Conjugate NIG BOCPD + conformal e-detector phase shifts,
     /// closed-loop fault-driven DtACI conformal recall, AdaGReS pool-adaptive beta* & RLS wire/stub estimator.
     pub enable_bocpd_dtaci_adagres: bool,
+    /// v0.0.10 Layer 4d/0e (DeepSeek Engram + ReMe): Surjective canonicalizer P, O(1) K-head prime-modulo N-gram conditional memory,
+    /// Beta-centered cosine collision gate alpha_t, static boilerplate offloading & bidirectional `[[wikilink]]` graph edges.
+    pub enable_engram_phrase_memory: bool,
+    /// v0.0.10 Layer 3e/5b (DeepSeek CSA2 + V4 HCA + DSA + NSA + MiniMax MSA2): 3-mode cross-turn retrieval (`Full`/`Reindex`/`Reuse`),
+    /// ReLU noise-rectified multi-subspace scorer + online detached KL calibration, HCA global epoch backbone & NSA half-stride shadow sketches.
+    pub enable_csa2_dsa_hierarchy: bool,
+    /// v0.0.10 Layer 6a/6c (MiniMax M4 + GLM-5.4 + Qwen3.6 + DeepSeek-V4.1-Flash): Frontier adapters, TITO wire freeze,
+    /// analytical Ski-Rental `clear_thinking` break-even controller, hybrid-linear suffix replay & cache-safe multimodal frame tiering.
+    pub enable_frontier_adapters_and_thinking: bool,
+    /// v0.0.10 Layer 2a/6b (Tongyi IterResearch + AgentFold + MiniMax Code + Tree-MSA): Deterministic Host Backstops (pending/completed asks,
+    /// active plan, live subagents), two-scale `Granular`/`Deep` folding, Markovian State Reset, S1-S5 safety ladder, HLD linearization & split gate.
+    pub enable_markov_twoscale_and_host_backstops: bool,
+    /// v0.0.10 Layer 1d/5b/7 (Tongyi ReMe + Zhipu CompactionRL/SAO + Twilight + Agent-R + qwen-code/M1/GLM-5.4): Wilson-UCB/E-Value memory
+    /// utility pruning, cross-segment blame + EXP3-IX, Skip-Observation BOCPD, Twilight Top-p nucleus cap & 3-tier cycle/marathon-thinking guards.
+    pub enable_utility_credit_and_loop_guards: bool,
 }
 
 impl Default for AblationConfig {
@@ -1073,12 +1534,17 @@ impl Default for AblationConfig {
             enable_deep_cut_lazysweep: true,
             enable_phase_actr_memory: true,
             enable_bocpd_dtaci_adagres: true,
+            enable_engram_phrase_memory: true,
+            enable_csa2_dsa_hierarchy: true,
+            enable_frontier_adapters_and_thinking: true,
+            enable_markov_twoscale_and_host_backstops: true,
+            enable_utility_credit_and_loop_guards: true,
         }
     }
 }
 
 impl AblationConfig {
-    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.1` reference configuration (all v0.0.2–v0.0.10 layers disabled).
     pub fn v0_0_1_reference() -> Self {
         Self {
             enable_structural_crushing: false,
@@ -1109,11 +1575,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.2` reference configuration (v0.0.3–v0.0.10 layers disabled).
     pub fn v0_0_2_reference() -> Self {
         Self {
             enable_ppmi_subword: false,
@@ -1140,11 +1611,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.3` reference configuration (v0.0.4–v0.0.10 layers disabled).
     pub fn v0_0_3_reference() -> Self {
         Self {
             enable_dred_tms: false,
@@ -1170,11 +1646,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.5` reference configuration (v0.0.6–v0.0.10 layers disabled).
     pub fn v0_0_5_reference() -> Self {
         Self {
             enable_chunk_alignment: false,
@@ -1196,11 +1677,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.6` reference configuration (v0.0.7–v0.0.10 layers disabled).
     pub fn v0_0_6_reference() -> Self {
         Self {
             enable_turbovec_b4_b2: false,
@@ -1217,11 +1703,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.7` reference configuration (v0.0.8–v0.0.9 layers disabled).
+    /// Frozen `LATTICE v0.0.7` reference configuration (v0.0.8–v0.0.10 layers disabled).
     pub fn v0_0_7_reference() -> Self {
         Self {
             enable_causal_arc_prior: false,
@@ -1234,11 +1725,16 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }
 
-    /// Frozen `LATTICE v0.0.8` reference configuration (v0.0.9 IFC/FSM-CDC/deep-cut/ACT-R/BOCPD layers disabled).
+    /// Frozen `LATTICE v0.0.8` reference configuration (v0.0.9–v0.0.10 layers disabled).
     pub fn v0_0_8_reference() -> Self {
         Self {
             enable_ifc_unicode_security: false,
@@ -1246,6 +1742,23 @@ impl AblationConfig {
             enable_deep_cut_lazysweep: false,
             enable_phase_actr_memory: false,
             enable_bocpd_dtaci_adagres: false,
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
+            ..Self::default()
+        }
+    }
+
+    /// Frozen `LATTICE v0.0.9` reference configuration (v0.0.10 4-Frontier-Lab layers disabled).
+    pub fn v0_0_9_reference() -> Self {
+        Self {
+            enable_engram_phrase_memory: false,
+            enable_csa2_dsa_hierarchy: false,
+            enable_frontier_adapters_and_thinking: false,
+            enable_markov_twoscale_and_host_backstops: false,
+            enable_utility_credit_and_loop_guards: false,
             ..Self::default()
         }
     }

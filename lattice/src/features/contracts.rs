@@ -611,7 +611,12 @@ pub fn is_contract_filename(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     matches!(
         base,
-        "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | ".cursorrules" | "copilot-instructions.md"
+        "AGENTS.md"
+            | "CLAUDE.md"
+            | "GEMINI.md"
+            | "QWEN.md"
+            | ".cursorrules"
+            | "copilot-instructions.md"
     )
 }
 

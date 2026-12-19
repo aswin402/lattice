@@ -4,7 +4,7 @@
 //! turn-by-turn through:
 //! 1. **Raw Passthrough** (unmodified baseline wire tokens & invoice)
 //! 2. **Headroom-Style Stateless Crush** (live-zone crushing without frozen-prefix alignment or SSA/LazySweep)
-//! 3. **LATTICE (v0.0.9)** (Zone-0 DFA/Diff hoisting + 2D IFC/Unicode security + zero-regex polyglot FSM + FastCDC + deep-cut LazySweep + ACT-R/TinyLFU + BOCPD/DtACI/AdaGReS + SSA/PDG/Goldilocks)
+//! 3. **LATTICE (v0.0.10)** (4-frontier-lab synthesis: Engram conditional memory, CSA2/DSA/NSA/MSA2/HCA, Twilight Top-p, Markovian reset & Host Backstops, Skip-Obs BOCPD, 3-Tier Loop Guards, TITO & multimodal tiering)
 //!    skeletonizer + JSON/Log/Diff/Tabular crushing + Closed-Block Ward Tree + SSA/PDG/Goldilocks/LazySweep)
 //!
 //! Also supports optional `--live-url <http://...>` probing against a live proxy or local LLM endpoint.
@@ -500,7 +500,7 @@ fn eval_lattice_v003(
     }
 
     Ok(build_summary(
-        "LATTICE(v0.0.9)",
+        "LATTICE(v0.0.10)",
         turns.len(),
         total_toks,
         raw_baseline_tokens,

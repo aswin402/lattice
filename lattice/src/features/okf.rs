@@ -627,6 +627,21 @@ pub fn parse_okf_bundle(
                     kind: GlossaryLinkKind::SynonymOf,
                 });
             }
+            // v0.0.10 (Tongyi ReMe `[[wikilink]]`): bidirectional bounded graph edges into GlossaryGraph
+            for wiki_target in extract_wikilinks(&body) {
+                if !wiki_target.eq_ignore_ascii_case(&canonical_term) {
+                    glossary_links.push(GlossaryLink {
+                        source: canonical_term.clone(),
+                        target: wiki_target.clone(),
+                        kind: GlossaryLinkKind::RelatedTo,
+                    });
+                    glossary_links.push(GlossaryLink {
+                        source: wiki_target,
+                        target: canonical_term.clone(),
+                        kind: GlossaryLinkKind::RelatedTo,
+                    });
+                }
+            }
         }
 
         docs.push(OkfConceptDoc {
@@ -915,6 +930,34 @@ fn collect_markdown_files_contained(
         }
     }
     Ok(())
+}
+
+/// v0.0.10 (Tongyi `ReMe` `agentscope-ai/ReMe`): Extracts `[[target]]` and `[[target|alias]]`
+/// wikilinks from Markdown knowledge notes for bounded bidirectional graph expansion (zero regexes).
+pub fn extract_wikilinks(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let bytes = markdown.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            let start = i + 2;
+            if let Some(rel_end) = markdown[start..].find("]]") {
+                let raw = markdown[start..start + rel_end].trim();
+                let target = raw.split('|').next().unwrap_or(raw).trim();
+                if !target.is_empty() && target.len() <= 96 && !target.contains('\n') {
+                    let norm = target.to_string();
+                    if seen.insert(norm.to_ascii_lowercase()) {
+                        out.push(norm);
+                    }
+                }
+                i = start + rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn extract_markdown_links(markdown: &str) -> Vec<String> {

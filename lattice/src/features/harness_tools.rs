@@ -159,10 +159,28 @@ pub enum HarnessToolCall {
     MergeSubagentBranch {
         branch_name: String,
     },
+    /// v0.0.10 (MiniMax `mcode-stack` `subagent-split-check`): Quantitative pre-split admission gate
+    /// comparing context-isolation benefit against briefing, prefix re-prefill, and coordination tax.
+    EvaluateSubagentSplit {
+        access_mode: SubagentAccessMode,
+        requested_write_paths: BTreeSet<ResourceKey>,
+        estimated_trace_tokens: usize,
+        estimated_handoff_tokens: usize,
+        estimated_brief_tokens: usize,
+    },
+    /// v0.0.10 (Tongyi `IterResearch` + DeepSeek-V3.2 BrowseComp): Explicit zero-LLM deterministic
+    /// Markovian Horizon Reset compiling a lossless SSA/Decision/Backstop State Capsule and flushing stale spans.
+    TriggerMarkovReset {
+        keep_recent_tail: usize,
+    },
+    /// v0.0.10: Inspects 3-tier loop/marathon-thinking guard state, `Agent-R` clean rewind ancestor,
+    /// deterministic Host Backstops (pending/completed asks, plan, live subagents), and `clear_thinking` break-even.
+    InspectLoopAndBackstops,
 }
 
 /// Typed tool execution results returned to the agent harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum HarnessToolOutput {
     ArtifactContent {
         hash: ArtifactHash,
@@ -190,6 +208,9 @@ pub enum HarnessToolOutput {
     PinInventory(PinInventoryReport),
     ContextTree(ContextTreeReport),
     BranchMerge(BranchMergeReport),
+    SubagentSplit(crate::features::subagents::SubagentSplitDecision),
+    MarkovReset(MarkovResetReport),
+    LoopAndBackstops(LoopAndBackstopsReport),
     Ack(String),
 }
 
@@ -344,6 +365,29 @@ pub struct BranchMergeReport {
     pub conflicts: Vec<String>,
 }
 
+/// v0.0.10 result of a zero-LLM deterministic Markovian Horizon Reset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkovResetReport {
+    pub state_capsule: String,
+    pub flushed_spans: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub tokens_reclaimed: usize,
+}
+
+/// v0.0.10 consolidated telemetry for loop guards, `Agent-R` rewind advisor & Host Backstops.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopAndBackstopsReport {
+    pub last_loop_report: crate::control::LoopGuardReport,
+    pub lowest_clean_ancestor: Option<NodeId>,
+    pub pending_user_asks: Vec<String>,
+    pub completed_user_asks: Vec<String>,
+    pub active_plan_items: Vec<String>,
+    pub live_subagents: Vec<String>,
+    pub recommended_clear_thinking: Option<bool>,
+    pub heavy_path_order_len: usize,
+}
+
 /// Live human- and machine-readable snapshot of all mathematical controller variables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextStateSnapshot {
@@ -415,4 +459,20 @@ pub struct ContextStateSnapshot {
     pub stale_nodes_count: usize,
     #[serde(default)]
     pub unverified_after_edit_count: usize,
+    #[serde(default)]
+    pub engram_phrase_hits: u64,
+    #[serde(default)]
+    pub engram_boilerplate_bytes_saved: u64,
+    #[serde(default)]
+    pub csa2_reuse_hits: u64,
+    #[serde(default)]
+    pub dsa_kl_updates: u64,
+    #[serde(default)]
+    pub markov_resets: u64,
+    #[serde(default)]
+    pub loop_cycles_caught: u64,
+    #[serde(default)]
+    pub pending_user_asks_count: usize,
+    #[serde(default)]
+    pub tito_frozen_turns: usize,
 }

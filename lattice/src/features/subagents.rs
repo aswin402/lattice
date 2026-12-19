@@ -10,6 +10,16 @@ pub enum SubagentAccessMode {
     ExclusiveWriter,
 }
 
+/// v0.0.10 (MiniMax `mcode-stack` `subagent-split-check`): Quantitative pre-split admission verdict.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentSplitDecision {
+    pub should_split: bool,
+    pub net_utility_tokens: f64,
+    pub isolation_benefit_tokens: f64,
+    pub coordination_tax_tokens: f64,
+    pub reason: String,
+}
+
 /// Physically isolated launch contract passed to a child subagent.
 /// - Physically filters `allowed_tools` (eliminating Cosmic Stack Mercury #74 tool escape!).
 /// - Passes shared discovery index by `(ResourceKey, SsaVersion, ArtifactHash)` pointers instead of
@@ -306,6 +316,101 @@ impl SubagentCoordinator {
             )));
         }
         Ok(())
+    }
+
+    /// v0.0.10 (MiniMax Code Deterministic Host Backstops): Compact live-subagent summaries
+    /// mirrored into `TailArtifactManifest::live_subagent_statuses` so compaction never loses
+    /// visibility of running background workers or their lock leases!
+    pub fn active_status_summaries(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.active_agents.len());
+        for (id, brief) in &self.active_agents {
+            let mode = match brief.access_mode {
+                SubagentAccessMode::ReadOnly => "RO",
+                SubagentAccessMode::ExclusiveWriter => "RW",
+            };
+            let lease_str = brief
+                .lease_expires_at_turn
+                .map(|t| format!("lease@{t}"))
+                .unwrap_or_else(|| "no_lease".to_string());
+            let goal_short: String = brief.goal.chars().take(48).collect();
+            out.push(format!("{id}[{mode},{lease_str}]: {goal_short}"));
+        }
+        out
+    }
+
+    /// v0.0.10 (MiniMax `mcode-stack` `subagent-split-check` — "Context First, Parallelize Second"):
+    /// Quantitative zero-magic-threshold pre-split admission gate comparing context-isolation benefit
+    /// against briefing, prefix re-prefill, and coordination tax:
+    ///
+    /// `DeltaU = (C_trace - C_handoff) * gamma_rot(L / L_eff) - (C_brief + (1 - eta_kv) * C_prefix + C_coord)`
+    ///
+    /// Rejects wasteful subagent fan-out when fragmentation/re-prefill tax exceeds workbench relief
+    /// or when requested write paths collide with an active exclusive writer lock!
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_split_gate(
+        &self,
+        access_mode: SubagentAccessMode,
+        requested_write_paths: &BTreeSet<ResourceKey>,
+        estimated_trace_tokens: usize,
+        estimated_handoff_tokens: usize,
+        estimated_brief_tokens: usize,
+        parent_active_tokens: usize,
+        parent_effective_window: usize,
+        parent_kv_hit_ratio: f64,
+    ) -> SubagentSplitDecision {
+        // 1. Check write-lock disjointness first (MAST FC2 guard).
+        let mut write_conflicts = Vec::new();
+        if access_mode == SubagentAccessMode::ExclusiveWriter {
+            for res in requested_write_paths {
+                for (locked_res, owner) in &self.write_locks {
+                    if locked_res.covers(res) || res.covers(locked_res) {
+                        write_conflicts.push(format!("{res} locked by {owner}"));
+                    }
+                }
+            }
+        }
+        if !write_conflicts.is_empty() {
+            return SubagentSplitDecision {
+                should_split: false,
+                net_utility_tokens: f64::NEG_INFINITY,
+                isolation_benefit_tokens: 0.0,
+                coordination_tax_tokens: 0.0,
+                reason: format!("write lock conflict: {}", write_conflicts.join("; ")),
+            };
+        }
+
+        // 2. Context-isolation benefit scaled by parent's convex attention utilization gamma_rot(u):
+        let u = (parent_active_tokens as f64) / (parent_effective_window.max(2048) as f64);
+        let gamma_rot = 1.0 + 0.5 * u + 1.25 * u * u;
+        let saved_parent_trace = estimated_trace_tokens.saturating_sub(estimated_handoff_tokens) as f64;
+        let isolation_benefit_tokens = saved_parent_trace * gamma_rot;
+
+        // 3. Coordination + briefing + uncached prefix rebuild tax:
+        let eta_kv = parent_kv_hit_ratio.clamp(0.0, 0.98);
+        let active_k = self.active_agents.len() as f64;
+        let coord_overhead = (256.0 * (1.0 + active_k)).min(4096.0);
+        let uncached_prefix_tax = (1.0 - eta_kv) * (parent_active_tokens.min(4096) as f64) * 0.25;
+        let coordination_tax_tokens =
+            (estimated_brief_tokens as f64) + uncached_prefix_tax + coord_overhead;
+
+        let net_utility_tokens = isolation_benefit_tokens - coordination_tax_tokens;
+        let should_split = net_utility_tokens > 0.0 && saved_parent_trace > 0.0;
+        let reason = if should_split {
+            format!(
+                "admit split: isolation_benefit={isolation_benefit_tokens:.0} tok > tax={coordination_tax_tokens:.0} tok (u={u:.2})"
+            )
+        } else {
+            format!(
+                "defer split (keep in parent): isolation_benefit={isolation_benefit_tokens:.0} tok <= tax={coordination_tax_tokens:.0} tok (u={u:.2})"
+            )
+        };
+        SubagentSplitDecision {
+            should_split,
+            net_utility_tokens,
+            isolation_benefit_tokens,
+            coordination_tax_tokens,
+            reason,
+        }
     }
 
     /// Commits a typed handoff contract, validates non-empty evidence pointers, and releases write locks.

@@ -1,7 +1,11 @@
+use crate::cache::lazysweep::{evaluate_clear_thinking_breakeven, ThinkingClearDecision};
 use crate::error::{LatticeError, Result};
 use crate::invariants::TailArtifactManifest;
 use crate::store::MerkleStore;
-use crate::types::{ArtifactHash, DagNode, ModelSpec, NodeId, NodeKind, ProviderKind, ProviderPricing};
+use crate::types::{
+    ArtifactHash, DagNode, ModelSpec, NodeId, NodeKind, ProviderKind, ProviderPricing,
+    ThinkingRetentionPolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -115,9 +119,44 @@ pub struct PrefixStabilityMonitor {
     /// Zero-collision memoization of `(stable_sha256, exact_json_wire_bytes)` for immutable
     /// historical `ToolSpan` result messages (eliminates O(T^2 * bytes) JSON + SHA-256 re-hashing!).
     result_wire_cache: HashMap<ToolResultCacheKey, (String, usize)>,
+    /// v0.0.10 (GLM-5 TITO): Verbatim frozen wire JSON bytes for historical Zone-1 assistant turns
+    /// preventing silent BPE boundary retokenization cache misses across multi-turn replays.
+    tito_frozen_wire: HashMap<NodeId, String>,
+    /// Last analytical `clear_thinking` break-even evaluation (GLM-4.7..5.4 / MiniMax / Qwen3.6).
+    last_thinking_clear: Option<ThinkingClearDecision>,
+    /// v0.0.10: Amortized Ski-Rental thinking-clear watermark — historical reasoning blocks with
+    /// `user_turn_epoch < cleared_thinking_before_epoch` are dropped in ONE batch at break-even,
+    /// preserving 100% Zone-1 prefix stability between sweeps (zero per-turn KV busts!).
+    cleared_thinking_before_epoch: u64,
 }
 
 impl PrefixStabilityMonitor {
+    /// v0.0.10 (GLM-5 TITO): Records verbatim wire bytes for a frozen historical assistant node
+    /// once and replays those exact bytes on all subsequent turns (zero JSON re-serialization drift).
+    pub fn freeze_tito_wire_bytes(&mut self, node_id: NodeId, raw_wire_json: String) {
+        self.tito_frozen_wire.entry(node_id).or_insert(raw_wire_json);
+    }
+
+    /// Returns the verbatim frozen wire JSON for `node_id` if already frozen.
+    pub fn get_tito_wire_bytes(&self, node_id: NodeId) -> Option<&str> {
+        self.tito_frozen_wire.get(&node_id).map(String::as_str)
+    }
+
+    pub fn tito_frozen_count(&self) -> usize {
+        self.tito_frozen_wire.len()
+    }
+
+    pub fn last_thinking_clear(&self) -> Option<ThinkingClearDecision> {
+        self.last_thinking_clear
+    }
+
+    /// v0.0.10: Piggybacks historical thinking clearing FOR FREE onto a `LazySweep` boundary
+    /// (zero extra KV prefix bust since the prefix suffix is already being rewritten!).
+    pub fn on_sweep_boundary(&mut self, current_user_epoch: u64) {
+        if current_user_epoch > self.cleared_thinking_before_epoch {
+            self.cleared_thinking_before_epoch = current_user_epoch;
+        }
+    }
     /// Returns the most recently emitted canonical message SHA-256 hashes (reused by `PrefixCacheAligner`
     /// so we never run a redundant second full-prompt SHA-256 pass on the same turn!).
     pub fn last_stable_hashes(&self) -> Vec<String> {
@@ -152,6 +191,9 @@ impl PrefixStabilityMonitor {
         self.last_chunk_bleed_tokens = 0;
         self.last_first_diverged_chunk = None;
         self.result_wire_cache.clear();
+        self.tito_frozen_wire.clear();
+        self.last_thinking_clear = None;
+        self.cleared_thinking_before_epoch = 0;
     }
 
     /// Computes exact prefix-cache reuse ratio against previous turn's emitted message sequence.
@@ -407,6 +449,61 @@ impl ProtocolAdapter {
             None
         };
 
+        // v0.0.10: Evaluate analytical Ski-Rental `clear_thinking` break-even when provider supports
+        // v0.0.10: Stateful Amortized Ski-Rental `clear_thinking` crossover for frontier models with
+        // preserved interleaved thinking (`ZaiGlm`, `MiniMax`, `QwenDashScope`, `QwenHybridLinear`).
+        // Counts ONLY still-live historical reasoning blocks (`epoch >= cleared_thinking_before_epoch`)
+        // and advances the watermark ONCE at Ski-Rental break-even — preserving 100% Zone-1 KV prefix
+        // stability between sweeps instead of busting the cache every turn!
+        let mut live_hist_reasoning_toks = 0usize;
+        let mut suffix_after_first_live_reasoning = 0usize;
+        let mut seen_live_hist_reasoning = false;
+        for node in ordered_nodes {
+            let r_opt = match &node.kind {
+                NodeKind::Assistant { reasoning, .. } => reasoning.as_ref(),
+                NodeKind::ToolSpan(ts) => ts.reasoning.as_ref(),
+                _ => None,
+            };
+            if node.user_turn_epoch >= monitor.cleared_thinking_before_epoch
+                && node.user_turn_epoch < current_user_epoch
+            {
+                if let Some(rb) = r_opt {
+                    if !rb.content.trim().is_empty() {
+                        live_hist_reasoning_toks +=
+                            ((rb.content.len() as f64) / bytes_per_token.max(1.0)).ceil() as usize;
+                        seen_live_hist_reasoning = true;
+                    }
+                }
+            }
+            if seen_live_hist_reasoning {
+                suffix_after_first_live_reasoning += node.active_token_count();
+            }
+        }
+        let thinking_decision = evaluate_clear_thinking_breakeven(
+            &model.pricing,
+            live_hist_reasoning_toks,
+            suffix_after_first_live_reasoning,
+            6.0,
+        );
+        monitor.last_thinking_clear = Some(thinking_decision);
+        // Out-of-band `clear_thinking` sweep ONLY triggers when historical reasoning exceeds BOTH
+        // the exact Ski-Rental break-even AND a meaningful minimum batch size (preventing repeated
+        // tiny 1K-token prefix busts on lean prompts; smaller batches piggyback FREE on `LazySweep`!).
+        let min_out_of_band_batch = (model.effective_window / 16).clamp(4096, 16384);
+        if enable_chunk_alignment
+            && thinking_decision.should_clear_thinking
+            && live_hist_reasoning_toks >= min_out_of_band_batch
+            && current_user_epoch > monitor.cleared_thinking_before_epoch
+        {
+            monitor.cleared_thinking_before_epoch = current_user_epoch;
+        }
+        let cleared_before_epoch = monitor.cleared_thinking_before_epoch;
+        let thinking_policy = if enable_chunk_alignment {
+            ThinkingRetentionPolicy::SkiRentalAdaptive
+        } else {
+            ThinkingRetentionPolicy::ActiveTurnEpochOnly
+        };
+
         // 1. Extract Zone 0 immutable system prompt (must be first, never mutated dynamically!).
         let mut system_parts = Vec::new();
         for node in ordered_nodes {
@@ -428,7 +525,10 @@ impl ProtocolAdapter {
             tool_args_json: None,
             reasoning_content: None,
             reasoning_signature: None,
-            cache_breakpoint: model.provider == ProviderKind::Anthropic,
+            cache_breakpoint: matches!(
+                model.provider,
+                ProviderKind::Anthropic | ProviderKind::QwenDashScope
+            ),
         });
         blend_flags.push(false);
         result_cache_hints.push(None);
@@ -478,8 +578,15 @@ impl ProtocolAdapter {
                 NodeKind::Assistant {
                     text, reasoning, ..
                 } => {
-                    let (r_content, r_sig) =
-                        select_reasoning(reasoning.as_ref(), model.provider, node.user_turn_epoch, current_user_epoch);
+                    let node_cleared = node.user_turn_epoch < cleared_before_epoch;
+                    let (r_content, r_sig) = select_reasoning_with_policy(
+                        reasoning.as_ref(),
+                        model.provider,
+                        node.user_turn_epoch,
+                        current_user_epoch,
+                        thinking_policy,
+                        node_cleared,
+                    );
                     let prev_len = messages.len();
                     push_with_role_guard(
                         &mut messages,
@@ -498,17 +605,30 @@ impl ProtocolAdapter {
                         model.provider,
                     );
                     if messages.len() > prev_len {
+                        // v0.0.10 TITO: freeze exact wire JSON of completed historical assistant turns ONCE
+                        if node.user_turn_epoch < current_user_epoch
+                            && monitor.get_tito_wire_bytes(node.id).is_none()
+                        {
+                            if let Some(last_m) = messages.last() {
+                                if let Ok(wire) = serde_json::to_string(last_m) {
+                                    monitor.freeze_tito_wire_bytes(node.id, wire);
+                                }
+                            }
+                        }
                         blend_flags.push(false);
                         result_cache_hints.push(None);
                     }
                 }
                 NodeKind::ToolSpan(ts) => {
                     // Session-Typed Atomic Emission: ALWAYS emit assistant call + matching tool result together!
-                    let (r_content, r_sig) = select_reasoning(
+                    let node_cleared = node.user_turn_epoch < cleared_before_epoch;
+                    let (r_content, r_sig) = select_reasoning_with_policy(
                         ts.reasoning.as_ref(),
                         model.provider,
                         node.user_turn_epoch,
                         current_user_epoch,
+                        thinking_policy,
+                        node_cleared,
                     );
                     let call_msg = RenderedMessage {
                         role: "assistant".to_string(),
@@ -596,12 +716,22 @@ impl ProtocolAdapter {
             }
         }
 
-        // 3. Place Anthropic rolling cache breakpoint right BEFORE the dynamic tail block
-        // so volatile tail anchors NEVER bust historical prefix caches (eliminates Claude #111948 & Manus Bug B1!).
-        if model.provider == ProviderKind::Anthropic && messages.len() > 1 {
+        // 3. Place Anthropic / QwenDashScope rolling cache breakpoints right BEFORE the dynamic tail block
+        // (QwenDashScope supports up to 4 explicit `cache_control` breakpoints: Zone 0 + midpoint + pre-tail!).
+        if matches!(
+            model.provider,
+            ProviderKind::Anthropic | ProviderKind::QwenDashScope
+        ) && messages.len() > 1
+        {
             if let Some(last_hist) = messages.last_mut() {
                 if last_hist.role != "system" {
                     last_hist.cache_breakpoint = true;
+                }
+            }
+            if model.provider == ProviderKind::QwenDashScope && messages.len() >= 8 {
+                let mid = messages.len() / 2;
+                if messages[mid].role != "system" {
+                    messages[mid].cache_breakpoint = true;
                 }
             }
         }
@@ -780,18 +910,35 @@ fn non_empty(s: &str) -> String {
     }
 }
 
-/// Applies provider-exact reasoning retention rules:
-/// - DeepSeek V3.2: verbatim inside active `user_turn_epoch`, stripped on prior epochs (`drop_thinking=True`).
-/// - Anthropic: immutable opaque signed thinking preserved cleanly.
-/// - OpenAI Responses: opaque encrypted blob preserved verbatim.
-fn select_reasoning(
+/// Applies provider-exact reasoning retention rules (v0.0.10 — all 13 providers):
+/// - `DeepSeekV32`: verbatim inside active `user_turn_epoch`, stripped on prior epochs (`drop_thinking=True`).
+/// - `Anthropic` / `OpenAiResponses`: immutable opaque signed thinking / encrypted blob preserved cleanly.
+/// - `MiniMax`: mandatory Interleaved Thinking (`thinking` / `reasoning_details`) preserved across active trajectory
+///   (optional Ski-Rental break-even clear on very deep history only when `adaptive_clear_thinking` triggers).
+/// - `ZaiGlm`: Preserved Thinking (`clear_thinking: false`) vs turn-scoped (`clear_thinking: true`), governed by
+///   `ThinkingRetentionPolicy` (`SkiRentalAdaptive` crossover `R_old > ((1-rho)/(rho*H_rem)) * S_suffix`).
+/// - `QwenDashScope` / `QwenHybridLinear`: strips empty `<think>\n\n</think>` Jinja-busting scaffolds, preserves
+///   substantive reasoning cleanly inside active epoch or under `PreserveAll`.
+pub fn select_reasoning_with_policy(
     block: Option<&crate::types::ReasoningBlock>,
     provider: ProviderKind,
     node_epoch: u64,
     current_epoch: u64,
+    policy: ThinkingRetentionPolicy,
+    adaptive_clear_thinking: bool,
 ) -> (Option<String>, Option<String>) {
     let Some(rb) = block else {
         return (None, None);
+    };
+    let trimmed = rb.content.trim();
+    // Qwen3/3.5/3.6 Jinja hazard: empty `<think>\n\n</think>` scaffolds silently bust prefix caches!
+    if trimmed.is_empty() || trimmed == "<think></think>" || trimmed == "<think>\n\n</think>" {
+        return (None, None);
+    }
+    let keep_prior = match policy {
+        ThinkingRetentionPolicy::PreserveAll => true,
+        ThinkingRetentionPolicy::ActiveTurnEpochOnly => false,
+        ThinkingRetentionPolicy::SkiRentalAdaptive => !adaptive_clear_thinking,
     };
     match provider {
         ProviderKind::DeepSeekV32 => {
@@ -804,8 +951,68 @@ fn select_reasoning(
         ProviderKind::Anthropic | ProviderKind::OpenAiResponses => {
             (Some(rb.content.clone()), rb.signature.clone())
         }
+        ProviderKind::MiniMax => {
+            // MiniMax Interleaved Thinking MUST stay verbatim inside active epoch and stays preserved
+            // across completed epochs unless Ski-Rental break-even explicitly flips.
+            if node_epoch == current_epoch || keep_prior {
+                (Some(rb.content.clone()), rb.signature.clone())
+            } else {
+                (None, None)
+            }
+        }
+        ProviderKind::ZaiGlm => {
+            if node_epoch == current_epoch || keep_prior {
+                (Some(rb.content.clone()), rb.signature.clone())
+            } else {
+                (None, None)
+            }
+        }
+        ProviderKind::QwenDashScope | ProviderKind::QwenHybridLinear => {
+            if node_epoch == current_epoch || keep_prior {
+                (Some(rb.content.clone()), rb.signature.clone())
+            } else {
+                (None, None)
+            }
+        }
         _ => (None, None),
     }
+}
+
+/// Formats a tool invocation in Qwen3-Coder native XML wire format
+/// (`<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`)
+/// avoiding JSON double-escaping token inflation on multi-line code diffs/files.
+pub fn format_qwen_xml_tool_call(tool_name: &str, args: &serde_json::Value) -> String {
+    let mut out = format!("<tool_call>\n<function={tool_name}>\n");
+    if let Some(map) = args.as_object() {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(v) = map.get(k) {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.push_str(&format!("<parameter={k}>\n{val_str}\n</parameter>\n"));
+            }
+        }
+    }
+    out.push_str("</function>\n</tool_call>");
+    out
+}
+
+/// Annotates a dormant MCP/extension tool JSON schema with native `defer_loading: true`
+/// when the active provider supports it (DeepSeek-V4.1-Flash, Anthropic, MiniMax-M4, QwenDashScope).
+pub fn decorate_tool_schema_with_defer(
+    mut schema: serde_json::Value,
+    pricing: &ProviderPricing,
+    is_dormant: bool,
+) -> serde_json::Value {
+    if is_dormant && pricing.supports_defer_loading {
+        if let Some(obj) = schema.as_object_mut() {
+            obj.insert("defer_loading".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    schema
 }
 
 /// Enforces strict role alternation on Anthropic by merging adjacent non-tool same-role messages.

@@ -35,6 +35,27 @@ pub struct TailArtifactManifest {
     /// `[UNVERIFIED_AFTER_EDIT]`, `[SUPERSEDED_BY]`) with zero Zone-0 KV-cache mutation!
     #[serde(default)]
     pub okf_epistemic_badges: Vec<String>,
+    /// v0.0.10 (MiniMax Code `arXiv:2612.13801`): Deterministic Host Backstops surviving compaction!
+    /// Verbatim pending user asks filtered against completed asks (prevents dropped/re-done asks).
+    #[serde(default)]
+    pub pending_user_asks: Vec<String>,
+    #[serde(default)]
+    pub completed_user_asks: Vec<String>,
+    /// Active plan / TODO checklist items preserved mechanically outside prose history.
+    #[serde(default)]
+    pub active_plan_items: Vec<String>,
+    /// Live background subagent statuses & lease TTLs mirrored from `SubagentCoordinator`.
+    #[serde(default)]
+    pub live_subagent_statuses: Vec<String>,
+    /// v0.0.10 (DeepSeek-V4 HCA `arXiv:2606.19348`): Always-on ultra-compressed global epoch backbone.
+    #[serde(default)]
+    pub hca_global_backbone: Option<String>,
+    /// v0.0.10 (Cache-Safe Multimodal Tiering): Active Zone-3 visual frame reference (0 Zone-1 KV busts).
+    #[serde(default)]
+    pub active_media_frame_anchor: Option<String>,
+    /// v0.0.10 (GLM-5.4 / qwen-code / MiniMax-M1): Compact Zone-3 cycle-breaker / loop advisory.
+    #[serde(default)]
+    pub loop_guard_advisory: Option<String>,
 }
 
 impl TailArtifactManifest {
@@ -137,6 +158,51 @@ impl TailArtifactManifest {
                     .join(" | ")
             ));
         }
+        if !self.pending_user_asks.is_empty() {
+            lines.push(format!(
+                "PendingUserAsks({}): {}",
+                self.pending_user_asks.len(),
+                self.pending_user_asks
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ; ")
+            ));
+        }
+        if !self.active_plan_items.is_empty() {
+            lines.push(format!(
+                "ActivePlan({}): {}",
+                self.active_plan_items.len(),
+                self.active_plan_items
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ; ")
+            ));
+        }
+        if !self.live_subagent_statuses.is_empty() {
+            lines.push(format!(
+                "LiveSubagents({}): {}",
+                self.live_subagent_statuses.len(),
+                self.live_subagent_statuses
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+        }
+        if let Some(hca) = &self.hca_global_backbone {
+            lines.push(format!("GlobalEpochBackbone(HCA): {hca}"));
+        }
+        if let Some(media) = &self.active_media_frame_anchor {
+            lines.push(format!("ActiveVisualFrame: {media}"));
+        }
+        if let Some(adv) = &self.loop_guard_advisory {
+            lines.push(format!("LoopGuardAdvisory: {adv}"));
+        }
         lines.join("\n")
     }
 }
@@ -158,6 +224,13 @@ pub struct InvariantGuard {
     loaded_rules: BTreeSet<String>,
     loaded_rule_instructions: BTreeMap<String, String>,
     in_flight_tools: HashSet<NodeId>,
+    /// v0.0.10 (MiniMax Code Stage-1): Active control-state nodes (unanswered asks / delegation handles)
+    /// protected from premature Deep-Cut stubbing until resolved.
+    control_state_nodes: HashSet<NodeId>,
+    /// Deterministic Host Backstops: verbatim pending asks (filtered against completed asks) & plan items.
+    pending_user_asks: Vec<(NodeId, String)>,
+    completed_user_asks: Vec<String>,
+    active_plan_items: Vec<String>,
 }
 
 impl InvariantGuard {
@@ -253,6 +326,81 @@ impl InvariantGuard {
         self.in_flight_tools.remove(&id);
     }
 
+    /// v0.0.10 (MiniMax Code Deterministic Host Backstops): Registers a verbatim user ask in the
+    /// deterministic host backstop ledger. If the underlying Zone-1 user node is ever compacted,
+    /// folded, or cleared by a Markov reset, `build_tail_manifest` automatically surfaces the
+    /// verbatim ask in Zone 3 — zero duplication while already live in Zone 1, 100% survival after compaction!
+    pub fn register_pending_ask(&mut self, node_id: NodeId, ask: impl Into<String>) {
+        let clean: String = ask.into().lines().next().unwrap_or("").trim().chars().take(160).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if self.completed_user_asks.iter().any(|c| c.eq_ignore_ascii_case(&clean)) {
+            return;
+        }
+        if !self.pending_user_asks.iter().any(|(_, a)| a.eq_ignore_ascii_case(&clean)) {
+            self.pending_user_asks.push((node_id, clean));
+            if self.pending_user_asks.len() > 16 {
+                let (old_id, _) = self.pending_user_asks.remove(0);
+                self.control_state_nodes.remove(&old_id);
+            }
+        }
+    }
+
+    /// Marks any pending asks matching `completed_substring` (or by `node_id`) as resolved.
+    pub fn mark_ask_completed(&mut self, match_text: &str) -> usize {
+        let needle = match_text.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return 0;
+        }
+        let mut resolved = 0usize;
+        let mut keep = Vec::with_capacity(self.pending_user_asks.len());
+        for (nid, ask) in std::mem::take(&mut self.pending_user_asks) {
+            if ask.to_ascii_lowercase().contains(&needle) {
+                self.control_state_nodes.remove(&nid);
+                self.completed_user_asks.push(ask);
+                resolved += 1;
+            } else {
+                keep.push((nid, ask));
+            }
+        }
+        self.pending_user_asks = keep;
+        resolved
+    }
+
+    pub fn set_plan_items(&mut self, items: Vec<String>) {
+        self.active_plan_items = items
+            .into_iter()
+            .map(|s| s.trim().chars().take(140).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .take(16)
+            .collect();
+    }
+
+    pub fn mark_control_state(&mut self, id: NodeId) {
+        self.control_state_nodes.insert(id);
+    }
+
+    pub fn clear_control_state(&mut self, id: NodeId) {
+        self.control_state_nodes.remove(&id);
+    }
+
+    pub fn pending_asks(&self) -> Vec<String> {
+        self.pending_user_asks.iter().map(|(_, a)| a.clone()).collect()
+    }
+
+    pub fn completed_asks(&self) -> &[String] {
+        &self.completed_user_asks
+    }
+
+    pub fn active_plan_items(&self) -> &[String] {
+        &self.active_plan_items
+    }
+
+    pub fn control_state_count(&self) -> usize {
+        self.control_state_nodes.len()
+    }
+
     /// Computes exact non-evictable floor S_pin(t):
     /// SystemRoot U ActiveUserConstraint U UnresolvedError U InFlightTool U LatestUserTurn U ManualPin.
     /// Note: Unverified agent hypotheses (`is_hypothesis == true`) are explicitly NOT pinned (Error Duality Guard).
@@ -300,6 +448,7 @@ impl InvariantGuard {
             );
             let is_unresolved_err = unresolved.contains(&node.id);
             let is_in_flight = self.in_flight_tools.contains(&node.id);
+            let is_control_state = self.control_state_nodes.contains(&node.id);
             let is_manual = self.manual_pins.contains_key(&node.id) || node.pinned_override;
             let is_latest_user = latest_user_id == Some(node.id);
             let is_latest_node = latest_node_id == Some(node.id);
@@ -314,6 +463,7 @@ impl InvariantGuard {
                 || is_pinned_constraint
                 || is_unresolved_err
                 || is_in_flight
+                || is_control_state
                 || is_manual
                 || is_latest_user
                 || is_latest_node
@@ -331,12 +481,28 @@ impl InvariantGuard {
         ordered_nodes: &[&DagNode],
         ssa: &SsaTracker,
     ) -> TailArtifactManifest {
+        // Zero-duplication Host Backstop: surface a pending user ask in Zone 3 strictly when its
+        // original Zone-1 User node is no longer materialized verbatim (e.g. after fold/Markov reset)!
+        let live_user_ids: HashSet<NodeId> = ordered_nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::User { .. }))
+            .map(|n| n.id)
+            .collect();
+        let backstop_asks: Vec<String> = self
+            .pending_user_asks
+            .iter()
+            .filter(|(nid, _)| !live_user_ids.contains(nid))
+            .map(|(_, ask)| ask.clone())
+            .collect();
         let mut manifest = TailArtifactManifest {
             loaded_rules: self.loaded_rules.clone(),
             loaded_rule_instructions: self.loaded_rule_instructions.clone(),
             read_files: ssa.read_resources(),
             modified_files: ssa.modified_resources(),
             resolved_lessons: ssa.resolved_lessons().to_vec(),
+            pending_user_asks: backstop_asks,
+            completed_user_asks: self.completed_user_asks.clone(),
+            active_plan_items: self.active_plan_items.clone(),
             ..Default::default()
         };
 

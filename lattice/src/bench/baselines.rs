@@ -285,6 +285,30 @@ pub fn run_baseline(kind: BaselineKind, workload: &BenchmarkWorkload) -> Strateg
             | TurnEvent::UnpinNode { .. }
             | TurnEvent::RecordDecision { .. }
             | TurnEvent::ForgetSemantic { .. } => {}
+            TurnEvent::MediaFrame {
+                description,
+                raw_payload,
+                ..
+            } => {
+                // Baselines inline raw visual frames directly in user messages (like KeepAll/Open-AutoGLM),
+                // causing either token explosion or per-turn in-place KV cache busts!
+                let content = format!("[MEDIA_FRAME] {description}\n{raw_payload}");
+                let toks = ((content.len() as f64) / 3.6).ceil() as usize;
+                let wire_h = MerkleStore::hash_bytes(content.as_bytes()).0;
+                items.push(BaselineItem {
+                    id: next_id,
+                    is_tool: false,
+                    masked: false,
+                    tokens: toks.max(12),
+                    content_hash: wire_h,
+                    rendered_text: content,
+                    resources: Vec::new(),
+                    constraints: Vec::new(),
+                    last_used_step: step_idx,
+                    is_stale_snapshot: false,
+                });
+                next_id += 1;
+            }
         }
 
         // Apply baseline-specific eviction/compaction policy.
